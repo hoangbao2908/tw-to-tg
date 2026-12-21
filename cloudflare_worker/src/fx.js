@@ -1,5 +1,19 @@
-const USER_AGENT = 'Mozilla/5.0 (compatible; TwitterHarvestWorker/1.0)';
+import { ErrorCodes, computeBackoffMs, fetchWithTimeout, parseRetryAfterSeconds, sleep } from './retry.js';
+
+const USER_AGENT = 'Mozilla/5.0 (compatible; TwitterHarvestWorker/2.0)';
 const IMAGE_EXTS = ['.jpg', '.jpeg', '.png', '.webp', '.gif'];
+const DEFAULT_BASE_URL = 'https://api.fxtwitter.com';
+const MAX_INLINE_RETRY_AFTER_SEC = 10;
+
+export function getFxBaseUrls(env) {
+  const multi = String(env?.FXTWITTER_BASE_URLS || '')
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  if (multi.length) return multi;
+  const single = String(env?.FXTWITTER_BASE_URL || DEFAULT_BASE_URL).trim().replace(/\/+$/, '');
+  return [single || DEFAULT_BASE_URL];
+}
 
 export function tweetIdBigInt(id) {
   try {
@@ -61,9 +75,10 @@ export function parseFxTwitterStatus(raw, monitoredUsername, allowedTypes) {
   if (!tweetId) return null;
 
   const mediaObj = raw.media || {};
-  const rawItems = Array.isArray(mediaObj.all) && mediaObj.all.length
-    ? mediaObj.all
-    : [...(mediaObj.photos || []), ...(mediaObj.videos || [])];
+  const rawItems =
+    Array.isArray(mediaObj.all) && mediaObj.all.length
+      ? mediaObj.all
+      : [...(mediaObj.photos || []), ...(mediaObj.videos || [])];
 
   const media = [];
   for (let i = 0; i < rawItems.length; i++) {
@@ -100,6 +115,7 @@ export function parseFxTwitterStatus(raw, monitoredUsername, allowedTypes) {
   if (!media.length) return null;
 
   const authorUsername = String(raw.author?.screen_name || '').trim() || monitoredUsername;
+  const authorId = raw.author?.id ? String(raw.author.id).trim() : null;
   const isRepost = Boolean(raw.reposted_by);
   const text = String(raw.text || raw.raw_text?.text || '');
   const url = String(raw.url || `https://x.com/${authorUsername}/status/${tweetId}`);
@@ -108,6 +124,7 @@ export function parseFxTwitterStatus(raw, monitoredUsername, allowedTypes) {
     tweetId,
     username: monitoredUsername,
     authorUsername,
+    authorId,
     text,
     url,
     createdTimestamp: Number(raw.created_timestamp) || 0,
@@ -116,78 +133,164 @@ export function parseFxTwitterStatus(raw, monitoredUsername, allowedTypes) {
   };
 }
 
+function classifyHttpError(status, message, url) {
+  const msg = String(message || '').toLowerCase();
+  const err = new Error(message || `HTTP ${status} on ${url}`);
+  err.status = status;
+  if (status === 429) {
+    err.errorCode = ErrorCodes.FX_429_RATE_LIMIT;
+  } else if (status === 403) {
+    err.errorCode = msg.includes('suspend') ? ErrorCodes.FX_403_SUSPENDED : ErrorCodes.FX_403_PROTECTED;
+    err.noRetry = true;
+  } else if (status === 404) {
+    err.errorCode = msg.includes('suspend') ? ErrorCodes.FX_403_SUSPENDED : ErrorCodes.FX_404_NOT_FOUND;
+  } else if (status >= 500) {
+    err.errorCode = ErrorCodes.FX_5XX;
+  } else {
+    err.errorCode = `FX_${status}`;
+    err.noRetry = true;
+  }
+  return err;
+}
+
 async function getJsonWithRetry(
   url,
   fetchImpl = fetch,
   maxAttempts = 3,
-  { retryOn404 = true, baseDelayMs = 400 } = {}
+  { retryOn404 = true, baseDelayMs = 400, timeoutMs = 15000 } = {}
 ) {
   let lastError = null;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    let customWaitMs = null;
     try {
       const headers = { 'User-Agent': USER_AGENT, Accept: 'application/json' };
       if (attempt > 0) headers['Cache-Control'] = 'no-cache';
-      const res = await fetchImpl(url, { headers });
+      const res = await fetchWithTimeout(url, { headers }, { timeoutMs, fetchImpl });
+
       if (res.status === 429) {
-        lastError = new Error(`HTTP 429 on ${url}`);
-        lastError.status = 429;
+        const retryAfter = parseRetryAfterSeconds(res.headers.get('Retry-After'));
+        const err = classifyHttpError(429, `HTTP 429 on ${url}`, url);
+        if (retryAfter !== null) err.retryAfter = retryAfter;
+        if (retryAfter !== null && retryAfter > MAX_INLINE_RETRY_AFTER_SEC) {
+          err.noRetry = true;
+          throw err;
+        }
+        customWaitMs = retryAfter !== null ? (retryAfter + 0.5) * 1000 : null;
+        lastError = err;
       } else if (res.status >= 500) {
-        lastError = new Error(`HTTP ${res.status} on ${url}`);
-        lastError.status = res.status;
+        lastError = classifyHttpError(res.status, `HTTP ${res.status} on ${url}`, url);
       } else if (res.status === 404 && retryOn404) {
-        lastError = new Error(`HTTP 404 on ${url}`);
-        lastError.status = 404;
+        lastError = classifyHttpError(404, `HTTP 404 on ${url}`, url);
+        lastError.errorCode = attempt + 1 < maxAttempts ? ErrorCodes.FX_404_TRANSIENT : ErrorCodes.FX_404_NOT_FOUND;
       } else if (res.status >= 400) {
-        const err = new Error(`HTTP ${res.status} on ${url}`);
-        err.status = res.status;
+        let bodyMsg = '';
+        try {
+          const parsed = await res.json();
+          bodyMsg = parsed?.message || '';
+        } catch {
+          // ignore
+        }
+        const err = classifyHttpError(res.status, bodyMsg || `HTTP ${res.status} on ${url}`, url);
         err.noRetry = true;
         throw err;
       } else {
-        const data = await res.json();
-        if (data?.code && data.code !== 200) {
-          const err = new Error(data.message || `API code ${data.code}`);
-          err.status = data.code;
-          if (data.code === 404 && !retryOn404) {
-            err.noRetry = true;
-            throw err;
-          }
-          if (data.code >= 400 && data.code < 500 && data.code !== 404 && data.code !== 429) {
-            err.noRetry = true;
-            throw err;
-          }
+        let data;
+        try {
+          data = await res.json();
+        } catch (jsonErr) {
+          const err = new Error(`Invalid JSON from ${url}: ${jsonErr.message}`);
+          err.errorCode = ErrorCodes.FX_BAD_JSON;
           lastError = err;
-        } else {
-          return data;
+          data = null;
+        }
+        if (data !== null) {
+          if (data?.code && data.code !== 200) {
+            const err = classifyHttpError(data.code, data.message || `API code ${data.code}`, url);
+            if (data.code === 404 && !retryOn404) {
+              err.noRetry = true;
+              throw err;
+            }
+            if (data.code === 404 && retryOn404) {
+              err.errorCode =
+                attempt + 1 < maxAttempts ? ErrorCodes.FX_404_TRANSIENT : ErrorCodes.FX_404_NOT_FOUND;
+            }
+            if (data.code >= 400 && data.code < 500 && data.code !== 404 && data.code !== 429) {
+              err.noRetry = true;
+              throw err;
+            }
+            lastError = err;
+          } else {
+            return data;
+          }
         }
       }
     } catch (err) {
-      if (err?.noRetry) throw err;
+      if (err?.noRetry || err?.isBudgetExceeded) throw err;
+      if (!err.errorCode) {
+        err.errorCode = err?.isTimeout ? ErrorCodes.FX_TIMEOUT : ErrorCodes.FX_NETWORK;
+      }
       lastError = err;
     }
+
     if (attempt + 1 < maxAttempts && baseDelayMs > 0) {
-      await new Promise((r) => setTimeout(r, baseDelayMs * (attempt + 1)));
+      const waitMs = customWaitMs !== null ? customWaitMs : computeBackoffMs(attempt, { baseDelayMs });
+      await sleep(waitMs);
     }
   }
   throw lastError || new Error(`Failed fetching ${url}`);
 }
 
-async function fetchEndpoint(
+function isFailoverEligible(err) {
+  if (!err || err.isBudgetExceeded) return false;
+  return (
+    err.errorCode === ErrorCodes.FX_5XX ||
+    err.errorCode === ErrorCodes.FX_TIMEOUT ||
+    err.errorCode === ErrorCodes.FX_NETWORK ||
+    err.errorCode === ErrorCodes.FX_429_RATE_LIMIT ||
+    err.status >= 500 ||
+    err.status === 429
+  );
+}
+
+async function fetchEndpointWithCursor(
   baseUrl,
   username,
   kind,
-  { maxPages, stopBeforeId, allowedTypes, fetchImpl, maxAttempts = 3, baseDelayMs = 400 }
+  {
+    maxPages = 1,
+    stopBeforeId = null,
+    startCursor = null,
+    autoExpandPages = false,
+    allowedTypes,
+    fetchImpl,
+    maxAttempts = 3,
+    baseDelayMs = 400,
+    timeoutMs = 15000,
+  }
 ) {
-  let cursor = null;
+  let cursor = startCursor || null;
+  let lastNextCursor = null;
   const seen = new Set();
   const collected = [];
+  let pagesLimit = Math.max(1, maxPages);
+  let pagesFetched = 0;
 
-  for (let page = 0; page < Math.max(1, maxPages); page++) {
+  for (let page = 0; page < pagesLimit; page++) {
     let url = `${baseUrl}/2/profile/${encodeURIComponent(username)}/${kind}`;
     if (cursor) url += `?cursor=${encodeURIComponent(cursor)}`;
 
-    const data = await getJsonWithRetry(url, fetchImpl, maxAttempts, { retryOn404: true, baseDelayMs });
+    const data = await getJsonWithRetry(url, fetchImpl, maxAttempts, {
+      retryOn404: true,
+      baseDelayMs,
+      timeoutMs,
+    });
+    pagesFetched++;
+
     const results = Array.isArray(data?.results) ? data.results : [];
-    if (!results.length) break;
+    if (!results.length) {
+      lastNextCursor = null;
+      break;
+    }
 
     let oldestNonRepostId = null;
     for (const raw of results) {
@@ -205,90 +308,275 @@ async function fetchEndpoint(
       }
     }
 
+    const nextCursor = data?.cursor?.bottom ? String(data.cursor.bottom) : null;
+    lastNextCursor = nextCursor && nextCursor !== cursor ? nextCursor : null;
+
     if (stopBeforeId && oldestNonRepostId && !isNewerId(oldestNonRepostId, stopBeforeId)) {
       break;
     }
 
-    const nextCursor = data?.cursor?.bottom || null;
-    if (!nextCursor || nextCursor === cursor) break;
-    cursor = String(nextCursor);
+    if (
+      autoExpandPages &&
+      stopBeforeId &&
+      page + 1 >= pagesLimit &&
+      pagesLimit < 3 &&
+      lastNextCursor
+    ) {
+      pagesLimit = Math.min(3, pagesLimit + 1);
+    }
+
+    if (!lastNextCursor) break;
+    cursor = lastNextCursor;
   }
 
   collected.sort((a, b) => (tweetIdBigInt(b.tweetId) > tweetIdBigInt(a.tweetId) ? 1 : -1));
-  return collected;
+  return { tweets: collected, nextCursor: lastNextCursor, pagesFetched, baseUrl };
 }
 
-export async function fetchUserMedia(username, options) {
+export async function fetchUserMediaWithCursor(username, options = {}) {
   const {
-    baseUrl = 'https://api.fxtwitter.com',
+    baseUrl = DEFAULT_BASE_URL,
+    baseUrls = null,
     includeReposts = false,
     maxPages = 1,
     stopBeforeId = null,
+    startCursor = null,
+    autoExpandPages = false,
     allowedTypes = new Set(['photo', 'video', 'gif']),
     fetchImpl = fetch,
     maxAttempts = 3,
     baseDelayMs = 400,
+    timeoutMs = 15000,
   } = options;
 
-  if (includeReposts) {
+  const upstreams =
+    Array.isArray(baseUrls) && baseUrls.length
+      ? baseUrls.map((u) => String(u).replace(/\/+$/, ''))
+      : [String(baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, '')];
+
+  let lastErr = null;
+  for (let idx = 0; idx < upstreams.length; idx++) {
+    const upstream = upstreams[idx];
+    if (includeReposts) {
+      try {
+        return await fetchEndpointWithCursor(upstream, username, 'statuses', {
+          maxPages,
+          stopBeforeId,
+          startCursor,
+          autoExpandPages,
+          allowedTypes,
+          fetchImpl,
+          maxAttempts,
+          baseDelayMs,
+          timeoutMs,
+        });
+      } catch (err) {
+        if (err?.isBudgetExceeded) throw err;
+        console.warn(`@${username} /statuses failed on ${upstream} (${err.message}), falling back to /media`);
+      }
+    }
+
     try {
-      return await fetchEndpoint(baseUrl, username, 'statuses', {
+      return await fetchEndpointWithCursor(upstream, username, 'media', {
         maxPages,
         stopBeforeId,
+        startCursor,
+        autoExpandPages,
         allowedTypes,
         fetchImpl,
         maxAttempts,
         baseDelayMs,
+        timeoutMs,
       });
     } catch (err) {
-      console.warn(`@${username} /statuses failed (${err.message}), falling back to /media`);
+      lastErr = err;
+      if (idx + 1 < upstreams.length && isFailoverEligible(err)) {
+        console.warn(`@${username} /media failed on ${upstream} (${err.message}), trying fallback upstream`);
+        continue;
+      }
+      throw err;
     }
   }
-
-  return fetchEndpoint(baseUrl, username, 'media', {
-    maxPages,
-    stopBeforeId,
-    allowedTypes,
-    fetchImpl,
-    maxAttempts,
-    baseDelayMs,
-  });
+  throw lastErr || new Error(`Unable to fetch media for @${username}`);
 }
 
-export async function fetchProfile(
+export async function fetchUserMedia(username, options = {}) {
+  const res = await fetchUserMediaWithCursor(username, options);
+  return res.tweets;
+}
+
+export async function fetchSingleStatus(
   username,
-  { baseUrl = 'https://api.fxtwitter.com', fetchImpl = fetch, maxAttempts = 3, baseDelayMs = 400 } = {}
+  tweetId,
+  {
+    baseUrl = DEFAULT_BASE_URL,
+    baseUrls = null,
+    allowedTypes = new Set(['photo', 'video', 'gif']),
+    fetchImpl = fetch,
+    timeoutMs = 15000,
+    baseDelayMs = 200,
+  } = {}
+) {
+  const upstreams =
+    Array.isArray(baseUrls) && baseUrls.length
+      ? baseUrls.map((u) => String(u).replace(/\/+$/, ''))
+      : [String(baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, '')];
+
+  for (const upstream of upstreams) {
+    const url = `${upstream}/${encodeURIComponent(username)}/status/${encodeURIComponent(tweetId)}`;
+    try {
+      const data = await getJsonWithRetry(url, fetchImpl, 2, {
+        retryOn404: false,
+        baseDelayMs,
+        timeoutMs,
+      });
+      if (!data?.tweet) return null;
+      return parseFxTwitterStatus(data.tweet, username, allowedTypes);
+    } catch (err) {
+      if (err?.isBudgetExceeded) throw err;
+      if (!isFailoverEligible(err)) return null;
+    }
+  }
+  return null;
+}
+
+export async function lookupProfileDetailed(
+  username,
+  {
+    baseUrl = DEFAULT_BASE_URL,
+    baseUrls = null,
+    fetchImpl = fetch,
+    maxAttempts = 3,
+    baseDelayMs = 400,
+    timeoutMs = 15000,
+  } = {}
 ) {
   const clean = String(username || '').trim().replace(/^@+/, '');
-  if (!clean) return null;
-  const url = `${baseUrl.replace(/\/+$/, '')}/${encodeURIComponent(clean)}`;
+  if (!clean) {
+    return { status: 'not_found', user: null, errorCode: ErrorCodes.FX_404_NOT_FOUND, message: 'Empty username' };
+  }
+
+  const upstreams =
+    Array.isArray(baseUrls) && baseUrls.length
+      ? baseUrls.map((u) => String(u).replace(/\/+$/, ''))
+      : [String(baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, '')];
+
+  let lastErr = null;
+  for (let idx = 0; idx < upstreams.length; idx++) {
+    const url = `${upstreams[idx]}/${encodeURIComponent(clean)}`;
+    try {
+      const data = await getJsonWithRetry(url, fetchImpl, maxAttempts, {
+        retryOn404: true,
+        baseDelayMs,
+        timeoutMs,
+      });
+      const user = data?.user || null;
+      if (!user) {
+        return {
+          status: 'not_found',
+          user: null,
+          errorCode: ErrorCodes.FX_404_NOT_FOUND,
+          message: 'Profile not returned',
+        };
+      }
+      if (user.protected === true) {
+        return {
+          status: 'protected',
+          user,
+          errorCode: ErrorCodes.FX_403_PROTECTED,
+          message: 'Account is protected/private',
+        };
+      }
+      return { status: 'ok', user, errorCode: null, message: '' };
+    } catch (err) {
+      lastErr = err;
+      if (idx + 1 < upstreams.length && isFailoverEligible(err)) continue;
+      if (err?.errorCode === ErrorCodes.FX_403_SUSPENDED) {
+        return { status: 'suspended', user: null, errorCode: err.errorCode, message: err.message };
+      }
+      if (err?.errorCode === ErrorCodes.FX_403_PROTECTED) {
+        return { status: 'protected', user: null, errorCode: err.errorCode, message: err.message };
+      }
+      if (err?.status === 404 || err?.errorCode === ErrorCodes.FX_404_NOT_FOUND) {
+        return { status: 'not_found', user: null, errorCode: ErrorCodes.FX_404_NOT_FOUND, message: err.message };
+      }
+      return {
+        status: 'error',
+        user: null,
+        errorCode: err?.errorCode || ErrorCodes.FX_NETWORK,
+        message: err?.message || 'Lookup failed',
+      };
+    }
+  }
+  return {
+    status: 'error',
+    user: null,
+    errorCode: lastErr?.errorCode || ErrorCodes.FX_NETWORK,
+    message: lastErr?.message || 'Lookup failed',
+  };
+}
+
+export async function fetchProfile(username, opts = {}) {
+  const result = await lookupProfileDetailed(username, opts);
+  if (result.status === 'ok' || result.status === 'protected') {
+    return result.user;
+  }
+  if (result.status === 'not_found') {
+    return null;
+  }
+  const err = new Error(result.message || `Profile lookup failed for @${username}`);
+  err.errorCode = result.errorCode;
+  throw err;
+}
+
+export async function probeMedia(url, fetchImpl = fetch, { timeoutMs = 10000 } = {}) {
   try {
-    const data = await getJsonWithRetry(url, fetchImpl, maxAttempts, { retryOn404: true, baseDelayMs });
-    return data?.user || null;
+    const head = await fetchWithTimeout(
+      url,
+      { method: 'HEAD', headers: { 'User-Agent': USER_AGENT } },
+      { timeoutMs, fetchImpl }
+    );
+    if (head.status === 403 || head.status === 404 || head.status === 410) {
+      return { ok: false, status: head.status, contentLength: 0, contentType: '', expired: true };
+    }
+    if (head.ok) {
+      return {
+        ok: true,
+        status: head.status,
+        contentLength: Number(head.headers.get('content-length') || 0),
+        contentType: String(head.headers.get('content-type') || '').toLowerCase(),
+        expired: false,
+      };
+    }
   } catch (err) {
-    if (err?.status === 404) return null;
-    throw err;
+    if (err?.isBudgetExceeded) throw err;
+    // fall through to Range GET
+  }
+  try {
+    const range = await fetchWithTimeout(
+      url,
+      { headers: { 'User-Agent': USER_AGENT, Range: 'bytes=0-0' } },
+      { timeoutMs, fetchImpl }
+    );
+    if (range.status === 403 || range.status === 404 || range.status === 410) {
+      return { ok: false, status: range.status, contentLength: 0, contentType: '', expired: true };
+    }
+    const m = /\/(\d+)\s*$/.exec(range.headers.get('content-range') || '');
+    const len = m ? Number(m[1]) : Number(range.headers.get('content-length') || 0);
+    return {
+      ok: range.ok,
+      status: range.status,
+      contentLength: len,
+      contentType: String(range.headers.get('content-type') || '').toLowerCase(),
+      expired: false,
+    };
+  } catch (err) {
+    if (err?.isBudgetExceeded) throw err;
+    return { ok: false, status: 0, contentLength: 0, contentType: '', expired: false };
   }
 }
 
 export async function probeContentLength(url, fetchImpl = fetch) {
-  try {
-    const head = await fetchImpl(url, { method: 'HEAD', headers: { 'User-Agent': USER_AGENT } });
-    if (head.ok) {
-      const len = Number(head.headers.get('content-length') || 0);
-      if (len > 0) return len;
-    }
-  } catch {
-    // fall through
-  }
-  try {
-    const range = await fetchImpl(url, {
-      headers: { 'User-Agent': USER_AGENT, Range: 'bytes=0-0' },
-    });
-    const m = /\/(\d+)\s*$/.exec(range.headers.get('content-range') || '');
-    if (m) return Number(m[1]);
-  } catch {
-    // ignore
-  }
-  return 0;
+  const info = await probeMedia(url, fetchImpl);
+  return info.contentLength || 0;
 }

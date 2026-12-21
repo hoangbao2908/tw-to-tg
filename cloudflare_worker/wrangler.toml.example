@@ -8,10 +8,18 @@ preview_urls = false
 # Run every 5 minutes (288 runs/day, well within the Free tier 100k req/day limit)
 crons = ["*/5 * * * *"]
 
-[[kv_namespaces]]
-binding = "STATE_KV"
-# Create with: npx wrangler kv namespace create STATE_KV
-id = ""
+[[d1_databases]]
+binding = "STATE_DB"
+database_name = "tw-to-tg-db"
+# Create with: npx wrangler d1 create tw-to-tg-db
+database_id = ""
+migrations_dir = "migrations"
+
+# Optional: keep your legacy STATE_KV binding temporarily during the first deploy
+# so the Worker auto-migrates state:v1 into D1 once. Remove after verifying /status.
+# [[kv_namespaces]]
+# binding = "STATE_KV"
+# id = ""
 
 [vars]
 TARGET_ACCOUNTS = "NASA,SpaceX"
@@ -21,10 +29,17 @@ BOT_LANGUAGE = "en"
 INCLUDE_REPOSTS = "false"
 MAX_PAGES_PER_POLL = "1"
 MAX_TWEETS_PER_RUN = "5"
+MAX_SUBREQUESTS_PER_RUN = "40"
+MAX_BACKFILL_COUNT = "50"
+SEND_DELAY_MS = "1200"
+ENABLE_ADMIN_ALERTS = "true"
 FXTWITTER_BASE_URL = "https://api.fxtwitter.com"
+# Optional comma-separated fallback FxTwitter-compatible endpoints:
+# FXTWITTER_BASE_URLS = "https://api.fxtwitter.com,https://api.vxtwitter.com"
 
 # Secrets — DO NOT commit here; set via `npx wrangler secret put <NAME>`:
 #   TELEGRAM_BOT_TOKEN
 #   TELEGRAM_CHAT_ID
-#   TRIGGER_KEY     (optional, protects /run, /status, /setup-webhook and /webhook secret)
-#   ADMIN_USER_ID   (optional, comma-separated Telegram User IDs allowed to manage bot commands)
+#   TRIGGER_KEY     (REQUIRED for /run, /status, /logs, /export, /restore, /setup-webhook and /webhook secret)
+#   ADMIN_USER_ID   (REQUIRED, comma-separated Telegram User IDs allowed to manage bot commands)
+#   WEBHOOK_SECRET  (optional; overrides SHA-256 secret derived from TRIGGER_KEY)

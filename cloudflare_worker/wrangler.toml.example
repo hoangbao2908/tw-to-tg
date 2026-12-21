@@ -1,0 +1,30 @@
+name = "tw-to-tg-worker"
+main = "src/index.js"
+compatibility_date = "2024-12-01"
+workers_dev = true
+preview_urls = false
+
+[triggers]
+# Run every 5 minutes (288 runs/day, well within the Free tier 100k req/day limit)
+crons = ["*/5 * * * *"]
+
+[[kv_namespaces]]
+binding = "STATE_KV"
+# Create with: npx wrangler kv namespace create STATE_KV
+id = ""
+
+[vars]
+TARGET_ACCOUNTS = "NASA,SpaceX"
+MEDIA_TYPES = "photo,video,gif"
+SEND_AS_DOCUMENT = "false"
+BOT_LANGUAGE = "en"
+INCLUDE_REPOSTS = "false"
+MAX_PAGES_PER_POLL = "1"
+MAX_TWEETS_PER_RUN = "5"
+FXTWITTER_BASE_URL = "https://api.fxtwitter.com"
+
+# Secrets — DO NOT commit here; set via `npx wrangler secret put <NAME>`:
+#   TELEGRAM_BOT_TOKEN
+#   TELEGRAM_CHAT_ID
+#   TRIGGER_KEY     (optional, protects /run, /status, /setup-webhook and /webhook secret)
+#   ADMIN_USER_ID   (optional, comma-separated Telegram User IDs allowed to manage bot commands)

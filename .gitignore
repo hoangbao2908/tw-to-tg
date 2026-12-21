@@ -1,0 +1,29 @@
+# Secrets & local config
+.env
+cloudflare_worker/wrangler.toml
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.venv/
+venv/
+
+# Runtime SQLite & logs (keep data/state.json tracked for GitHub Actions Option A)
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.log
+data/*.tmp
+
+# Cloudflare Worker local cache/deps
+cloudflare_worker/.wrangler/
+cloudflare_worker/node_modules/
+
+# OS / editor
+.DS_Store
+Thumbs.db

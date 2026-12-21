@@ -27,3 +27,7 @@ cloudflare_worker/node_modules/
 # OS / editor
 .DS_Store
 Thumbs.db
+
+# Cloudflare Worker local dev secrets
+.dev.vars
+

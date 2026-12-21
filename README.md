@@ -1,17 +1,29 @@
 # tw-to-tg
 
-**Zero-auth, 24/7 X (Twitter) to Telegram media archiver** powered by **Cloudflare Workers + Cloudflare D1**. Automatically monitors selected X accounts and delivers **original-quality photos, mixed photo+video albums, MP4 videos, and GIFs** to your Telegram Private Channel — **no paid X API, no login, and no cookies required**.
+**Zero-auth, 24/7 X (Twitter) to Telegram media archiver.** Automatically monitors selected X accounts and delivers **original-quality photos, multi-photo/mixed albums, MP4 videos, and GIFs** to your Telegram Private Channel — **no paid X API, no login, and no cookies required**.
 
 ---
 
 ## Highlights
 
-- **Zero-Auth & 100% Serverless:** Runs free on **Cloudflare Workers + D1** (`STATE_DB`), with automatic 1-time migration from legacy KV (`state:v1`).
-- **Full Media Support & Hardening:** Original photos (`?name=orig`), mixed albums (`sendMediaGroup` with per-item fallback), FormData upload fallback when Telegram rejects URLs, magic-bytes & extension validation, MP4 videos, GIFs, and optional **`/doc on`** uncompressed files.
-- **Data-Loss Prevention & Resilience:** Per-chat delivery tracking, **Retry Queue + Dead-Letter Queue (DLQ)**, **Subrequest Budget Guard (40/50)**, Exponential Backoff + Jitter, Circuit Breaker, and multi-upstream fallback (`FXTWITTER_BASE_URLS`).
-- **Hardened Security:** Fail-closed auth (`TRIGGER_KEY`, `ADMIN_USER_ID`, SHA-256 webhook secret), `POST` + header-only endpoints (`?key=` disabled), constant-time comparisons, and automatic secret redaction in logs/errors.
-- **Full ChatOps via Telegram Bot:** `/add`, `/remove`, `/pause`, `/resume`, `/account`, `/list`, `/listchat`, `/addchat`, `/removechat`, `/check`, `/backfill`, `/dlq`, `/retry`, `/logs`, `/doc`, `/language`, `/backup`, `/id`, `/help`.
-- **Proactive Admin Alert Digest (6h cooldown):** Alerts only on 3 actionable events: account blocked/3× 404, tweet moved to DLQ, and critical auth/DB failures (`TG_401_UNAUTHORIZED`, `DB_WRITE_FAIL`).
+`tw-to-tg` (`v0.5.0`) is built to make archiving X (Twitter) media into Telegram effortless, reliable, secure, and free to run 24/7:
+
+- **Zero-Auth & Zero-Cookie:** No paid X API keys, no burner accounts, and no session cookies at risk of suspension.
+- **Full Media Support & Hardening:** Archives **original-quality photos (`?name=orig`), mixed photo+video albums (`sendMediaGroup` with per-item fallback), MP4 videos, and GIFs (`sendAnimation`)** — plus optional **`/doc on`** (`SEND_AS_DOCUMENT=true`) to keep uncompressed original files with real extension detection and magic-bytes validation.
+- **Resilient Fetching & Multi-Upstream:** Uses FxTwitter's `/2/profile/{username}/media` endpoint with **Exponential Backoff + Jitter**, `Cache-Control: no-cache` on transient `404`s, `Retry-After` handling on `429`s, **Circuit Breaker**, and optional **`FXTWITTER_BASE_URLS`** multi-upstream failover.
+- **100% Standalone 24/7 Serverless (Cloudflare Workers + D1):** Runs free on **Cloudflare Workers + Cloudflare D1** (`5M reads/day`, `100k writes/day`), with atomic poll locks, automatic 1-time migration from legacy `STATE_KV` (`state:v1`), and JSON backup/restore.
+- **Data-Loss Prevention & DLQ:** Tracks delivery **per recipient chat**, queues temporary failures in `retry_queue`, moves poison-pill tweets after max retries to `dead_letter` (DLQ) without blocking newer posts, and guards Cloudflare Free Tier's `50` subrequests/invocation limit (`SubrequestBudget`).
+- **Hardened Security (Fail-Closed):** Requires `TRIGGER_KEY` and `ADMIN_USER_ID`, disables `?key=` query strings, enforces `POST` + header auth (`X-Trigger-Key` / `Authorization: Bearer`), uses constant-time comparison, SHA-256 webhook secrets, and automatic secret redaction across logs and error messages.
+- **Full ChatOps & Observability:** Manage accounts (`/add`, `/remove`, `/pause`, `/resume`, `/account`, `/list`), recipient chats (`/addchat`, `/removechat`, `/listchat`), resumable backfill (`/backfill @user [1-50]`), DLQ (`/dlq`, `/retry`), structured logs (`/logs`), backups (`/backup`), and bilingual captions (`/language en|vi`), plus **Admin Alert Digest** (6h cooldown) for critical events.
+
+---
+
+## Architecture Overview
+
+1. **Scheduled Polling (every 5 minutes):** The Cloudflare Worker Cron Trigger (`*/5 * * * *`) acquires an atomic D1 lease lock (`poll_locks`), processes due retries in `retry_queue`, polls active monitored accounts (skipping `paused` or error-cooldown accounts), and advances any active `backfill_jobs` within the subrequest budget.
+2. **First-Run Baseline:** Adding or polling a new account for the first time records its current timeline in D1 without flooding your Telegram channel with old posts.
+3. **Per-Chat Deduplication & DLQ:** Tracks `(tweet_id, media_id, chat_id)` in `sent_media`. If one recipient chat fails while another succeeds, only the failed chat is retried — never duplicating to chats that already received the post. Persistent failures move to `dead_letter` so newer tweets are never blocked.
+4. **Zero-RAM URL Delivery + Automatic FormData Fallback:** Photos and small videos are passed by URL directly to Telegram's servers (0 bytes in Worker RAM). If Telegram rejects a URL (e.g., photos exceeding Telegram's `5 MB` URL-fetch cap), the Worker automatically downloads, validates magic bytes, and uploads via `FormData` (up to `10 MB` for photos / `45 MB` for documents) or sends a **`▶️ Play full video`** link card.
 
 ---
 
@@ -19,21 +31,22 @@
 
 ```text
 tw-to-tg/
-├── .github/workflows/test.yml    # GitHub Actions CI (Node 22 + D1 SQLite tests)
+├── .github/workflows/
+│   └── test.yml                  # GitHub Actions CI (Node 22 + D1 SQLite tests)
 ├── cloudflare_worker/
 │   ├── migrations/
-│   │   └── 0001_init.sql         # Cloudflare D1 schema (11 tables)
+│   │   └── 0001_init.sql         # Cloudflare D1 SQLite schema (11 tables)
 │   ├── src/
 │   │   ├── index.js              # Cron trigger, retry/backfill orchestration & HTTP endpoints
 │   │   ├── bot.js                # Interactive Telegram Bot commands (EN/VI)
 │   │   ├── fx.js                 # Multi-upstream FxTwitter client, profile lookup & media probe
 │   │   ├── storage.js            # Cloudflare D1 storage, locks, DLQ, backfill jobs & backups
-│   │   ├── telegram.js           # Telegram delivery, FormData fallbacks & magic-bytes check
+│   │   ├── telegram.js           # Telegram Bot API delivery, FormData fallback & magic-bytes check
 │   │   ├── retry.js              # ErrorCodes, backoff+jitter, timeout & SubrequestBudget
-│   │   ├── logger.js             # Structured JSON logger & Admin Alert Digest
+│   │   ├── logger.js             # Structured JSON logger & Admin Alert Digest (3 critical events)
 │   │   └── security.js           # Fail-closed auth, timingSafeEqual & secret redaction
 │   ├── tests/worker.test.mjs     # Unit & failure-injection tests (node:sqlite)
-│   ├── wrangler.toml.example     # Copy to wrangler.toml & set D1 database_id
+│   ├── wrangler.toml.example     # Copy to wrangler.toml & set your D1 database_id
 │   ├── package.json
 │   └── README.md
 ├── LICENSE
@@ -42,38 +55,242 @@ tw-to-tg/
 
 ---
 
-## Deploy on Cloudflare Workers + D1
+## 1. Create a Telegram Bot, Channel `CHAT_ID`, and `ADMIN_USER_ID`
 
-1. Create a bot via **`@BotFather`** and add it as **Admin** to your Private Channel.
-2. Provision D1 and deploy:
+1. **Get `TELEGRAM_BOT_TOKEN`:**
+   - Message **`@BotFather`** on Telegram → send `/newbot` → follow prompts → copy the Bot Token (`123456789:AAH...`).
+2. **Create a Private Channel & get `TELEGRAM_CHAT_ID`:**
+   - Create a **Private Channel** on Telegram.
+   - Open **Channel Administrators → Add Admin** → add your bot with **Post Messages** permission.
+   - Send any message in the channel, then forward it to **`@userinfobot`** or **`@IDBot`** to get **`TELEGRAM_CHAT_ID`** (a negative number starting with `-100...`).
+3. **Get your personal `ADMIN_USER_ID`:**
+   - Message **`@userinfobot`** or **`@IDBot`** directly (not from a channel) to get your **personal Telegram User ID** (a positive integer, e.g., `123456789`).
+   - *(Alternatively, after deploying the Worker, open a private chat with your bot and send `/id` — `/id` works before `ADMIN_USER_ID` is set.)*
+4. **Generate a strong `TRIGGER_KEY`:**
+   - Create any random secret string (e.g., 24+ characters). In PowerShell:
+     ```powershell
+     -join ((48..57 + 65..90 + 97..122) | Get-Random -Count 32 | ForEach-Object { [char]$_ })
+     ```
+
+---
+
+## 2. Deploy on Cloudflare Workers + D1 (Free 24/7)
+
+Requires **Node.js 22+** (no external server or container runtime needed).
+
+### Step 1: Configure `wrangler.toml` and create Cloudflare D1
 
 ```powershell
 cd cloudflare_worker
 Copy-Item wrangler.toml.example wrangler.toml
 npx wrangler login
 npx wrangler d1 create tw-to-tg-db
-# Paste database_id into wrangler.toml under [[d1_databases]]
+```
+
+1. The `wrangler d1 create` command prints a `database_id` (a UUID like `93706d02-...`).
+2. Open `cloudflare_worker/wrangler.toml` (git-ignored) and paste that `database_id` under `[[d1_databases]]` (`binding = "STATE_DB"`).
+   - *Upgrading from v0.1.0 KV?* Keep your existing `[[kv_namespaces]]` (`binding = "STATE_KV"`) temporarily in `wrangler.toml` for the first deploy — the Worker will automatically migrate `state:v1` from KV into D1 once.
+
+### Step 2: Apply D1 database migrations
+
+```powershell
 npx wrangler d1 migrations apply STATE_DB --remote
+```
+
+### Step 3: Set required Cloudflare Secrets
+
+Secrets are stored encrypted on Cloudflare (never committed to Git):
+
+```powershell
 npx wrangler secret put TELEGRAM_BOT_TOKEN
 npx wrangler secret put TELEGRAM_CHAT_ID
 npx wrangler secret put TRIGGER_KEY
 npx wrangler secret put ADMIN_USER_ID
+# Optional: override the SHA-256 webhook secret derived from TRIGGER_KEY
+# npx wrangler secret put WEBHOOK_SECRET
+```
+
+### Step 4: Deploy & register Telegram Webhook
+
+```powershell
 npx wrangler deploy
 ```
 
-3. Register the webhook once (`POST` + header — `?key=` is disabled):
+Register the webhook and bot command menu **once** using `POST` and the `X-Trigger-Key` header (do **not** pass `?key=` in the URL — query-string keys are blocked for security):
 
 ```powershell
 Invoke-RestMethod "https://<your-worker>.<subdomain>.workers.dev/setup-webhook" -Method Post -Headers @{ "X-Trigger-Key" = "<TRIGGER_KEY>" }
 ```
 
-## Running Tests
+Verify deployment and migration:
+
+```powershell
+Invoke-RestMethod "https://<your-worker>.<subdomain>.workers.dev/status" -Headers @{ "X-Trigger-Key" = "<TRIGGER_KEY>" }
+```
+
+---
+
+## 3. Configuration (`[vars]` in `wrangler.toml`)
+
+| Variable | Default | Description |
+|---|---|---|
+| `TARGET_ACCOUNTS` | `"NASA,SpaceX"` | Initial X accounts (before dynamic `/add` / `/remove` management in D1) |
+| `MEDIA_TYPES` | `"photo,video,gif"` | Comma-separated media types to archive |
+| `SEND_AS_DOCUMENT` | `"false"` | Also send uncompressed original photo files via `sendDocument` (`/doc on\|off`) |
+| `BOT_LANGUAGE` | `"en"` | Bot reply & caption language (`en` or `vi`, switchable via `/language`) |
+| `INCLUDE_REPOSTS` | `"false"` | Try `/statuses` first to include reposts before falling back to `/media` |
+| `MAX_PAGES_PER_POLL` | `"1"` | Initial timeline pages per poll (auto-expands up to `3` if bookmark is older) |
+| `MAX_TWEETS_PER_RUN` | `"5"` | Max new tweets delivered per account per run |
+| `MAX_SUBREQUESTS_PER_RUN` | `"40"` | Safety guard below Cloudflare Free Tier's `50` subrequests/invocation limit |
+| `MAX_BACKFILL_COUNT` | `"50"` | Upper limit for `/backfill @user [1-50]` |
+| `SEND_DELAY_MS` | `"1200"` | Minimum pacing delay (ms) between Telegram sends to avoid rate limits |
+| `ENABLE_ADMIN_ALERTS` | `"true"` | Send 6h-cooldown admin alerts for account blocks/3×404, DLQ moves, and `TG_401`/`DB_WRITE_FAIL` |
+| `FXTWITTER_BASE_URL` | `"https://api.fxtwitter.com"` | Primary FxTwitter API endpoint |
+| `FXTWITTER_BASE_URLS` | *(unset)* | Optional comma-separated failover endpoints (e.g., `"https://api.fxtwitter.com,https://api.vxtwitter.com"`) |
+
+---
+
+## 4. Interactive Telegram Bot Commands
+
+Open a **direct private chat with your bot** (only User IDs listed in `ADMIN_USER_ID` can run management commands):
+
+| Command | Description |
+|---|---|
+| `/list` | Show monitored accounts (`🟢` active, `⏸` paused, `⚠️` error, `🚫` suspended), sent counts, errors, `/doc`, `/language` |
+| `/add @user1 [user2] [--force]` | Validate profile via FxTwitter (deduped by both username & X User ID) and add to D1 |
+| `/remove @user1 [user2]` | Stop monitoring account(s) |
+| `/pause @user` / `/resume @user` | Pause or resume polling an account without losing its bookmark or history |
+| `/account @user` | Inspect X User ID, username aliases, error counts, next retry time, and last error |
+| `/listchat` | List active recipient chats & channels |
+| `/addchat <chat_id>` | Verify bot access via `getChat` and add a recipient chat/channel (max 5) |
+| `/removechat <chat_id>` | Remove a recipient chat or channel |
+| `/check [user]` | Poll all active accounts (or one account) immediately (guarded by D1 poll lock) |
+| `/backfill @user [1-50]` | Backfill up to `N` media posts; `N > 5` runs as a resumable cron job |
+| `/backfill status\|resume\|cancel` | Inspect, resume, or cancel resumable backfill jobs |
+| `/dlq` | List tweets in the Dead-Letter Queue |
+| `/retry <tweet_id\|all>` | Move failed tweet(s) from DLQ back into `retry_queue` |
+| `/logs [errors\|runs] [@user] [limit]` | Query recent poll runs or error logs with Error Codes |
+| `/doc [on\|off]` | Toggle sending original uncompressed photo files (`sendDocument`) |
+| `/language [en\|vi]` | Switch bot replies & caption language (`en` default, or `vi`) |
+| `/backup` | Export a JSON backup (`version: 2`) of D1 state directly to your chat |
+| `/id` | Show your Telegram User ID & Chat ID (never hits D1) |
+| `/help` | Show command reference |
+
+> **Tip:** Forward any post from a Telegram Channel to your bot in private chat to instantly see its `CHAT_ID` and the `/addchat <id>` command to copy.
+
+---
+
+## 5. HTTP Endpoints & Security
+
+All protected endpoints use **fail-closed authentication**: if `TRIGGER_KEY` is missing, they return `503`. Credentials must be passed via the **`X-Trigger-Key`** or **`Authorization: Bearer <key>`** header — passing `?key=` in the URL is disabled and returns **`400 Bad Request`**.
+
+| Method & Path | Auth | Purpose |
+|---|---|---|
+| `GET /health` | Public | Health check (`{"ok": true}`) |
+| `GET /status` | Header | D1 state, accounts, recipients, circuit breaker state, retry/DLQ/backfill counts |
+| `GET /logs?type=errors\|runs&account=&code=&limit=20` | Header | Query structured poll runs or error history |
+| `GET /export` | Header | Download D1 state backup JSON (`version: 2`) |
+| `POST /run?backfill=0&dry_run=0` | Header | Trigger a poll manually (`GET /run` returns `405`) |
+| `POST /restore?dry_run=1` | Header | Validate (`dry_run=1`) or restore a `version: 2` JSON backup (`GET` returns `405`) |
+| `POST /setup-webhook` | Header | Register Telegram webhook (SHA-256 secret) & menu commands (`GET` returns `405`) |
+| `POST /webhook` | Telegram Secret Header | Receives Telegram Bot updates (`X-Telegram-Bot-Api-Secret-Token`, JSON `<= 1 MB`) |
+
+---
+
+## 6. Technical Limits, Reliability & Automatic Fallbacks
+
+| Scenario | Behavior |
+|---|---|
+| Photo `width + height > 10000` or aspect ratio > `20:1` | Preview uses `?name=large`; original `?name=orig` is still sent when `/doc on` (`SEND_AS_DOCUMENT=true`) is enabled. |
+| Telegram rejects photo URL (`> 5 MB` URL-fetch limit) | Automatically downloads binary, checks magic bytes (JPEG/PNG/WEBP/GIF), uploads via `FormData` (`sendPhoto` <= 10 MB → `sendDocument` <= 45 MB → link card). |
+| Mixed album (`sendMediaGroup`) fails | Retries with `?name=large`, then falls back to sending each item individually so healthy media are never lost. |
+| Video `> 19 MB` | Sends thumbnail (or clean text card if thumbnail is missing) + inline **`▶️ Play full video`** button linking straight to the source MP4 (`video.twimg.com`). |
+| Media URL expired (`403`/`404`/`410`) | Automatically refreshes the tweet once via `/{user}/status/{tweetId}` and retries delivery. |
+| Telegram HTTP `429` | If `retry_after <= 10s`, waits with jitter and retries; if `> 10s`, stops early and schedules retry in `retry_queue` without timing out the Worker. |
+| Telegram HTTP `403` / `chat not found` | Automatically marks only that recipient chat `disabled` so other chats continue receiving normally. |
+| FxTwitter transient `404` / `5xx` / `429` | Retries with Exponential Backoff + Jitter and `Cache-Control: no-cache`, fails over across `FXTWITTER_BASE_URLS`, and opens Circuit Breaker after repeated upstream failures. |
+| Poison-pill tweet (repeated failures) | Retries up to 5 times in `retry_queue`, then moves to `dead_letter` (DLQ) and sends a 6h-cooldown Admin Alert without blocking newer posts. |
+| FxTwitter `/statuses` HTTP `500` | Defaults to `/media`; falls back to `/media` automatically when `INCLUDE_REPOSTS=true`. |
+
+---
+
+## 7. Local Development, Testing & Backup/Restore
+
+### Run automated unit & failure-injection tests
+
+Requires **Node.js 22+** (`node:sqlite` built-in):
 
 ```powershell
 cd cloudflare_worker
 node --experimental-sqlite --test tests\worker.test.mjs
 ```
 
-## Inspiration & License
+### Run locally against real local D1 (`wrangler dev`)
 
-Inspired by [`Mehran/x-monitor`](https://github.com/Mehran/x-monitor) and powered by [`FxEmbed / FixTweet`](https://github.com/FxEmbed/FxEmbed). Released under the [MIT License](LICENSE).
+```powershell
+cd cloudflare_worker
+
+# 1. Apply D1 schema locally
+npx wrangler d1 migrations apply STATE_DB --local
+
+# 2. Create .dev.vars (git-ignored) with local test values
+@"
+TELEGRAM_BOT_TOKEN=123456:TEST_TOKEN
+TELEGRAM_CHAT_ID=-1001234567890
+TRIGGER_KEY=local-test-trigger-key
+ADMIN_USER_ID=123456789
+"@ | Set-Content -Path .dev.vars -Encoding UTF8
+
+# 3. Start local Worker
+npx wrangler dev --port 8787 --local
+```
+
+Test endpoints in a second PowerShell window:
+
+```powershell
+$base = "http://127.0.0.1:8787"
+$headers = @{ "X-Trigger-Key" = "local-test-trigger-key" }
+
+Invoke-RestMethod "$base/health"
+Invoke-RestMethod "$base/status" -Headers $headers | ConvertTo-Json -Depth 5
+Invoke-RestMethod "$base/run?dry_run=1" -Method Post -Headers $headers | ConvertTo-Json -Depth 5
+```
+
+### Backup & Restore D1 State
+
+```powershell
+# Export backup to file
+Invoke-RestMethod "https://<your-worker>.workers.dev/export" -Headers @{ "X-Trigger-Key" = "<TRIGGER_KEY>" } |
+  ConvertTo-Json -Depth 8 | Set-Content backup.json -Encoding UTF8
+
+# Validate backup (dry run) before restoring
+Get-Content backup.json -Raw |
+  Invoke-RestMethod "https://<your-worker>.workers.dev/restore?dry_run=1" -Method Post -Headers @{ "X-Trigger-Key" = "<TRIGGER_KEY>" } -ContentType "application/json"
+
+# Restore backup
+Get-Content backup.json -Raw |
+  Invoke-RestMethod "https://<your-worker>.workers.dev/restore" -Method Post -Headers @{ "X-Trigger-Key" = "<TRIGGER_KEY>" } -ContentType "application/json"
+```
+
+---
+
+## Inspiration & Special Thanks
+
+Special thanks to the open-source projects that inspired and power parts of this workflow:
+
+- [`Mehran/x-monitor`](https://github.com/Mehran/x-monitor) — for the Cloudflare Worker cron pattern, no-auth timeline polling ideas, and the inline **▶️ Play** card fallback for oversized videos.
+- [`FxEmbed / FixTweet`](https://github.com/FxEmbed/FxEmbed) (`api.fxtwitter.com`) — for providing the free, no-auth public API that makes fetching X media metadata possible without API keys.
+
+---
+
+## Disclaimer
+
+- **Independent Project:** `tw-to-tg` is an independent open-source tool and is not affiliated with, endorsed by, or associated with X Corp. (Twitter), Telegram, or FxEmbed/FxTwitter.
+- **Responsible Use & Copyright:** Intended for personal media archiving and educational purposes only. Users are solely responsible for complying with X's Terms of Service, Telegram's Terms of Service, and all applicable copyright and privacy laws when archiving or redistributing media.
+- **Third-Party Availability:** This project relies on public third-party endpoints (such as `api.fxtwitter.com`) that may change, rate-limit, or experience downtime without notice.
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).

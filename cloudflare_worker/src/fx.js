@@ -157,14 +157,14 @@ async function getJsonWithRetry(
   url,
   fetchImpl = fetch,
   maxAttempts = 3,
-  { retryOn404 = true, baseDelayMs = 400, timeoutMs = 15000 } = {}
+  { retryOn404 = true, forceNoCache = false, baseDelayMs = 400, timeoutMs = 15000 } = {}
 ) {
   let lastError = null;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     let customWaitMs = null;
     try {
       const headers = { 'User-Agent': USER_AGENT, Accept: 'application/json' };
-      if (attempt > 0) headers['Cache-Control'] = 'no-cache';
+      if (forceNoCache || attempt > 0) headers['Cache-Control'] = 'no-cache';
       const res = await fetchWithTimeout(url, { headers }, { timeoutMs, fetchImpl });
 
       if (res.status === 429) {
@@ -446,9 +446,9 @@ export async function lookupProfileDetailed(
     baseUrl = DEFAULT_BASE_URL,
     baseUrls = null,
     fetchImpl = fetch,
-    maxAttempts = 3,
-    baseDelayMs = 400,
-    timeoutMs = 15000,
+    maxAttempts = 2,
+    baseDelayMs = 300,
+    timeoutMs = 7000,
   } = {}
 ) {
   const clean = String(username || '').trim().replace(/^@+/, '');
@@ -461,33 +461,65 @@ export async function lookupProfileDetailed(
       ? baseUrls.map((u) => String(u).replace(/\/+$/, ''))
       : [String(baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, '')];
 
+  const probeV1Profile = async (upstream) => {
+    const profileUrl = `${upstream}/${encodeURIComponent(clean)}`;
+    const data = await getJsonWithRetry(profileUrl, fetchImpl, 1, {
+      retryOn404: false,
+      baseDelayMs,
+      timeoutMs: Math.min(5000, timeoutMs),
+    });
+    const user = data?.user || null;
+    if (!user) return null;
+    if (user.protected === true) {
+      return {
+        status: 'protected',
+        user,
+        errorCode: ErrorCodes.FX_403_PROTECTED,
+        message: 'Account is protected/private',
+      };
+    }
+    return { status: 'ok', user, errorCode: null, message: '' };
+  };
+
   let lastErr = null;
   for (let idx = 0; idx < upstreams.length; idx++) {
-    const url = `${upstreams[idx]}/${encodeURIComponent(clean)}`;
+    const upstream = upstreams[idx];
+    // Primary: FxTwitter v2 /2/profile/<user>/media (~0.4s and reliable); v1 /<user> is slow (6-8s+) and intermittently 404s.
+    const mediaUrl = `${upstream}/2/profile/${encodeURIComponent(clean)}/media`;
     try {
-      const data = await getJsonWithRetry(url, fetchImpl, maxAttempts, {
+      const mediaData = await getJsonWithRetry(mediaUrl, fetchImpl, maxAttempts, {
         retryOn404: true,
+        forceNoCache: false,
         baseDelayMs,
         timeoutMs,
       });
-      const user = data?.user || null;
-      if (!user) {
+      const results = Array.isArray(mediaData?.results) ? mediaData.results : [];
+      const picked = results.find((r) => r && !r.reposted_by && r.author) || results.find((r) => r && r.author);
+      if (picked?.author) {
         return {
-          status: 'not_found',
-          user: null,
-          errorCode: ErrorCodes.FX_404_NOT_FOUND,
-          message: 'Profile not returned',
+          status: 'ok',
+          user: {
+            screen_name: picked.author.screen_name ? String(picked.author.screen_name) : clean,
+            id: picked.author.id ? String(picked.author.id) : null,
+            protected: false,
+          },
+          errorCode: null,
+          message: '',
         };
       }
-      if (user.protected === true) {
-        return {
-          status: 'protected',
-          user,
-          errorCode: ErrorCodes.FX_403_PROTECTED,
-          message: 'Account is protected/private',
-        };
+      // Empty /media results: probe v1 once to grab x_user_id / protected flag if available
+      try {
+        const v1 = await probeV1Profile(upstream);
+        if (v1) return v1;
+      } catch {
+        // Ignore slow/flaky v1 failure when /media already returned 200 OK
       }
-      return { status: 'ok', user, errorCode: null, message: '' };
+      return {
+        status: 'ok',
+        user: { screen_name: clean, id: null, protected: false },
+        errorCode: null,
+        message: '',
+      };
     } catch (err) {
       lastErr = err;
       if (idx + 1 < upstreams.length && isFailoverEligible(err)) continue;
@@ -498,6 +530,18 @@ export async function lookupProfileDetailed(
         return { status: 'protected', user: null, errorCode: err.errorCode, message: err.message };
       }
       if (err?.status === 404 || err?.errorCode === ErrorCodes.FX_404_NOT_FOUND) {
+        // Fallback: check v1 profile once (covers zero-media or v1-only accounts)
+        try {
+          const v1 = await probeV1Profile(upstream);
+          if (v1) return v1;
+        } catch (v1Err) {
+          if (v1Err?.errorCode === ErrorCodes.FX_403_SUSPENDED) {
+            return { status: 'suspended', user: null, errorCode: v1Err.errorCode, message: v1Err.message };
+          }
+          if (v1Err?.errorCode === ErrorCodes.FX_403_PROTECTED) {
+            return { status: 'protected', user: null, errorCode: v1Err.errorCode, message: v1Err.message };
+          }
+        }
         return { status: 'not_found', user: null, errorCode: ErrorCodes.FX_404_NOT_FOUND, message: err.message };
       }
       return {

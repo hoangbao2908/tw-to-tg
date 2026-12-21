@@ -175,6 +175,46 @@ function parseJsonArray(raw) {
   }
 }
 
+export function parseAllowedAccounts(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  let parsed = raw;
+  if (typeof raw === 'string') {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!Array.isArray(parsed)) return null;
+  const seen = new Set();
+  const list = [];
+  for (const item of parsed) {
+    const key = normUser(item);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    list.push(key);
+  }
+  return list;
+}
+
+export async function resolveAccountKey(db, accountKeyOrUsername) {
+  const key = normUser(accountKeyOrUsername);
+  if (!key) return '';
+  const direct = await db
+    .prepare('SELECT account_key FROM accounts WHERE account_key = ? LIMIT 1')
+    .bind(key)
+    .first();
+  if (direct?.account_key) return normUser(direct.account_key);
+
+  const byUsername = await db
+    .prepare('SELECT account_key FROM accounts WHERE LOWER(username) = ? LIMIT 1')
+    .bind(key)
+    .first();
+  if (byUsername?.account_key) return normUser(byUsername.account_key);
+
+  return key;
+}
+
 async function runBatchChunked(db, stmts, chunkSize = 50) {
   for (let i = 0; i < stmts.length; i += chunkSize) {
     const chunk = stmts.slice(i, i + chunkSize);
@@ -187,9 +227,7 @@ async function runBatchChunked(db, stmts, chunkSize = 50) {
 export async function ensureSchema(db) {
   if (!db) throw new Error('Missing D1 binding STATE_DB');
   if (initializedDbs.has(db)) return;
-  for (const stmt of SCHEMA_STATEMENTS) {
-    await db.prepare(stmt).run();
-  }
+  await db.batch(SCHEMA_STATEMENTS.map((stmt) => db.prepare(stmt)));
   initializedDbs.add(db);
 }
 
@@ -537,14 +575,59 @@ export async function addTargetAccount(db, env, username, meta = {}) {
   return { added: true, username: clean, accounts: await getEffectiveAccounts(db, env) };
 }
 
+export async function listMonitoredAccountsWithMeta(db, env) {
+  await seedAccountsIfNeeded(db, env);
+  const res = await db
+    .prepare(
+      `SELECT account_key, username, status, sent_count, last_tweet_id,
+              last_error_code, last_error, last_checked_at
+       FROM accounts
+       WHERE is_monitored = 1
+       ORDER BY added_at ASC, account_key ASC`
+    )
+    .all();
+  return (res?.results || []).map((r) => ({
+    accountKey: normUser(r.account_key),
+    username: r.username,
+    status: r.status || 'active',
+    sentCount: Number(r.sent_count) || 0,
+    lastTweetId: r.last_tweet_id || null,
+    lastErrorCode: r.last_error_code || null,
+    lastError: r.last_error || null,
+    lastCheckedAt: r.last_checked_at || null,
+  }));
+}
+
 export async function removeTargetAccount(db, env, username) {
   await seedAccountsIfNeeded(db, env);
-  const key = normUser(username);
+  const key = await resolveAccountKey(db, username);
   const result = await db
     .prepare('UPDATE accounts SET is_monitored = 0 WHERE account_key = ? AND is_monitored = 1')
     .bind(key)
     .run();
   const removed = Number(result?.meta?.changes || 0) > 0;
+
+  if (removed && key) {
+    const chatsRes = await db
+      .prepare('SELECT chat_id, allowed_accounts_json FROM recipient_chats WHERE allowed_accounts_json IS NOT NULL')
+      .all();
+    const stmts = [];
+    for (const row of chatsRes?.results || []) {
+      const current = parseAllowedAccounts(row.allowed_accounts_json);
+      if (current === null || !current.includes(key)) continue;
+      // Always keep JSON array (even '[]') — NEVER revert to NULL to avoid flooding unrelated accounts.
+      const filtered = current.filter((k) => k !== key);
+      stmts.push(
+        db
+          .prepare('UPDATE recipient_chats SET allowed_accounts_json = ? WHERE chat_id = ?')
+          .bind(JSON.stringify(filtered), String(row.chat_id))
+      );
+    }
+    if (stmts.length) {
+      await runBatchChunked(db, stmts);
+    }
+  }
+
   return { removed, accounts: await getEffectiveAccounts(db, env) };
 }
 
@@ -727,6 +810,166 @@ export async function getEffectiveRecipients(db, env) {
     .prepare("SELECT chat_id FROM recipient_chats WHERE status = 'active' ORDER BY added_at ASC, chat_id ASC")
     .all();
   return (res?.results || []).map((r) => r.chat_id);
+}
+
+export async function listRecipientChats(db, env, { includeDisabled = false } = {}) {
+  await seedRecipientsIfNeeded(db, env);
+  const sql = includeDisabled
+    ? 'SELECT chat_id, title, chat_type, status, allowed_accounts_json, added_at FROM recipient_chats ORDER BY added_at ASC, chat_id ASC'
+    : "SELECT chat_id, title, chat_type, status, allowed_accounts_json, added_at FROM recipient_chats WHERE status = 'active' ORDER BY added_at ASC, chat_id ASC";
+  const res = await db.prepare(sql).all();
+  return (res?.results || []).map((r) => ({
+    chatId: String(r.chat_id),
+    title: r.title || null,
+    chatType: r.chat_type || null,
+    status: r.status || 'active',
+    allowedAccounts: parseAllowedAccounts(r.allowed_accounts_json),
+    addedAt: r.added_at || null,
+  }));
+}
+
+export async function getRecipientChat(db, env, rawChatId) {
+  await seedRecipientsIfNeeded(db, env);
+  const clean = String(rawChatId || '').trim();
+  if (!clean) return null;
+  const r = await db
+    .prepare(
+      'SELECT chat_id, title, chat_type, status, allowed_accounts_json, added_at FROM recipient_chats WHERE chat_id = ? LIMIT 1'
+    )
+    .bind(clean)
+    .first();
+  if (!r) return null;
+  return {
+    chatId: String(r.chat_id),
+    title: r.title || null,
+    chatType: r.chat_type || null,
+    status: r.status || 'active',
+    allowedAccounts: parseAllowedAccounts(r.allowed_accounts_json),
+    addedAt: r.added_at || null,
+  };
+}
+
+export async function updateRecipientChatMeta(
+  db,
+  rawChatId,
+  { title = undefined, chatType = undefined, status = undefined } = {}
+) {
+  const clean = String(rawChatId || '').trim();
+  const existing = await db
+    .prepare('SELECT chat_id, title, chat_type, status FROM recipient_chats WHERE chat_id = ? LIMIT 1')
+    .bind(clean)
+    .first();
+  if (!existing) return { updated: false };
+
+  const nextTitle = title === undefined ? existing.title : title || null;
+  const nextChatType = chatType === undefined ? existing.chat_type : chatType || null;
+  const nextStatus = status === undefined ? existing.status : status || 'active';
+
+  await db
+    .prepare('UPDATE recipient_chats SET title = ?, chat_type = ?, status = ? WHERE chat_id = ?')
+    .bind(nextTitle, nextChatType, nextStatus, clean)
+    .run();
+
+  return { updated: true, chatId: clean, title: nextTitle, chatType: nextChatType, status: nextStatus };
+}
+
+export async function setChatAllowedAccounts(db, env, rawChatId, allowedAccountKeysOrNull) {
+  await seedRecipientsIfNeeded(db, env);
+  const clean = String(rawChatId || '').trim();
+  const existing = await db
+    .prepare('SELECT chat_id FROM recipient_chats WHERE chat_id = ? LIMIT 1')
+    .bind(clean)
+    .first();
+  if (!existing) return { updated: false, reason: 'not_found' };
+
+  if (allowedAccountKeysOrNull === null) {
+    await db
+      .prepare('UPDATE recipient_chats SET allowed_accounts_json = NULL WHERE chat_id = ?')
+      .bind(clean)
+      .run();
+    return { updated: true, chatId: clean, mode: 'all', allowedAccounts: null };
+  }
+
+  const normalized = parseAllowedAccounts(Array.isArray(allowedAccountKeysOrNull) ? allowedAccountKeysOrNull : []) || [];
+  await db
+    .prepare('UPDATE recipient_chats SET allowed_accounts_json = ? WHERE chat_id = ?')
+    .bind(JSON.stringify(normalized), clean)
+    .run();
+  return {
+    updated: true,
+    chatId: clean,
+    mode: normalized.length ? 'custom' : 'none',
+    allowedAccounts: normalized,
+  };
+}
+
+export async function toggleChatAllowedAccount(db, env, rawChatId, accountKeyOrUsername) {
+  await seedRecipientsIfNeeded(db, env);
+  await seedAccountsIfNeeded(db, env);
+  const chat = await getRecipientChat(db, env, rawChatId);
+  if (!chat) return { updated: false, reason: 'chat_not_found' };
+
+  const monitored = await listMonitoredAccountsWithMeta(db, env);
+  const monitoredKeys = monitored.map((a) => a.accountKey);
+  const key = await resolveAccountKey(db, accountKeyOrUsername);
+  if (!key || !monitoredKeys.includes(key)) {
+    return { updated: false, reason: 'account_not_found' };
+  }
+
+  if (chat.allowedAccounts === null) {
+    // Smart Toggle: unchecking one account from All expands into all monitored accounts minus that one.
+    const next = monitoredKeys.filter((k) => k !== key);
+    await setChatAllowedAccounts(db, env, chat.chatId, next);
+    return {
+      updated: true,
+      chatId: chat.chatId,
+      accountKey: key,
+      enabled: false,
+      mode: next.length ? 'custom' : 'none',
+      allowedAccounts: next,
+    };
+  }
+
+  const set = new Set(chat.allowedAccounts);
+  let enabled;
+  if (set.has(key)) {
+    set.delete(key);
+    enabled = false;
+  } else {
+    set.add(key);
+    enabled = true;
+  }
+  const next = Array.from(set);
+  // Keep explicit custom array even when all current accounts are checked so newly /add'd accounts don't auto-leak.
+  await setChatAllowedAccounts(db, env, chat.chatId, next);
+  return {
+    updated: true,
+    chatId: chat.chatId,
+    accountKey: key,
+    enabled,
+    mode: next.length ? 'custom' : 'none',
+    allowedAccounts: next,
+  };
+}
+
+export async function getRecipientsForAccount(db, env, accountKeyOrUsername) {
+  const key = await resolveAccountKey(db, accountKeyOrUsername);
+  const chats = await listRecipientChats(db, env, { includeDisabled: false });
+  return chats
+    .filter((c) => c.allowedAccounts === null || (key && c.allowedAccounts.includes(key)))
+    .map((c) => c.chatId);
+}
+
+export async function getRecipientCountsByAccount(db, env) {
+  const monitored = await listMonitoredAccountsWithMeta(db, env);
+  const activeChats = await listRecipientChats(db, env, { includeDisabled: false });
+  const byAccount = {};
+  for (const acc of monitored) {
+    byAccount[acc.accountKey] = activeChats.filter(
+      (c) => c.allowedAccounts === null || c.allowedAccounts.includes(acc.accountKey)
+    );
+  }
+  return { totalActiveChats: activeChats.length, byAccount };
 }
 
 export async function addRecipientChat(db, env, rawChatId, maxRecipients = 5, meta = {}) {

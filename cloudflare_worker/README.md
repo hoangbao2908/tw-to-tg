@@ -5,7 +5,7 @@ Standalone **24/7 free Cloudflare Worker** (ES modules + **Cloudflare D1** + int
 ## Highlights
 - Archives **photos (`?name=orig`), mixed albums (`sendMediaGroup` with per-item fallback), MP4 videos, and GIFs**, plus optional uncompressed `SEND_AS_DOCUMENT` (`/doc on`) with extension & magic-bytes validation.
 - Resilient delivery: **per-chat idempotency**, **retry queue + Dead-Letter Queue (DLQ)**, **Subrequest Budget Guard (`40/50`)**, **Exponential Backoff + Jitter**, **Circuit Breaker**, and **multi-upstream failover (`FXTWITTER_BASE_URLS`)**.
-- Persists state in **Cloudflare D1 Free Tier** (`STATE_DB`, 11 tables) with atomic poll locking, automatic 1-time migration from legacy `STATE_KV` (`state:v1`), and JSON backup/restore.
+- Persists state in **Cloudflare D1 Free Tier** (`STATE_DB`, 11 tables) with atomic poll locking and JSON backup/restore.
 - Hardened **fail-closed security**: `TRIGGER_KEY` & `ADMIN_USER_ID` required, `POST` + header-only auth (`?key=` disabled), constant-time comparison, SHA-256 webhook secret, and automatic secret redaction in logs/errors.
 - Account lifecycle & observability: tracks `x_user_id`, detects username renames, states (`active`/`paused`/`error`/`suspended`), resumable backfill (`/backfill @user [1-50]`), structured JSON logs (`/logs`, `GET /logs`), and **Admin Alert Digest** (3 critical events, 6h cooldown).
 
@@ -25,8 +25,7 @@ npx wrangler d1 create tw-to-tg-db
 ```
 
 1. Open [wrangler.toml](wrangler.toml) (git-ignored) and paste the returned `database_id` under `[[d1_databases]]` (`binding = "STATE_DB"`).
-2. *(Upgrading from v0.1.0 KV? Keep your existing `[[kv_namespaces]]` `STATE_KV` binding temporarily during the first deploy to auto-migrate `state:v1` into D1 once.)*
-3. Apply the D1 schema migration:
+2. Apply the D1 schema migration:
    ```powershell
    npx wrangler d1 migrations apply STATE_DB --remote
    ```
@@ -56,12 +55,12 @@ Invoke-RestMethod "https://<your-worker>.<subdomain>.workers.dev/status" -Header
 
 Send commands directly in a **private chat** with your bot (restricted to `ADMIN_USER_ID`):
 
-- `/list` — show monitored accounts (`🟢` active, `⏸` paused, `⚠️` error, `🚫` suspended), sent counts, last tweet ID, errors, `/doc`, and `/language`
+- `/list` — show monitored accounts (`🟢` active, `⏸` paused, `⚠️` error, `🚫` suspended), sent counts, channel routing counts, last tweet ID, errors, `/doc`, and `/language`
+- `/route` (aliases: `/channels`, `/filter`, `/listchat`) — open the **Inline Keyboard** menu to choose which X accounts each recipient chat receives (`All` / `Custom` / `Muted`)
 - `/add @user1 [user2] [--force]` — validate via FxTwitter (`x_user_id` dedup) and add account(s) to D1
 - `/remove @user1 [user2]` — stop monitoring account(s)
 - `/pause @user` / `/resume @user` — pause or resume polling an account
-- `/account @user` — inspect X User ID, aliases, error counts, and next retry schedule
-- `/listchat` — list active recipient chats & channels
+- `/account @user` — inspect X User ID, aliases, error counts, subscribed channels, and next retry schedule
 - `/addchat <chat_id>` — verify bot access via `getChat` and add a recipient chat or channel (max 5)
 - `/removechat <chat_id>` — remove a recipient chat or channel
 - `/check [user]` — trigger an immediate poll (protected by D1 poll lock)

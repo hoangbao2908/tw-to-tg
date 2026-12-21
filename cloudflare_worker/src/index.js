@@ -26,11 +26,13 @@ import {
   getLastTweetId,
   getPendingMediaByChat,
   getPollableAccounts,
+  getRecipientsForAccount,
   getRetryQueueCount,
   getTrackedMediaCount,
   hasAccount,
   initStorage,
   listAccountsMap,
+  listRecipientChats,
   markBaseline,
   markMedia,
   normUser,
@@ -168,7 +170,6 @@ export async function processRetryQueue(
   const due = await getDueRetryItems(db, 5);
   if (!due.length) return { processed: 0, succeeded: 0, failed: 0, rateLimited: false, authError: false };
 
-  const recipients = await getEffectiveRecipients(db, env);
   const sendAsDocument = await getEffectiveSendAsDocument(db, env);
   const language = await getEffectiveLanguage(db, env);
   const allowedTypes = parseMediaTypes(env.MEDIA_TYPES);
@@ -189,6 +190,7 @@ export async function processRetryQueue(
       continue;
     }
 
+    const recipients = await getRecipientsForAccount(db, env, item.accountKey || tweet.username);
     const pendingByChat = await getPendingMediaByChat(db, tweet, recipients, { mode: 'backfill' });
     if (!Object.keys(pendingByChat).length) {
       await deleteRetryItem(db, item.tweetId);
@@ -267,7 +269,7 @@ export async function processBackfillJob(
   const includeReposts = String(env.INCLUDE_REPOSTS || 'false').toLowerCase() === 'true';
   const sendAsDocument = await getEffectiveSendAsDocument(db, env);
   const language = await getEffectiveLanguage(db, env);
-  const recipients = await getEffectiveRecipients(db, env);
+  const recipients = await getRecipientsForAccount(db, env, job.account_key || job.username);
   const baseUrls = getFxBaseUrls(env);
   const wrappedFetch = budget ? budget.wrapFetch(fetchImpl) : fetchImpl;
 
@@ -277,6 +279,32 @@ export async function processBackfillJob(
   let cursor = job.cursor || null;
   const remaining = Math.max(0, requested - deliveredCount);
   const batchLimit = Math.min(remaining, Math.max(1, maxPerBatch));
+
+  if (!recipients.length) {
+    if (!dryRun) {
+      await createOrUpdateBackfillJob(db, {
+        jobId: job.job_id || job.jobId,
+        username,
+        requestedCount: requested,
+        deliveredCount,
+        cursor,
+        status: 'paused',
+        lastError: 'No active recipient chats subscribed to this account',
+        createdAt: job.created_at || job.createdAt,
+      });
+    }
+    return {
+      username,
+      fetched: 0,
+      deliveredTweets: 0,
+      deliveredCount,
+      requestedCount: requested,
+      remaining,
+      status: 'paused',
+      noRecipients: true,
+      hasMore: false,
+    };
+  }
 
   if (batchLimit === 0) {
     if (!dryRun) {
@@ -407,7 +435,8 @@ export async function pollAccount(
   const includeReposts = String(env.INCLUDE_REPOSTS || 'false').toLowerCase() === 'true';
   const sendAsDocument = await getEffectiveSendAsDocument(db, env);
   const language = await getEffectiveLanguage(db, env);
-  const recipients = await getEffectiveRecipients(db, env);
+  const recipients = await getRecipientsForAccount(db, env, username);
+  const noRecipients = recipients.length === 0;
   const maxPages = Math.max(1, Number(env.MAX_PAGES_PER_POLL) || 1);
   const maxTweets = Math.max(1, Number(env.MAX_TWEETS_PER_RUN) || 5);
   const baseUrls = getFxBaseUrls(env);
@@ -435,7 +464,15 @@ export async function pollAccount(
     if (!dryRun && !isNew) {
       await recordAccountSuccess(db, username, {});
     }
-    return { username, fetched: 0, deliveredTweets: 0, failedTweets: 0, baseline: false, deferred: false };
+    return {
+      username,
+      fetched: 0,
+      deliveredTweets: 0,
+      failedTweets: 0,
+      baseline: false,
+      deferred: false,
+      noRecipients,
+    };
   }
 
   const nonReposts = tweets.filter((t) => !t.isRepost);
@@ -457,7 +494,15 @@ export async function pollAccount(
         });
       }
     }
-    return { username, fetched: tweets.length, deliveredTweets: 0, failedTweets: 0, baseline: true, deferred: false };
+    return {
+      username,
+      fetched: tweets.length,
+      deliveredTweets: 0,
+      failedTweets: 0,
+      baseline: true,
+      deferred: false,
+      noRecipients,
+    };
   }
 
   if (backfill > 0) {
@@ -508,7 +553,15 @@ export async function pollAccount(
       if (res.failed.length) failedTweets++;
       if (res.authError || res.rateLimited) break;
     }
-    return { username, fetched: tweets.length, deliveredTweets, failedTweets, baseline: false, deferred: false };
+    return {
+      username,
+      fetched: tweets.length,
+      deliveredTweets,
+      failedTweets,
+      baseline: false,
+      deferred: false,
+      noRecipients,
+    };
   }
 
   const candidates = [];
@@ -604,6 +657,7 @@ export async function pollAccount(
     failedTweets,
     baseline: false,
     deferred,
+    noRecipients,
     rateLimited,
     authError: authError ? redactSecrets(authError.message, env) : null,
   };
@@ -869,6 +923,7 @@ export default {
         storage: 'd1',
         targetAccounts: await getEffectiveAccounts(db, env),
         recipientChats: await getEffectiveRecipients(db, env),
+        recipientDetails: await listRecipientChats(db, env, { includeDisabled: true }),
         sendAsDocument: await getEffectiveSendAsDocument(db, env),
         language: await getEffectiveLanguage(db, env),
         accounts: await listAccountsMap(db),

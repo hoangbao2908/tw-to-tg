@@ -2,7 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 
-import { deriveWebhookSecret, handleTelegramUpdate, isAuthorizedMessage } from '../src/bot.js';
+import {
+  deriveWebhookSecret,
+  handleTelegramUpdate,
+  isAuthorizedCallback,
+  isAuthorizedMessage,
+  setupTelegramWebhook,
+} from '../src/bot.js';
 import { fetchProfile, fetchUserMedia, normalizePhotoUrl, parseFxTwitterStatus } from '../src/fx.js';
 import worker, { pollAccount, processBackfillJob, runPoll } from '../src/index.js';
 import { sendAdminAlert } from '../src/logger.js';
@@ -11,9 +17,15 @@ import { redactSecrets } from '../src/security.js';
 import {
   acquirePollLock,
   getEffectiveAccounts,
+  getRecipientChat,
   initStorage,
   listDeadLetter,
+  listRecipientChats,
   releasePollLock,
+  removeTargetAccount,
+  setChatAllowedAccounts,
+  toggleChatAllowedAccount,
+  updateRecipientChatMeta,
   upsertRetryItem,
 } from '../src/storage.js';
 import {
@@ -709,4 +721,419 @@ test('poll lock, KV auto-migration, backup/restore, and redactSecrets work clean
     null
   );
   assert.equal((await dryRes.json()).dryRun, true);
+});
+
+test('per-chat routing isolates All (NULL), Custom ([nasa]), and Muted ([]) across poll, retry, and backfill', async () => {
+  const db = createMemoryD1();
+  const env = {
+    STATE_DB: db,
+    TARGET_ACCOUNTS: 'NASA,SpaceX',
+    TELEGRAM_BOT_TOKEN: '123:TEST',
+    TELEGRAM_CHAT_ID: '-100111,-100222,-100333',
+    ADMIN_USER_ID: '42',
+    SEND_DELAY_MS: '0',
+  };
+  await initStorage(env);
+  await listRecipientChats(db, env, { includeDisabled: true });
+  await setChatAllowedAccounts(db, env, '-100222', ['nasa']);
+  await setChatAllowedAccounts(db, env, '-100333', []);
+
+  let phase = 1;
+  const sent = [];
+  const mockFetch = async (url, init = {}) => {
+    const s = String(url);
+    if (s.includes('/2/profile/NASA/media')) {
+      const id = phase === 1 ? '100' : '101';
+      return new Response(
+        JSON.stringify({
+          code: 200,
+          results: [{ id, text: 'nasa', author: { screen_name: 'NASA' }, media: { all: [{ type: 'photo', id: `np${id}`, url: `https://pbs.twimg.com/media/n${id}.jpg` }] } }],
+        }),
+        { status: 200 }
+      );
+    }
+    if (s.includes('/2/profile/SpaceX/media')) {
+      const id = phase === 1 ? '200' : '201';
+      return new Response(
+        JSON.stringify({
+          code: 200,
+          results: [{ id, text: 'sx', author: { screen_name: 'SpaceX' }, media: { all: [{ type: 'photo', id: `sp${id}`, url: `https://pbs.twimg.com/media/s${id}.jpg` }] } }],
+        }),
+        { status: 200 }
+      );
+    }
+    if (s.includes('api.telegram.org/bot')) {
+      const body = JSON.parse(init.body);
+      sent.push(`${body.chat_id}:${body.photo.split('/').pop()}`);
+      return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  // Phase 1: baseline
+  await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0 });
+  // Phase 2: new posts -> -100111 gets both, -100222 gets only NASA, -100333 gets none
+  phase = 2;
+  await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0 });
+  assert.deepEqual(
+    sent.sort(),
+    ['-100111:n101.jpg?name=orig', '-100111:s201.jpg?name=orig', '-100222:n101.jpg?name=orig'].sort()
+  );
+
+  // Retry queue respects updated filter: queue SpaceX tweet, mute -100111 too, ensure it drops cleanly without sending
+  await upsertRetryItem(db, {
+    tweetId: '999',
+    accountKey: 'spacex',
+    payload: {
+      tweetId: '999',
+      username: 'SpaceX',
+      authorUsername: 'SpaceX',
+      text: 'retry',
+      url: 'https://x.com/SpaceX/status/999',
+      media: [{ type: 'photo', mediaId: 'r999', url: 'https://pbs.twimg.com/media/r999.jpg' }],
+    },
+    errorCode: ErrorCodes.TG_5XX,
+    error: 'temp',
+  });
+  await db.prepare("UPDATE retry_queue SET next_retry_at = '2020-01-01T00:00:00Z'").run();
+  await setChatAllowedAccounts(db, env, '-100111', []);
+  sent.length = 0;
+  await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0 });
+  assert.deepEqual(sent, []);
+
+  // Backfill job pauses cleanly when 0 active recipients subscribe to account
+  const bfRes = await processBackfillJob(
+    { jobId: 'bf_muted', username: 'SpaceX', requestedCount: 3, deliveredCount: 0, cursor: null, status: 'running' },
+    db,
+    env,
+    { fetchImpl: mockFetch, sendDelayMs: 0 }
+  );
+  assert.equal(bfRes.status, 'paused');
+  assert.equal(bfRes.noRecipients, true);
+});
+
+test('smart toggle, /remove cleanup without reverting [] to NULL, and backup/restore preserve allowed_accounts_json', async () => {
+  const db = createMemoryD1();
+  const env = {
+    STATE_DB: db,
+    TARGET_ACCOUNTS: 'NASA,SpaceX,ESA',
+    TELEGRAM_BOT_TOKEN: '123:TEST',
+    TELEGRAM_CHAT_ID: '-100111',
+    TRIGGER_KEY: 'tk-123',
+    ADMIN_USER_ID: '42',
+  };
+  await initStorage(env);
+  await listRecipientChats(db, env, { includeDisabled: true });
+
+  // From NULL (All), unchecking NASA expands to ['spacex', 'esa']
+  const t1 = await toggleChatAllowedAccount(db, env, '-100111', 'NASA');
+  assert.equal(t1.enabled, false);
+  assert.deepEqual(t1.allowedAccounts.sort(), ['esa', 'spacex']);
+
+  // Checking NASA back keeps explicit custom array (does not auto-revert to NULL)
+  const t2 = await toggleChatAllowedAccount(db, env, '-100111', 'nasa');
+  assert.equal(t2.enabled, true);
+  assert.equal(Array.isArray(t2.allowedAccounts), true);
+  assert.equal(t2.allowedAccounts.length, 3);
+
+  // Set only ['nasa'], then remove @NASA -> MUST become [] (NOT NULL)
+  await setChatAllowedAccounts(db, env, '-100111', ['nasa']);
+  await removeTargetAccount(db, env, 'NASA');
+  const afterRemove = await getRecipientChat(db, env, '-100111');
+  assert.deepEqual(afterRemove.allowedAccounts, []);
+
+  // GET /status includes recipientDetails
+  const statusRes = await worker.fetch(
+    new Request('https://example.workers.dev/status', { headers: { 'X-Trigger-Key': 'tk-123' } }),
+    env,
+    null
+  );
+  const statusJson = await statusRes.json();
+  assert.equal(Array.isArray(statusJson.recipientDetails), true);
+  assert.deepEqual(statusJson.recipientDetails[0].allowedAccounts, []);
+
+  // Export & restore preserve allowed_accounts_json
+  const exportRes = await worker.fetch(
+    new Request('https://example.workers.dev/export', { headers: { 'X-Trigger-Key': 'tk-123' } }),
+    env,
+    null
+  );
+  const backup = await exportRes.json();
+  await setChatAllowedAccounts(db, env, '-100111', null);
+  await worker.fetch(
+    new Request('https://example.workers.dev/restore', {
+      method: 'POST',
+      headers: { 'X-Trigger-Key': 'tk-123', 'Content-Type': 'application/json' },
+      body: JSON.stringify(backup),
+    }),
+    env,
+    null
+  );
+  const restored = await getRecipientChat(db, env, '-100111');
+  assert.deepEqual(restored.allowedAccounts, []);
+});
+
+test('setupTelegramWebhook registers callback_query and callback auth is fail-closed', async () => {
+  const calls = [];
+  const mockFetch = async (url, init = {}) => {
+    const method = String(url).split('/').pop();
+    calls.push({ method, body: JSON.parse(init.body) });
+    return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+  };
+  const env = {
+    STATE_DB: createMemoryD1(),
+    TELEGRAM_BOT_TOKEN: '123:TEST',
+    TRIGGER_KEY: 'secret-key',
+    ADMIN_USER_ID: '42',
+  };
+
+  await setupTelegramWebhook(new Request('https://example.workers.dev/setup-webhook', { method: 'POST' }), env, {
+    fetchImpl: mockFetch,
+  });
+  const setWh = calls.find((c) => c.method === 'setWebhook');
+  assert.deepEqual(setWh.body.allowed_updates, ['message', 'callback_query']);
+  const setCmd = calls.find((c) => c.method === 'setMyCommands');
+  assert.ok(setCmd.body.commands.some((c) => c.command === 'route'));
+
+  // Non-admin clicking button where message.from.id is bot (id: 42) must still be REJECTED
+  assert.equal(
+    isAuthorizedCallback(
+      { id: 'cb1', from: { id: 999 }, message: { from: { id: 42 }, chat: { id: 42 } }, data: 'rt:ls' },
+      env
+    ),
+    false
+  );
+  assert.equal(isAuthorizedCallback({ id: 'cb2', from: { id: 42 }, data: 'rt:ls' }, {}), false);
+  assert.equal(isAuthorizedCallback({ id: 'cb3', from: { id: 42 }, data: 'rt:ls' }, env), true);
+});
+
+test('Inline Keyboard flow (/route, pagination, toggle, All/None, message-not-modified, forward quick-add, re-enable)', async () => {
+  const db = createMemoryD1();
+  const manyAccounts = Array.from({ length: 10 }, (_, i) => `Acc${i + 1}`).join(',');
+  const env = {
+    STATE_DB: db,
+    TARGET_ACCOUNTS: manyAccounts,
+    TELEGRAM_BOT_TOKEN: '123:TEST',
+    TELEGRAM_CHAT_ID: '-100111',
+    ADMIN_USER_ID: '42',
+    BOT_LANGUAGE: 'vi',
+  };
+  await initStorage(env);
+
+  const tgCalls = [];
+  let simulateNotModified = false;
+  const mockFetch = async (url, init = {}) => {
+    const method = String(url).split('/').pop();
+    const body = JSON.parse(init.body);
+    tgCalls.push({ method, body });
+    if (method === 'getChat') {
+      return new Response(
+        JSON.stringify({ ok: true, result: { id: body.chat_id, title: `Channel ${body.chat_id}`, type: 'channel' } }),
+        { status: 200 }
+      );
+    }
+    if (method === 'editMessageText' && simulateNotModified) {
+      return new Response(JSON.stringify({ ok: false, description: 'Bad Request: message is not modified' }), {
+        status: 400,
+      });
+    }
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 99 } }), { status: 200 });
+  };
+
+  // Unauthorized callback gets answerCallbackQuery alert and no DB mutation
+  const unauthRes = await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: 'cb_unauth',
+        from: { id: 999 },
+        message: { chat: { id: 999 }, message_id: 1, from: { id: 42 } },
+        data: 'rt:none:-100111:0',
+      },
+    },
+    env,
+    { fetchImpl: mockFetch }
+  );
+  assert.equal(unauthRes.unauthorized, true);
+  assert.equal((await getRecipientChat(db, env, '-100111')).allowedAccounts, null);
+
+  // /route opens channel list with hydrated title and inline button
+  await handleTelegramUpdate(
+    { message: { text: '/route', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+    env,
+    { fetchImpl: mockFetch }
+  );
+  const routeMsg = tgCalls.filter((c) => c.method === 'sendMessage').at(-1);
+  assert.ok(routeMsg.body.text.includes('Channel -100111'));
+  assert.equal(routeMsg.body.reply_markup.inline_keyboard[0][0].callback_data, 'rt:c:-100111:0');
+
+  const cb = (data) =>
+    handleTelegramUpdate(
+      {
+        callback_query: {
+          id: `cb_${data}`,
+          from: { id: 42 },
+          message: { chat: { id: 42 }, message_id: 99 },
+          data,
+        },
+      },
+      env,
+      { fetchImpl: mockFetch }
+    );
+
+  // Open channel config page 0 -> 8 accounts + pagination row (2 pages)
+  await cb('rt:c:-100111:0');
+  const page0Edit = tgCalls.filter((c) => c.method === 'editMessageText').at(-1);
+  const allDataPage0 = page0Edit.body.reply_markup.inline_keyboard.flat().map((b) => b.callback_data);
+  assert.ok(allDataPage0.includes('rt:c:-100111:1'));
+  for (const cd of allDataPage0) {
+    assert.ok(Buffer.byteLength(cd, 'utf8') <= 64, `callback_data too long: ${cd}`);
+  }
+
+  // Navigate to page 1 and toggle acc9 off
+  await cb('rt:t:-100111:acc9:1');
+  const afterToggle = await getRecipientChat(db, env, '-100111');
+  assert.equal(afterToggle.allowedAccounts.length, 9);
+  assert.equal(afterToggle.allowedAccounts.includes('acc9'), false);
+
+  // Clear all -> []
+  await cb('rt:none:-100111:1');
+  assert.deepEqual((await getRecipientChat(db, env, '-100111')).allowedAccounts, []);
+
+  // All -> NULL (and tolerate message is not modified)
+  await cb('rt:all:-100111:0');
+  assert.equal((await getRecipientChat(db, env, '-100111')).allowedAccounts, null);
+  simulateNotModified = true;
+  const dupAll = await cb('rt:all:-100111:0');
+  assert.equal(dupAll.handled, true);
+  simulateNotModified = false;
+
+  // Forward channel post -> quick-add button -> click ch:add:-100555
+  await handleTelegramUpdate(
+    {
+      message: {
+        from: { id: 42 },
+        chat: { id: 42, type: 'private' },
+        forward_origin: { chat: { id: -100555, title: 'Art Channel', type: 'channel' } },
+      },
+    },
+    env,
+    { fetchImpl: mockFetch }
+  );
+  const fwdMsg = tgCalls.filter((c) => c.method === 'sendMessage').at(-1);
+  assert.equal(fwdMsg.body.reply_markup.inline_keyboard[0][0].callback_data, 'ch:add:-100555');
+
+  await cb('ch:add:-100555');
+  assert.ok(await getRecipientChat(db, env, '-100555'));
+
+  // Disable channel, then re-enable via rt:en
+  await updateRecipientChatMeta(db, '-100555', { status: 'disabled' });
+  await cb('rt:en:-100555');
+  assert.equal((await getRecipientChat(db, env, '-100555')).status, 'active');
+
+  // Close menu
+  await cb('rt:x');
+  assert.ok(tgCalls.some((c) => c.method === 'answerCallbackQuery'));
+});
+
+test('/add uses fast v2 /media first, falls back to v1 profile when /media 404s, and offers 1-tap force-add when both 404', async () => {
+  const db = createMemoryD1();
+  const env = {
+    STATE_DB: db,
+    TARGET_ACCOUNTS: 'NASA',
+    TELEGRAM_BOT_TOKEN: '123:TEST',
+    TELEGRAM_CHAT_ID: '-100111',
+    ADMIN_USER_ID: '42',
+  };
+  await initStorage(env);
+
+  const fxCalls = [];
+  const tgCalls = [];
+  const mockFetch = async (url, init = {}) => {
+    const s = String(url);
+    if (s.includes('fxtwitter.com')) {
+      fxCalls.push(s);
+    }
+    if (s.endsWith('/ianpicts')) {
+      return new Response(JSON.stringify({ code: 404, message: 'User not found' }), { status: 404 });
+    }
+    if (s.includes('/2/profile/ianpicts/media')) {
+      return new Response(
+        JSON.stringify({
+          code: 200,
+          results: [
+            {
+              id: '501',
+              text: 'pic',
+              author: { id: '1790917576366985217', screen_name: 'ianpicts' },
+              media: { all: [{ type: 'photo', id: 'p501', url: 'https://pbs.twimg.com/media/p501.jpg' }] },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (s.includes('/2/profile/ZeroMedia/media')) {
+      return new Response(JSON.stringify({ code: 404, message: 'User not found' }), { status: 404 });
+    }
+    if (s.endsWith('/ZeroMedia')) {
+      return new Response(
+        JSON.stringify({ code: 200, user: { id: '987654321', screen_name: 'ZeroMedia', protected: false } }),
+        { status: 200 }
+      );
+    }
+    if (s.endsWith('/GhostUser') || s.includes('/2/profile/GhostUser/media')) {
+      return new Response(JSON.stringify({ code: 404, message: 'User not found' }), { status: 404 });
+    }
+    if (s.includes('api.telegram.org/bot')) {
+      const method = s.split('/').pop();
+      tgCalls.push({ method, body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 77 } }), { status: 200 });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  // 1) /media 200 succeeds in 1 FxTwitter request without ever hitting slow v1 /ianpicts
+  await handleTelegramUpdate(
+    { message: { text: '/add ianpicts', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+    env,
+    { fetchImpl: mockFetch }
+  );
+  assert.equal(fxCalls.length, 1);
+  assert.ok(fxCalls[0].includes('/2/profile/ianpicts/media'));
+  const accRow = await db.prepare('SELECT * FROM accounts WHERE account_key = ?').bind('ianpicts').first();
+  assert.ok(accRow);
+  assert.equal(accRow.x_user_id, '1790917576366985217');
+
+  // 2) /media 404 -> falls back to v1 profile /ZeroMedia and resolves x_user_id
+  await handleTelegramUpdate(
+    { message: { text: '/add ZeroMedia', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+    env,
+    { fetchImpl: mockFetch }
+  );
+  const zeroRow = await db.prepare('SELECT * FROM accounts WHERE account_key = ?').bind('zeromedia').first();
+  assert.ok(zeroRow);
+  assert.equal(zeroRow.x_user_id, '987654321');
+
+  // 3) Both endpoints 404 -> rejected with 1-tap ac:add:GhostUser button -> click adds it
+  await handleTelegramUpdate(
+    { message: { text: '/add @GhostUser', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+    env,
+    { fetchImpl: mockFetch }
+  );
+  const rejectMsg = tgCalls.filter((c) => c.method === 'sendMessage').at(-1);
+  assert.equal(rejectMsg.body.reply_markup.inline_keyboard[0][0].callback_data, 'ac:add:GhostUser');
+
+  await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: 'cb_force',
+        from: { id: 42 },
+        message: { chat: { id: 42 }, message_id: 77 },
+        data: 'ac:add:GhostUser',
+      },
+    },
+    env,
+    { fetchImpl: mockFetch }
+  );
+  assert.ok((await getEffectiveAccounts(db, env)).includes('GhostUser'));
 });

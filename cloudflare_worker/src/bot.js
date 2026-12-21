@@ -11,10 +11,15 @@ import {
   getEffectiveLanguage,
   getEffectiveRecipients,
   getEffectiveSendAsDocument,
+  getRecipientChat,
+  getRecipientCountsByAccount,
+  getRecipientsForAccount,
   initStorage,
   listAccountsMap,
   listBackfillJobs,
   listDeadLetter,
+  listMonitoredAccountsWithMeta,
+  listRecipientChats,
   normUser,
   normalizeLanguage,
   queryLogs,
@@ -23,18 +28,23 @@ import {
   removeTargetAccount,
   requeueDeadLetter,
   setAccountStatus,
+  setChatAllowedAccounts,
   setLanguage,
   setSendAsDocument,
+  toggleChatAllowedAccount,
   updateBackfillJobStatus,
+  updateRecipientChatMeta,
 } from './storage.js';
 import { callTelegram, escapeHtml } from './telegram.js';
 
 export { deriveWebhookSecret };
 
 const MAX_RECIPIENTS = 5;
+const ROUTE_PAGE_SIZE = 8; // 2 columns x 4 rows
 
 const BOT_COMMANDS = [
   { command: 'list', description: 'List monitored X accounts & status' },
+  { command: 'route', description: 'Select X accounts per chat (inline menu)' },
   { command: 'add', description: 'Add X account(s): /add user1 [--force]' },
   { command: 'remove', description: 'Remove X account(s): /remove user1' },
   { command: 'pause', description: 'Pause monitoring an account: /pause user' },
@@ -73,6 +83,7 @@ const BOT_STRINGS = {
       '/resume <code>@user</code> — Resume polling an account',
       '/account <code>@user</code> — Inspect account details',
       '/listchat — List recipient chats &amp; channels',
+      '/route — Select which X accounts each chat receives (inline menu)',
       '/addchat <code>&lt;chat_id&gt;</code> — Add a recipient chat or channel (max 5)',
       '/removechat <code>&lt;chat_id&gt;</code> — Remove a recipient chat or channel',
       '/check <code>[user]</code> — Poll for new media right now',
@@ -172,6 +183,53 @@ const BOT_STRINGS = {
     backupCaption: (accounts, media) =>
       `💾 tw-to-tg D1 backup (v2) — ${accounts} account(s), ${media} tracked media row(s).`,
     backupFailed: (err) => `❌ Backup failed: ${err}`,
+    routeHeader: (count, max) => `<b>📬 Account Routing per Chat (${count}/${max})</b>`,
+    routeSub: 'Tap a chat to choose which X accounts it receives:',
+    routeEmpty: 'No recipient chats configured. Forward a post from a channel here or use <code>/addchat &lt;chat_id&gt;</code>.',
+    routeTip: '<i>Tip: forward any post from a Channel here to add it with one tap.</i>',
+    routeModeAll: '🌐 All',
+    routeModeAllFull: '🌐 All accounts (auto-includes newly added)',
+    routeModeCustom: (selected, total) => `🎯 ${selected}/${total}`,
+    routeModeCustomFull: (selected, total) => `🎯 Custom (${selected}/${total} accounts)`,
+    routeModeMuted: (total) => `🔇 Muted (0/${total})`,
+    routeModeMutedFull: (total) => `🔇 Muted (0/${total} accounts)`,
+    routeDisabledBadge: 'disabled',
+    routeDisabledNote: '⛔ <i>This chat is currently disabled (e.g., bot was kicked or blocked). Re-enable after restoring bot access.</i>',
+    routeCfgHeader: (label) => `⚙️ <b>${label}</b>`,
+    routeCfgChatId: (id) => `🆔 Chat ID: <code>${id}</code>`,
+    routeCfgMode: (mode) => `📌 Mode: ${mode}`,
+    routeCfgHint: '<i>Changes save automatically on every tap.</i>',
+    routeNoAccounts: 'No monitored X accounts yet. Use <code>/add @username</code> first.',
+    btnRefreshNames: '🔄 Refresh names',
+    btnClose: '✖️ Close',
+    btnDone: '✖️ Done',
+    btnBackToChats: '⬅️ Chats',
+    btnPrev: '⬅️ Prev',
+    btnNext: 'Next ➡️',
+    btnAll: '🌐 All',
+    btnClearAll: '☐ Clear all',
+    btnReenable: '🔁 Re-enable chat',
+    btnAddThisChat: '➕ Add this chat',
+    btnConfigureChannel: '⚙️ Select accounts',
+    btnOpenRouting: '⚙️ Open Routing',
+    btnForceAdd: (u) => `⚠️ Force add @${u}`,
+    toastForceAdded: (u) => `✅ Force-added @${u}`,
+    toastRefreshed: 'Channel names refreshed',
+    toastClosed: 'Menu closed',
+    toastChatNotFound: 'Chat no longer exists',
+    toastAccountNotFound: 'Account no longer monitored',
+    toastToggledOn: (u) => `✅ Enabled @${u}`,
+    toastToggledOff: (u) => `☐ Disabled @${u}`,
+    toastAllSet: '🌐 Set to receive all accounts',
+    toastCleared: '🔇 Cleared all accounts (muted)',
+    toastReenabled: '✅ Chat re-enabled',
+    toastReenableFailed: (err) => `❌ Cannot access chat: ${err}`,
+    toastChatAdded: '✅ Chat added',
+    toastChatExists: 'Already in recipients',
+    toastChatLimit: (max) => `Limit reached (${max} max)`,
+    backfillNoRecipients: (u) =>
+      `⚠️ <b>@${u}</b> currently has <b>0 active recipient chats</b> subscribed.\nSelect a chat in <code>/route</code> first, then run <code>/backfill</code> again.`,
+    routingLabel: (list) => `• Routing: ${list}`,
   },
   vi: {
     helpTitle: '<b>🤖 Danh sách lệnh Bot tw-to-tg</b>',
@@ -183,6 +241,7 @@ const BOT_STRINGS = {
       '/resume <code>@user</code> — Tiếp tục quét tài khoản',
       '/account <code>@user</code> — Xem chi tiết tài khoản',
       '/listchat — Xem danh sách chat/channel nhận ảnh',
+      '/route — Chọn tài khoản X cho từng kênh bằng nút bấm',
       '/addchat <code>&lt;chat_id&gt;</code> — Thêm chat/channel nhận ảnh (tối đa 5)',
       '/removechat <code>&lt;chat_id&gt;</code> — Xóa chat/channel nhận ảnh',
       '/check <code>[user]</code> — Quét bài mới ngay lập tức',
@@ -282,6 +341,53 @@ const BOT_STRINGS = {
     backupCaption: (accounts, media) =>
       `💾 Bản sao lưu D1 tw-to-tg (v2) — ${accounts} tài khoản, ${media} media đã theo dõi.`,
     backupFailed: (err) => `❌ Sao lưu thất bại: ${err}`,
+    routeHeader: (count, max) => `<b>📬 Phân luồng tài khoản theo kênh (${count}/${max})</b>`,
+    routeSub: 'Chọn kênh để bật/tắt tài khoản X muốn nhận:',
+    routeEmpty: 'Chưa có kênh nhận nào. Forward 1 bài từ Channel vào đây hoặc dùng <code>/addchat &lt;chat_id&gt;</code>.',
+    routeTip: '<i>Mẹo: chuyển tiếp (forward) 1 bài bất kỳ từ Channel vào đây để thêm nhanh bằng nút bấm.</i>',
+    routeModeAll: '🌐 Tất cả',
+    routeModeAllFull: '🌐 Tất cả tài khoản (tự nhận tài khoản mới thêm)',
+    routeModeCustom: (selected, total) => `🎯 ${selected}/${total}`,
+    routeModeCustomFull: (selected, total) => `🎯 Tùy chọn (${selected}/${total} tài khoản)`,
+    routeModeMuted: (total) => `🔇 Tắt (0/${total})`,
+    routeModeMutedFull: (total) => `🔇 Tạm tắt (0/${total} tài khoản)`,
+    routeDisabledBadge: 'bị khóa',
+    routeDisabledNote: '⛔ <i>Kênh đang bị tạm tắt (bot bị kick/mất quyền). Hãy cấp lại quyền cho bot rồi bấm Kích hoạt lại.</i>',
+    routeCfgHeader: (label) => `⚙️ <b>${label}</b>`,
+    routeCfgChatId: (id) => `🆔 Chat ID: <code>${id}</code>`,
+    routeCfgMode: (mode) => `📌 Chế độ: ${mode}`,
+    routeCfgHint: '<i>Thay đổi được lưu tự động ngay sau mỗi lần bấm.</i>',
+    routeNoAccounts: 'Chưa có tài khoản X nào đang theo dõi. Dùng <code>/add @username</code> trước.',
+    btnRefreshNames: '🔄 Làm mới tên kênh',
+    btnClose: '✖️ Đóng',
+    btnDone: '✖️ Xong',
+    btnBackToChats: '⬅️ Danh sách kênh',
+    btnPrev: '⬅️ Trước',
+    btnNext: 'Sau ➡️',
+    btnAll: '🌐 Tất cả',
+    btnClearAll: '☐ Bỏ chọn hết',
+    btnReenable: '🔁 Kích hoạt lại',
+    btnAddThisChat: '➕ Thêm kênh này',
+    btnConfigureChannel: '⚙️ Chọn tài khoản cho kênh này',
+    btnOpenRouting: '⚙️ Mở phân luồng',
+    btnForceAdd: (u) => `⚠️ Vẫn thêm @${u}`,
+    toastForceAdded: (u) => `✅ Đã thêm @${u}`,
+    toastRefreshed: 'Đã làm mới tên kênh',
+    toastClosed: 'Đã đóng menu',
+    toastChatNotFound: 'Kênh không còn tồn tại',
+    toastAccountNotFound: 'Tài khoản không còn được theo dõi',
+    toastToggledOn: (u) => `✅ Đã bật @${u}`,
+    toastToggledOff: (u) => `☐ Đã tắt @${u}`,
+    toastAllSet: '🌐 Đã đặt nhận tất cả tài khoản',
+    toastCleared: '🔇 Đã bỏ chọn hết (tạm tắt)',
+    toastReenabled: '✅ Đã kích hoạt lại kênh',
+    toastReenableFailed: (err) => `❌ Không truy cập được kênh: ${err}`,
+    toastChatAdded: '✅ Đã thêm kênh',
+    toastChatExists: 'Kênh đã có trong danh sách',
+    toastChatLimit: (max) => `Đã đạt giới hạn (${max} kênh)`,
+    backfillNoRecipients: (u) =>
+      `⚠️ <b>@${u}</b> hiện có <b>0 kênh nhận</b>.\nHãy chọn kênh trong <code>/route</code> trước rồi chạy lại <code>/backfill</code>.`,
+    routingLabel: (list) => `• Kênh nhận: ${list}`,
   },
 };
 
@@ -298,25 +404,241 @@ function parseAdminIds(raw) {
   );
 }
 
-export function isAuthorizedMessage(message, env) {
+export function isAuthorizedUserId(userId, env) {
   const adminIds = parseAdminIds(env?.ADMIN_USER_ID);
   if (adminIds.size === 0) return false;
-  const fromId = String(message?.from?.id || '').trim();
+  const fromId = String(userId || '').trim();
   return Boolean(fromId && adminIds.has(fromId));
 }
 
-async function replyText(env, chatId, text, fetchImpl) {
-  return callTelegram(
-    env.TELEGRAM_BOT_TOKEN,
-    'sendMessage',
-    {
-      chat_id: chatId,
-      text,
-      parse_mode: 'HTML',
-      disable_web_page_preview: true,
-    },
-    fetchImpl
-  );
+export function isAuthorizedMessage(message, env) {
+  return isAuthorizedUserId(message?.from?.id, env);
+}
+
+export function isAuthorizedCallback(callbackQuery, env) {
+  // Always validate callback_query.from.id (the user who clicked), NEVER callback_query.message.from.id (the bot).
+  return isAuthorizedUserId(callbackQuery?.from?.id, env);
+}
+
+async function replyText(env, chatId, text, fetchImpl, replyMarkup = null) {
+  const payload = {
+    chat_id: chatId,
+    text,
+    parse_mode: 'HTML',
+    disable_web_page_preview: true,
+  };
+  if (replyMarkup) {
+    payload.reply_markup = replyMarkup;
+  }
+  return callTelegram(env.TELEGRAM_BOT_TOKEN, 'sendMessage', payload, fetchImpl);
+}
+
+async function editMessage(env, chatId, messageId, text, replyMarkup, fetchImpl) {
+  const payload = {
+    chat_id: chatId,
+    message_id: messageId,
+    text,
+    parse_mode: 'HTML',
+    disable_web_page_preview: true,
+  };
+  if (replyMarkup) {
+    payload.reply_markup = replyMarkup;
+  }
+  try {
+    return await callTelegram(env.TELEGRAM_BOT_TOKEN, 'editMessageText', payload, fetchImpl);
+  } catch (err) {
+    if (/message is not modified/i.test(String(err?.message || ''))) {
+      return { ok: true, notModified: true };
+    }
+    throw err;
+  }
+}
+
+async function answerCallback(env, callbackQueryId, text = '', showAlert = false, fetchImpl = fetch) {
+  if (!callbackQueryId) return;
+  try {
+    const payload = { callback_query_id: callbackQueryId };
+    if (text) payload.text = String(text).slice(0, 190);
+    if (showAlert) payload.show_alert = true;
+    await callTelegram(env.TELEGRAM_BOT_TOKEN, 'answerCallbackQuery', payload, fetchImpl, false, {
+      maxAttempts: 1,
+      baseDelayMs: 0,
+    });
+  } catch {
+    // Ignore expired/already-answered callback query errors
+  }
+}
+
+function chatTypeIcon(chatType) {
+  if (chatType === 'channel') return '📢';
+  if (chatType === 'group' || chatType === 'supergroup') return '👥';
+  if (chatType === 'private') return '👤';
+  return '💬';
+}
+
+function truncateLabel(text, maxLen = 22) {
+  const str = String(text || '').trim();
+  if (str.length <= maxLen) return str;
+  return str.slice(0, Math.max(1, maxLen - 1)) + '…';
+}
+
+function formatChatLabel(chat) {
+  return chat?.title ? String(chat.title) : String(chat?.chatId || '');
+}
+
+function formatChatModeShort(chat, totalAccounts, s) {
+  if (chat.status !== 'active') return s.routeDisabledBadge;
+  if (chat.allowedAccounts === null) return s.routeModeAll;
+  if (chat.allowedAccounts.length === 0) return s.routeModeMuted(totalAccounts);
+  return s.routeModeCustom(chat.allowedAccounts.length, totalAccounts);
+}
+
+function formatChatModeFull(chat, totalAccounts, s) {
+  if (chat.allowedAccounts === null) return s.routeModeAllFull;
+  if (chat.allowedAccounts.length === 0) return s.routeModeMutedFull(totalAccounts);
+  return s.routeModeCustomFull(chat.allowedAccounts.length, totalAccounts);
+}
+
+async function hydrateMissingChatTitles(db, env, chats, fetchImpl, { force = false } = {}) {
+  const targets = chats.filter((c) => force || !c.title).slice(0, 8);
+  for (const c of targets) {
+    try {
+      const info = await callTelegram(
+        env.TELEGRAM_BOT_TOKEN,
+        'getChat',
+        { chat_id: c.chatId },
+        fetchImpl,
+        false,
+        { maxAttempts: 1, baseDelayMs: 0 }
+      );
+      const title = info?.result?.title || info?.result?.username || info?.result?.first_name || null;
+      const chatType = info?.result?.type || null;
+      if (title || chatType) {
+        await updateRecipientChatMeta(db, c.chatId, { title, chatType });
+      }
+    } catch {
+      // Skip inaccessible chats cleanly so UI still renders
+    }
+  }
+}
+
+async function renderChannelListView(
+  db,
+  env,
+  lang,
+  { hydrate = false, forceHydrate = false, fetchImpl = fetch } = {}
+) {
+  const s = getBotStrings(lang);
+  let [chats, monitored] = await Promise.all([
+    listRecipientChats(db, env, { includeDisabled: true }),
+    listMonitoredAccountsWithMeta(db, env),
+  ]);
+  if (hydrate && chats.length) {
+    await hydrateMissingChatTitles(db, env, chats, fetchImpl, { force: forceHydrate });
+    chats = await listRecipientChats(db, env, { includeDisabled: true });
+  }
+  const totalAccounts = monitored.length;
+
+  const lines = [s.routeHeader(chats.length, MAX_RECIPIENTS)];
+  if (!chats.length) {
+    lines.push('', s.routeEmpty);
+    return { text: lines.join('\n'), replyMarkup: null };
+  }
+
+  lines.push(s.routeSub, '');
+  const keyboard = [];
+  for (const chat of chats) {
+    const icon = chat.status === 'active' ? chatTypeIcon(chat.chatType) : '⛔';
+    const label = formatChatLabel(chat);
+    const modeShort = formatChatModeShort(chat, totalAccounts, s);
+    lines.push(`• ${icon} <b>${escapeHtml(label)}</b> — ${modeShort}`);
+    keyboard.push([
+      {
+        text: `${icon} ${truncateLabel(label, 20)} · ${modeShort}`,
+        callback_data: `rt:c:${chat.chatId}:0`,
+      },
+    ]);
+  }
+  lines.push('', s.routeTip);
+  keyboard.push([
+    { text: s.btnRefreshNames, callback_data: 'rt:rf' },
+    { text: s.btnClose, callback_data: 'rt:x' },
+  ]);
+
+  return { text: lines.join('\n'), replyMarkup: { inline_keyboard: keyboard } };
+}
+
+async function renderChannelConfigView(db, env, chatId, page, lang) {
+  const s = getBotStrings(lang);
+  const [chat, monitored] = await Promise.all([
+    getRecipientChat(db, env, chatId),
+    listMonitoredAccountsWithMeta(db, env),
+  ]);
+  if (!chat) return null;
+
+  const totalAccounts = monitored.length;
+  const totalPages = Math.max(1, Math.ceil(totalAccounts / ROUTE_PAGE_SIZE));
+  const safePage = Math.max(0, Math.min(totalPages - 1, Number(page) || 0));
+  const start = safePage * ROUTE_PAGE_SIZE;
+  const slice = monitored.slice(start, start + ROUTE_PAGE_SIZE);
+
+  const label = formatChatLabel(chat);
+  const icon = chat.status === 'active' ? chatTypeIcon(chat.chatType) : '⛔';
+  const lines = [
+    s.routeCfgHeader(`${icon} ${escapeHtml(label)}`),
+    s.routeCfgChatId(escapeHtml(chat.chatId)),
+    s.routeCfgMode(formatChatModeFull(chat, totalAccounts, s)),
+  ];
+  if (chat.status !== 'active') {
+    lines.push('', s.routeDisabledNote);
+  }
+  if (!totalAccounts) {
+    lines.push('', s.routeNoAccounts);
+  } else {
+    lines.push('', s.routeCfgHint);
+  }
+
+  const keyboard = [];
+  if (chat.status !== 'active') {
+    keyboard.push([{ text: s.btnReenable, callback_data: `rt:en:${chat.chatId}` }]);
+  }
+
+  const allowedSet = chat.allowedAccounts === null ? null : new Set(chat.allowedAccounts);
+  for (let i = 0; i < slice.length; i += 2) {
+    const row = [];
+    for (const acc of slice.slice(i, i + 2)) {
+      const checked = allowedSet === null || allowedSet.has(acc.accountKey);
+      const statusSuffix = acc.status === 'paused' ? ' ⏸' : acc.status === 'error' || acc.status === 'suspended' ? ' ⚠️' : '';
+      row.push({
+        text: `${checked ? '✅' : '☐'} @${acc.username}${statusSuffix}`,
+        callback_data: `rt:t:${chat.chatId}:${acc.accountKey}:${safePage}`,
+      });
+    }
+    keyboard.push(row);
+  }
+
+  if (totalPages > 1) {
+    const prevPage = safePage > 0 ? safePage - 1 : safePage;
+    const nextPage = safePage < totalPages - 1 ? safePage + 1 : safePage;
+    keyboard.push([
+      { text: s.btnPrev, callback_data: safePage > 0 ? `rt:c:${chat.chatId}:${prevPage}` : 'rt:noop' },
+      { text: `${safePage + 1} / ${totalPages}`, callback_data: 'rt:noop' },
+      { text: s.btnNext, callback_data: safePage < totalPages - 1 ? `rt:c:${chat.chatId}:${nextPage}` : 'rt:noop' },
+    ]);
+  }
+
+  const isAll = chat.allowedAccounts === null;
+  const isMuted = Array.isArray(chat.allowedAccounts) && chat.allowedAccounts.length === 0;
+  keyboard.push([
+    { text: isAll ? `• ${s.btnAll} •` : s.btnAll, callback_data: `rt:all:${chat.chatId}:${safePage}` },
+    { text: isMuted ? `• ${s.btnClearAll} •` : s.btnClearAll, callback_data: `rt:none:${chat.chatId}:${safePage}` },
+  ]);
+  keyboard.push([
+    { text: s.btnBackToChats, callback_data: 'rt:ls' },
+    { text: s.btnDone, callback_data: 'rt:x' },
+  ]);
+
+  return { text: lines.join('\n'), replyMarkup: { inline_keyboard: keyboard } };
 }
 
 function formatHelp(lang) {
@@ -329,6 +651,7 @@ async function formatAccountsList(db, env, lang) {
   const accounts = await getEffectiveAccounts(db, env);
   const recipients = await getEffectiveRecipients(db, env);
   const accountsMap = await listAccountsMap(db);
+  const { totalActiveChats, byAccount } = await getRecipientCountsByAccount(db, env);
   const sendAsDoc = await getEffectiveSendAsDocument(db, env);
   const langUpper = lang.toUpperCase();
   const recList = recipients.map((id) => `<code>${escapeHtml(id)}</code>`).join(', ') || s.none;
@@ -345,13 +668,27 @@ async function formatAccountsList(db, env, lang) {
   }
 
   for (const username of accounts) {
-    const info = accountsMap[normUser(username)];
+    const key = normUser(username);
+    const info = accountsMap[key];
     const icon = STATUS_ICON[info?.status || 'active'] || '🟢';
+    const subCount = (byAccount[key] || []).length;
+    const routeTag =
+      totalActiveChats > 0 && subCount === 0
+        ? `⚠️ 0/${totalActiveChats}`
+        : totalActiveChats > 1
+          ? `📬 ${subCount}/${totalActiveChats}`
+          : null;
+
     if (!info || (!info.lastCheckedAt && !info.lastTweetId && !info.lastError)) {
-      lines.push(`${icon} <b>@${escapeHtml(username)}</b> — ${s.pendingBaseline}`);
+      const suffix = routeTag ? ` · ${routeTag}` : '';
+      lines.push(`${icon} <b>@${escapeHtml(username)}</b> — ${s.pendingBaseline}${suffix}`);
       continue;
     }
-    const parts = [info.status !== 'active' ? info.status : null, s.sentLabel(Number(info.sentCount) || 0)].filter(Boolean);
+    const parts = [
+      info.status !== 'active' ? info.status : null,
+      s.sentLabel(Number(info.sentCount) || 0),
+      routeTag,
+    ].filter(Boolean);
     if (info.lastTweetId) parts.push(s.lastLabel(escapeHtml(info.lastTweetId)));
     if (info.lastErrorCode) parts.push(escapeHtml(info.lastErrorCode));
     else if (info.lastError) parts.push(s.errLabel(escapeHtml(redactSecrets(info.lastError, env))));
@@ -376,7 +713,7 @@ export async function setupTelegramWebhook(request, env, { fetchImpl = fetch } =
 
   const payload = {
     url: webhookUrl,
-    allowed_updates: ['message'],
+    allowed_updates: ['message', 'callback_query'],
   };
   if (secret) payload.secret_token = secret;
 
@@ -392,11 +729,256 @@ export async function setupTelegramWebhook(request, env, { fetchImpl = fetch } =
   };
 }
 
+export async function handleCallbackQuery(callbackQuery, env, { fetchImpl = fetch } = {}) {
+  const cbId = callbackQuery?.id;
+  const chatId = callbackQuery?.message?.chat?.id;
+  const messageId = callbackQuery?.message?.message_id;
+  const data = String(callbackQuery?.data || '');
+
+  if (parseAdminIds(env?.ADMIN_USER_ID).size === 0) {
+    await answerCallback(env, cbId, 'Admin access is not configured.', true, fetchImpl);
+    return { handled: false, unauthorized: true, reason: 'admin_not_configured' };
+  }
+
+  if (!isAuthorizedCallback(callbackQuery, env)) {
+    await answerCallback(env, cbId, 'Unauthorized', true, fetchImpl);
+    return { handled: false, unauthorized: true };
+  }
+
+  if (!chatId || !messageId) {
+    await answerCallback(env, cbId, '', false, fetchImpl);
+    return { handled: false };
+  }
+
+  if (data === 'rt:noop') {
+    await answerCallback(env, cbId, '', false, fetchImpl);
+    return { handled: true, action: 'rt:noop' };
+  }
+
+  const db = await initStorage(env);
+  const lang = await getEffectiveLanguage(db, env);
+  const s = getBotStrings(lang);
+
+  if (data === 'rt:x') {
+    await Promise.all([
+      editMessage(env, chatId, messageId, `✅ ${s.toastClosed}`, { inline_keyboard: [] }, fetchImpl),
+      answerCallback(env, cbId, s.toastClosed, false, fetchImpl),
+    ]);
+    return { handled: true, action: 'rt:x' };
+  }
+
+  if (data === 'rt:ls' || data === 'rt:rf') {
+    const forceHydrate = data === 'rt:rf';
+    const view = await renderChannelListView(db, env, lang, {
+      hydrate: forceHydrate,
+      forceHydrate,
+      fetchImpl,
+    });
+    await Promise.all([
+      editMessage(env, chatId, messageId, view.text, view.replyMarkup, fetchImpl),
+      answerCallback(env, cbId, forceHydrate ? s.toastRefreshed : '', false, fetchImpl),
+    ]);
+    return { handled: true, action: data };
+  }
+
+  const parts = data.split(':');
+  if (parts[0] === 'rt' && parts[1] === 'c' && parts.length >= 4) {
+    const targetChatId = parts[2];
+    const page = Number(parts[3]) || 0;
+    const view = await renderChannelConfigView(db, env, targetChatId, page, lang);
+    if (!view) {
+      const listView = await renderChannelListView(db, env, lang);
+      await Promise.all([
+        editMessage(env, chatId, messageId, listView.text, listView.replyMarkup, fetchImpl),
+        answerCallback(env, cbId, s.toastChatNotFound, true, fetchImpl),
+      ]);
+      return { handled: true, action: 'rt:c', missing: true };
+    }
+    await Promise.all([
+      editMessage(env, chatId, messageId, view.text, view.replyMarkup, fetchImpl),
+      answerCallback(env, cbId, '', false, fetchImpl),
+    ]);
+    return { handled: true, action: 'rt:c', targetChatId, page };
+  }
+
+  if (parts[0] === 'rt' && parts[1] === 't' && parts.length >= 5) {
+    const targetChatId = parts[2];
+    const accountKey = parts[3];
+    const page = Number(parts[4]) || 0;
+    const toggleRes = await toggleChatAllowedAccount(db, env, targetChatId, accountKey);
+    if (!toggleRes.updated) {
+      if (toggleRes.reason === 'chat_not_found') {
+        const listView = await renderChannelListView(db, env, lang);
+        await Promise.all([
+          editMessage(env, chatId, messageId, listView.text, listView.replyMarkup, fetchImpl),
+          answerCallback(env, cbId, s.toastChatNotFound, true, fetchImpl),
+        ]);
+      } else {
+        const view = await renderChannelConfigView(db, env, targetChatId, page, lang);
+        const tasks = [answerCallback(env, cbId, s.toastAccountNotFound, true, fetchImpl)];
+        if (view) tasks.push(editMessage(env, chatId, messageId, view.text, view.replyMarkup, fetchImpl));
+        await Promise.all(tasks);
+      }
+      return { handled: true, action: 'rt:t', updated: false };
+    }
+    const view = await renderChannelConfigView(db, env, targetChatId, page, lang);
+    const toast = toggleRes.enabled ? s.toastToggledOn(toggleRes.accountKey) : s.toastToggledOff(toggleRes.accountKey);
+    const tasks = [answerCallback(env, cbId, toast, false, fetchImpl)];
+    if (view) tasks.push(editMessage(env, chatId, messageId, view.text, view.replyMarkup, fetchImpl));
+    await Promise.all(tasks);
+    return { handled: true, action: 'rt:t', updated: true, enabled: toggleRes.enabled, targetChatId, accountKey };
+  }
+
+  if (parts[0] === 'rt' && (parts[1] === 'all' || parts[1] === 'none') && parts.length >= 4) {
+    const targetChatId = parts[2];
+    const page = Number(parts[3]) || 0;
+    const nextValue = parts[1] === 'all' ? null : [];
+    const setRes = await setChatAllowedAccounts(db, env, targetChatId, nextValue);
+    if (!setRes.updated) {
+      const listView = await renderChannelListView(db, env, lang);
+      await Promise.all([
+        editMessage(env, chatId, messageId, listView.text, listView.replyMarkup, fetchImpl),
+        answerCallback(env, cbId, s.toastChatNotFound, true, fetchImpl),
+      ]);
+      return { handled: true, action: `rt:${parts[1]}`, updated: false };
+    }
+    const view = await renderChannelConfigView(db, env, targetChatId, page, lang);
+    const tasks = [answerCallback(env, cbId, parts[1] === 'all' ? s.toastAllSet : s.toastCleared, false, fetchImpl)];
+    if (view) tasks.push(editMessage(env, chatId, messageId, view.text, view.replyMarkup, fetchImpl));
+    await Promise.all(tasks);
+    return { handled: true, action: `rt:${parts[1]}`, updated: true, targetChatId };
+  }
+
+  if (parts[0] === 'rt' && parts[1] === 'en' && parts.length >= 3) {
+    const targetChatId = parts[2];
+    try {
+      const info = await callTelegram(
+        env.TELEGRAM_BOT_TOKEN,
+        'getChat',
+        { chat_id: targetChatId },
+        fetchImpl,
+        false,
+        { maxAttempts: 1, baseDelayMs: 0 }
+      );
+      await updateRecipientChatMeta(db, targetChatId, {
+        title: info?.result?.title || info?.result?.username || info?.result?.first_name || undefined,
+        chatType: info?.result?.type || undefined,
+        status: 'active',
+      });
+      const view = await renderChannelConfigView(db, env, targetChatId, 0, lang);
+      const tasks = [answerCallback(env, cbId, s.toastReenabled, false, fetchImpl)];
+      if (view) tasks.push(editMessage(env, chatId, messageId, view.text, view.replyMarkup, fetchImpl));
+      await Promise.all(tasks);
+      return { handled: true, action: 'rt:en', updated: true, targetChatId };
+    } catch (err) {
+      await answerCallback(
+        env,
+        cbId,
+        s.toastReenableFailed(redactSecrets(err.message, env)),
+        true,
+        fetchImpl
+      );
+      return { handled: true, action: 'rt:en', updated: false, targetChatId };
+    }
+  }
+
+  if (parts[0] === 'ch' && parts[1] === 'add' && parts.length >= 3) {
+    const rawChatId = String(parts[2] || '').trim();
+    if (!/^-?\d+$/.test(rawChatId)) {
+      await answerCallback(env, cbId, s.invalidChatId(rawChatId), true, fetchImpl);
+      return { handled: true, action: 'ch:add', added: false };
+    }
+    let meta = {};
+    try {
+      const info = await callTelegram(env.TELEGRAM_BOT_TOKEN, 'getChat', { chat_id: rawChatId }, fetchImpl);
+      meta = {
+        title: info?.result?.title || info?.result?.username || info?.result?.first_name || null,
+        chatType: info?.result?.type || null,
+      };
+    } catch (err) {
+      const safeErr = redactSecrets(err.message, env);
+      await Promise.all([
+        editMessage(
+          env,
+          chatId,
+          messageId,
+          s.chatVerifyFailed(escapeHtml(rawChatId), escapeHtml(safeErr)),
+          null,
+          fetchImpl
+        ),
+        answerCallback(env, cbId, s.toastReenableFailed(safeErr), true, fetchImpl),
+      ]);
+      return { handled: true, action: 'ch:add', added: false };
+    }
+
+    const res = await addRecipientChat(db, env, rawChatId, MAX_RECIPIENTS, meta);
+    const configMarkup = {
+      inline_keyboard: [[{ text: s.btnConfigureChannel, callback_data: `rt:c:${rawChatId}:0` }]],
+    };
+    if (res.added) {
+      const list = res.chats.map((id) => `<code>${escapeHtml(id)}</code>`).join(', ');
+      await Promise.all([
+        editMessage(
+          env,
+          chatId,
+          messageId,
+          s.addedChat(escapeHtml(res.chatId), res.chats.length, MAX_RECIPIENTS, list),
+          configMarkup,
+          fetchImpl
+        ),
+        answerCallback(env, cbId, s.toastChatAdded, false, fetchImpl),
+      ]);
+      return { handled: true, action: 'ch:add', added: true, chatId: res.chatId };
+    }
+    if (res.reason === 'exists') {
+      await Promise.all([
+        editMessage(env, chatId, messageId, s.chatExists(escapeHtml(res.chatId)), configMarkup, fetchImpl),
+        answerCallback(env, cbId, s.toastChatExists, false, fetchImpl),
+      ]);
+      return { handled: true, action: 'ch:add', added: false, reason: 'exists' };
+    }
+    if (res.reason === 'limit') {
+      await answerCallback(env, cbId, s.toastChatLimit(MAX_RECIPIENTS), true, fetchImpl);
+      return { handled: true, action: 'ch:add', added: false, reason: 'limit' };
+    }
+    await answerCallback(env, cbId, s.invalidChatId(rawChatId), true, fetchImpl);
+    return { handled: true, action: 'ch:add', added: false };
+  }
+
+  if (parts[0] === 'ac' && parts[1] === 'add' && parts.length >= 3) {
+    const target = String(parts[2] || '').trim().replace(/^@+/, '');
+    if (!/^[A-Za-z0-9_]{1,15}$/.test(target)) {
+      await answerCallback(env, cbId, s.invalidUser(target), true, fetchImpl);
+      return { handled: true, action: 'ac:add', added: false };
+    }
+    const res = await addTargetAccount(db, env, target, {});
+    const listText = (await getEffectiveAccounts(db, env)).map((u) => `@${escapeHtml(u)}`).join(', ') || s.empty;
+    const note = res.added
+      ? s.addedUnverified(escapeHtml(target), 'forced')
+      : res.reason === 'duplicate_id'
+        ? s.duplicateId(escapeHtml(target), escapeHtml(res.existingUsername))
+        : s.alreadyInList(escapeHtml(target));
+    const routingMarkup = { inline_keyboard: [[{ text: s.btnOpenRouting, callback_data: 'rt:ls' }]] };
+    await Promise.all([
+      editMessage(env, chatId, messageId, `${note}\n\n${s.currentList(listText)}`, routingMarkup, fetchImpl),
+      answerCallback(env, cbId, res.added ? s.toastForceAdded(target) : s.alreadyInList(target), false, fetchImpl),
+    ]);
+    return { handled: true, action: 'ac:add', added: res.added, username: target };
+  }
+
+  await answerCallback(env, cbId, '', false, fetchImpl);
+  return { handled: false };
+}
+
 export async function handleTelegramUpdate(
   update,
   env,
   { ctx = null, fetchImpl = fetch, runPollFn, pollAccountFn } = {}
 ) {
+  if (update?.callback_query) {
+    return handleCallbackQuery(update.callback_query, env, { fetchImpl });
+  }
+
   const message = update?.message;
   if (!message?.chat?.id) {
     return { handled: false };
@@ -405,13 +987,24 @@ export async function handleTelegramUpdate(
   const envLang = normalizeLanguage(env?.BOT_LANGUAGE) || 'en';
   const envStrings = getBotStrings(envLang);
 
-  // Forwarded post from a Channel/Group in private chat -> reply with its Chat ID without touching DB
+  // Forwarded post from a Channel/Group in private chat -> reply with its Chat ID (+ quick-add button for Admin)
   const fwdChat = message.forward_origin?.chat || message.forward_from_chat;
   if (fwdChat?.id && !String(message.text || '').trim().startsWith('/')) {
     if (message.chat.type === 'private' || isAuthorizedMessage(message, env)) {
       const title = escapeHtml(fwdChat.title || fwdChat.username || 'Channel');
       const chatType = escapeHtml(fwdChat.type || 'channel');
-      await replyText(env, message.chat.id, envStrings.forwardedChatReply(title, escapeHtml(fwdChat.id), chatType), fetchImpl);
+      const markup = isAuthorizedMessage(message, env)
+        ? {
+            inline_keyboard: [[{ text: envStrings.btnAddThisChat, callback_data: `ch:add:${fwdChat.id}` }]],
+          }
+        : null;
+      await replyText(
+        env,
+        message.chat.id,
+        envStrings.forwardedChatReply(title, escapeHtml(fwdChat.id), chatType),
+        fetchImpl,
+        markup
+      );
       return { handled: true, command: 'forwarded_id' };
     }
     return { handled: false, unauthorized: true };
@@ -471,6 +1064,7 @@ export async function handleTelegramUpdate(
 
     const baseUrls = getFxBaseUrls(env);
     const notes = [];
+    const rejectedUsers = [];
 
     for (const input of rawInputs) {
       const stripped = input
@@ -483,9 +1077,16 @@ export async function handleTelegramUpdate(
         continue;
       }
 
-      const lookup = await lookupProfileDetailed(stripped, { baseUrls, fetchImpl, maxAttempts: 2 });
+      const lookup = await lookupProfileDetailed(stripped, {
+        baseUrls,
+        fetchImpl,
+        maxAttempts: 2,
+        timeoutMs: 7000,
+        baseDelayMs: 300,
+      });
       if ((lookup.status === 'not_found' || lookup.status === 'suspended') && !force) {
         notes.push(s.rejectedMissing(escapeHtml(stripped), escapeHtml(lookup.errorCode || lookup.status)));
+        rejectedUsers.push(stripped);
         continue;
       }
 
@@ -506,7 +1107,14 @@ export async function handleTelegramUpdate(
     }
 
     const listText = (await getEffectiveAccounts(db, env)).map((u) => `@${escapeHtml(u)}`).join(', ') || s.empty;
-    await replyText(env, chatId, `${notes.join('\n')}\n\n${s.currentList(listText)}`, fetchImpl);
+    const replyMarkup = rejectedUsers.length
+      ? {
+          inline_keyboard: rejectedUsers.slice(0, 5).map((u) => [
+            { text: s.btnForceAdd(u), callback_data: `ac:add:${u}` },
+          ]),
+        }
+      : null;
+    await replyText(env, chatId, `${notes.join('\n')}\n\n${s.currentList(listText)}`, fetchImpl, replyMarkup);
     return { handled: true, command: cmd };
   }
 
@@ -581,6 +1189,14 @@ export async function handleTelegramUpdate(
     if (row.next_poll_at) {
       lines.push(`• Next poll: <code>${escapeHtml(row.next_poll_at)}</code>`);
     }
+    const { byAccount } = await getRecipientCountsByAccount(db, env);
+    const subscribedChats = byAccount[normUser(row.account_key)] || [];
+    const routeText = subscribedChats.length
+      ? subscribedChats
+          .map((c) => `${chatTypeIcon(c.chatType)} ${escapeHtml(formatChatLabel(c))}`)
+          .join(', ')
+      : s.none;
+    lines.push(s.routingLabel(routeText));
     await replyText(env, chatId, lines.join('\n'), fetchImpl);
     return { handled: true, command: cmd };
   }
@@ -617,18 +1233,9 @@ export async function handleTelegramUpdate(
     return { handled: true, command: cmd };
   }
 
-  if (cmd === 'listchat' || cmd === 'listchats' || cmd === 'chats') {
-    const recipients = await getEffectiveRecipients(db, env);
-    const lines = [s.listchatHeader(recipients.length, MAX_RECIPIENTS), ''];
-    if (!recipients.length) {
-      lines.push(s.listchatEmpty);
-    } else {
-      for (const id of recipients) {
-        lines.push(`• <code>${escapeHtml(id)}</code>`);
-      }
-    }
-    lines.push('', s.listchatTip);
-    await replyText(env, chatId, lines.join('\n'), fetchImpl);
+  if (cmd === 'route' || cmd === 'channels' || cmd === 'filter' || cmd === 'listchat' || cmd === 'listchats' || cmd === 'chats') {
+    const view = await renderChannelListView(db, env, lang, { hydrate: true, fetchImpl });
+    await replyText(env, chatId, view.text, fetchImpl, view.replyMarkup);
     return { handled: true, command: cmd };
   }
 
@@ -663,11 +1270,15 @@ export async function handleTelegramUpdate(
     const res = await addRecipientChat(db, env, rawChatId, MAX_RECIPIENTS, meta);
     if (res.added) {
       const list = res.chats.map((id) => `<code>${escapeHtml(id)}</code>`).join(', ');
+      const markup = {
+        inline_keyboard: [[{ text: s.btnConfigureChannel, callback_data: `rt:c:${res.chatId}:0` }]],
+      };
       await replyText(
         env,
         chatId,
         s.addedChat(escapeHtml(res.chatId), res.chats.length, MAX_RECIPIENTS, list),
-        fetchImpl
+        fetchImpl,
+        markup
       );
     } else if (res.reason === 'exists') {
       await replyText(env, chatId, s.chatExists(escapeHtml(res.chatId)), fetchImpl);
@@ -869,6 +1480,12 @@ export async function handleTelegramUpdate(
     if (!target) {
       await replyText(env, chatId, s.backfillUsage, fetchImpl);
       return { handled: true, command: cmd };
+    }
+    const targetRecipients = await getRecipientsForAccount(db, env, target);
+    if (!targetRecipients.length) {
+      const markup = { inline_keyboard: [[{ text: s.btnOpenRouting, callback_data: 'rt:ls' }]] };
+      await replyText(env, chatId, s.backfillNoRecipients(escapeHtml(target)), fetchImpl, markup);
+      return { handled: true, command: cmd, noRecipients: true };
     }
     const maxAllowed = Math.max(5, Number(env?.MAX_BACKFILL_COUNT) || 50);
     const rawCount = args[1] ? Number(args[1]) : 2;

@@ -11,10 +11,10 @@
 - **Zero-Auth & Zero-Cookie:** No paid X API keys, no burner accounts, and no session cookies at risk of suspension.
 - **Full Media Support & Hardening:** Archives **original-quality photos (`?name=orig`), mixed photo+video albums (`sendMediaGroup` with per-item fallback), MP4 videos, and GIFs (`sendAnimation`)** — plus optional **`/doc on`** (`SEND_AS_DOCUMENT=true`) to keep uncompressed original files with real extension detection and magic-bytes validation.
 - **Resilient Fetching & Multi-Upstream:** Uses FxTwitter's `/2/profile/{username}/media` endpoint with **Exponential Backoff + Jitter**, `Cache-Control: no-cache` on transient `404`s, `Retry-After` handling on `429`s, **Circuit Breaker**, and optional **`FXTWITTER_BASE_URLS`** multi-upstream failover.
-- **100% Standalone 24/7 Serverless (Cloudflare Workers + D1):** Runs free on **Cloudflare Workers + Cloudflare D1** (`5M reads/day`, `100k writes/day`), with atomic poll locks, automatic 1-time migration from legacy `STATE_KV` (`state:v1`), and JSON backup/restore.
+- **100% Standalone 24/7 Serverless (Cloudflare Workers + D1):** Runs free on **Cloudflare Workers + Cloudflare D1** (`5M reads/day`, `100k writes/day`), with atomic poll locks and JSON backup/restore.
 - **Data-Loss Prevention & DLQ:** Tracks delivery **per recipient chat**, queues temporary failures in `retry_queue`, moves poison-pill tweets after max retries to `dead_letter` (DLQ) without blocking newer posts, and guards Cloudflare Free Tier's `50` subrequests/invocation limit (`SubrequestBudget`).
 - **Hardened Security (Fail-Closed):** Requires `TRIGGER_KEY` and `ADMIN_USER_ID`, disables `?key=` query strings, enforces `POST` + header auth (`X-Trigger-Key` / `Authorization: Bearer`), uses constant-time comparison, SHA-256 webhook secrets, and automatic secret redaction across logs and error messages.
-- **Full ChatOps & Observability:** Manage accounts (`/add`, `/remove`, `/pause`, `/resume`, `/account`, `/list`), recipient chats (`/addchat`, `/removechat`, `/listchat`), resumable backfill (`/backfill @user [1-50]`), DLQ (`/dlq`, `/retry`), structured logs (`/logs`), backups (`/backup`), and bilingual captions (`/language en|vi`), plus **Admin Alert Digest** (6h cooldown) for critical events.
+- **Full ChatOps & Observability:** Manage accounts (`/add`, `/remove`, `/pause`, `/resume`, `/account`, `/list`), recipient chats & **Inline Keyboard per-chat routing** (`/route`, `/listchat`, `/addchat`, `/removechat`), resumable backfill (`/backfill @user [1-50]`), DLQ (`/dlq`, `/retry`), structured logs (`/logs`), backups (`/backup`), and bilingual captions (`/language en|vi`), plus **Admin Alert Digest** (6h cooldown) for critical events.
 
 ---
 
@@ -89,7 +89,6 @@ npx wrangler d1 create tw-to-tg-db
 
 1. The `wrangler d1 create` command prints a `database_id` (a UUID like `93706d02-...`).
 2. Open `cloudflare_worker/wrangler.toml` (git-ignored) and paste that `database_id` under `[[d1_databases]]` (`binding = "STATE_DB"`).
-   - *Upgrading from v0.1.0 KV?* Keep your existing `[[kv_namespaces]]` (`binding = "STATE_KV"`) temporarily in `wrangler.toml` for the first deploy — the Worker will automatically migrate `state:v1` from KV into D1 once.
 
 ### Step 2: Apply D1 database migrations
 
@@ -122,7 +121,7 @@ Register the webhook and bot command menu **once** using `POST` and the `X-Trigg
 Invoke-RestMethod "https://<your-worker>.<subdomain>.workers.dev/setup-webhook" -Method Post -Headers @{ "X-Trigger-Key" = "<TRIGGER_KEY>" }
 ```
 
-Verify deployment and migration:
+Verify deployment:
 
 ```powershell
 Invoke-RestMethod "https://<your-worker>.<subdomain>.workers.dev/status" -Headers @{ "X-Trigger-Key" = "<TRIGGER_KEY>" }
@@ -161,7 +160,8 @@ Open a **direct private chat with your bot** (only User IDs listed in `ADMIN_USE
 | `/remove @user1 [user2]` | Stop monitoring account(s) |
 | `/pause @user` / `/resume @user` | Pause or resume polling an account without losing its bookmark or history |
 | `/account @user` | Inspect X User ID, username aliases, error counts, next retry time, and last error |
-| `/listchat` | List active recipient chats & channels |
+| `/listchat` | Open recipient chats & **Inline Keyboard routing menu** (alias of `/route`) |
+| `/route` | Select which X accounts each chat receives via **Inline Keyboard** (`All` / `Custom` / `Muted`, 8/page) |
 | `/addchat <chat_id>` | Verify bot access via `getChat` and add a recipient chat/channel (max 5) |
 | `/removechat <chat_id>` | Remove a recipient chat or channel |
 | `/check [user]` | Poll all active accounts (or one account) immediately (guarded by D1 poll lock) |
@@ -176,7 +176,7 @@ Open a **direct private chat with your bot** (only User IDs listed in `ADMIN_USE
 | `/id` | Show your Telegram User ID & Chat ID (never hits D1) |
 | `/help` | Show command reference |
 
-> **Tip:** Forward any post from a Telegram Channel to your bot in private chat to instantly see its `CHAT_ID` and the `/addchat <id>` command to copy.
+> **Tip:** Forward any post from a Telegram Channel to your bot in private chat to add it with one tap (**`➕ Add this chat`**) and jump straight to selecting its X accounts (**`⚙️ Select accounts`**).
 
 ---
 

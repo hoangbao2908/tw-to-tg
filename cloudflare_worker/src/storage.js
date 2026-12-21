@@ -1,5 +1,127 @@
-const STATE_KEY = 'state:v1';
-const MAX_SENT_ENTRIES = 2000;
+const KV_STATE_KEY = 'state:v1';
+const MAX_SENT_ENTRIES = 5000;
+const ERROR_BACKOFF_MINUTES = [15, 60, 360, 1440]; // 15m -> 1h -> 6h -> 24h
+const RETRY_BACKOFF_MINUTES = [5, 15, 30, 60, 120];
+
+const initializedDbs = new WeakSet();
+
+export const SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS accounts (
+    account_key TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
+    x_user_id TEXT,
+    aliases_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'active',
+    is_monitored INTEGER NOT NULL DEFAULT 1,
+    last_tweet_id TEXT,
+    last_checked_at TEXT,
+    last_success_at TEXT,
+    consecutive_errors INTEGER NOT NULL DEFAULT 0,
+    consecutive_404 INTEGER NOT NULL DEFAULT 0,
+    next_poll_at TEXT,
+    last_error_code TEXT,
+    last_error TEXT,
+    sent_count INTEGER NOT NULL DEFAULT 0,
+    added_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS recipient_chats (
+    chat_id TEXT PRIMARY KEY,
+    title TEXT,
+    chat_type TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    allowed_accounts_json TEXT,
+    added_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS sent_media (
+    tweet_id TEXT NOT NULL,
+    media_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    account_key TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (tweet_id, media_id, chat_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_sent_media_account ON sent_media (account_key)`,
+  `CREATE INDEX IF NOT EXISTS idx_sent_media_created ON sent_media (created_at)`,
+  `CREATE TABLE IF NOT EXISTS retry_queue (
+    tweet_id TEXT PRIMARY KEY,
+    account_key TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    next_retry_at TEXT,
+    last_error_code TEXT,
+    last_error TEXT,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS dead_letter (
+    tweet_id TEXT PRIMARY KEY,
+    account_key TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    retry_count INTEGER NOT NULL,
+    last_error_code TEXT,
+    last_error TEXT,
+    failed_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS backfill_jobs (
+    job_id TEXT PRIMARY KEY,
+    account_key TEXT NOT NULL,
+    username TEXT NOT NULL,
+    requested_count INTEGER NOT NULL,
+    delivered_count INTEGER NOT NULL DEFAULT 0,
+    cursor TEXT,
+    status TEXT NOT NULL,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS poll_runs (
+    run_id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    duration_ms INTEGER,
+    accounts_total INTEGER NOT NULL DEFAULT 0,
+    failed_accounts_json TEXT NOT NULL DEFAULT '[]',
+    fetched INTEGER NOT NULL DEFAULT 0,
+    delivered INTEGER NOT NULL DEFAULT 0,
+    failed INTEGER NOT NULL DEFAULT 0,
+    deferred INTEGER NOT NULL DEFAULT 0,
+    subrequests_used INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE TABLE IF NOT EXISTS error_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    run_id TEXT,
+    component TEXT NOT NULL,
+    account_key TEXT,
+    tweet_id TEXT,
+    chat_id TEXT,
+    error_code TEXT NOT NULL,
+    reason TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_error_logs_ts ON error_logs (ts)`,
+  `CREATE INDEX IF NOT EXISTS idx_error_logs_account ON error_logs (account_key)`,
+  `CREATE TABLE IF NOT EXISTS poll_locks (
+    lock_name TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    source TEXT NOT NULL,
+    acquired_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS alert_cooldowns (
+    alert_key TEXT PRIMARY KEY,
+    last_sent_at TEXT NOT NULL
+  )`,
+];
+
+function nowIso() {
+  return new Date().toISOString();
+}
 
 export function normUser(username) {
   return String(username || '').trim().replace(/^@+/, '').toLowerCase();
@@ -44,218 +166,1394 @@ export function parseChatIds(raw) {
   return list;
 }
 
-export async function loadState(kv) {
-  if (!kv) {
-    return {
-      version: 1,
-      accounts: {},
-      sentMedia: {},
-      targetAccounts: null,
-      recipientChats: null,
-      settings: { sendAsDocument: null, language: null },
-    };
+function parseJsonArray(raw) {
+  try {
+    const parsed = JSON.parse(raw || '[]');
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
   }
-  const raw = await kv.get(STATE_KEY, { type: 'json' });
-  if (!raw || typeof raw !== 'object') {
-    return {
-      version: 1,
-      accounts: {},
-      sentMedia: {},
-      targetAccounts: null,
-      recipientChats: null,
-      settings: { sendAsDocument: null, language: null },
-    };
-  }
-  return {
-    version: Number(raw.version) || 1,
-    accounts: raw.accounts && typeof raw.accounts === 'object' ? raw.accounts : {},
-    sentMedia: raw.sentMedia && typeof raw.sentMedia === 'object' ? raw.sentMedia : {},
-    targetAccounts: Array.isArray(raw.targetAccounts) ? parseAccountList(raw.targetAccounts) : null,
-    recipientChats: Array.isArray(raw.recipientChats) ? parseChatIds(raw.recipientChats) : null,
-    settings:
-      raw.settings && typeof raw.settings === 'object'
-        ? {
-            sendAsDocument:
-              typeof raw.settings.sendAsDocument === 'boolean'
-                ? raw.settings.sendAsDocument
-                : null,
-            language: normalizeLanguage(raw.settings.language),
-          }
-        : { sendAsDocument: null, language: null },
-  };
 }
 
-export function getEffectiveAccounts(state, env) {
-  if (Array.isArray(state?.targetAccounts)) {
-    return parseAccountList(state.targetAccounts);
-  }
-  return parseAccountList(env?.TARGET_ACCOUNTS);
-}
-
-export function addTargetAccount(state, env, username) {
-  const clean = cleanUsername(username);
-  const current = getEffectiveAccounts(state, env);
-  if (!Array.isArray(state.targetAccounts)) {
-    state.targetAccounts = [...current];
-  }
-  const exists = state.targetAccounts.some((u) => u.toLowerCase() === clean.toLowerCase());
-  if (exists || !clean) {
-    return { added: false, username: clean, accounts: state.targetAccounts };
-  }
-  state.targetAccounts.push(clean);
-  return { added: true, username: clean, accounts: state.targetAccounts };
-}
-
-export function removeTargetAccount(state, env, username) {
-  const key = normUser(username);
-  const current = getEffectiveAccounts(state, env);
-  if (!Array.isArray(state.targetAccounts)) {
-    state.targetAccounts = [...current];
-  }
-  const before = state.targetAccounts.length;
-  state.targetAccounts = state.targetAccounts.filter((u) => u.toLowerCase() !== key);
-  return { removed: state.targetAccounts.length < before, accounts: state.targetAccounts };
-}
-
-export function getEffectiveSendAsDocument(state, env) {
-  if (typeof state?.settings?.sendAsDocument === 'boolean') {
-    return state.settings.sendAsDocument;
-  }
-  return String(env?.SEND_AS_DOCUMENT || 'false').toLowerCase() === 'true';
-}
-
-export function setSendAsDocument(state, enabled) {
-  if (!state.settings || typeof state.settings !== 'object') {
-    state.settings = { sendAsDocument: null, language: null };
-  }
-  state.settings.sendAsDocument = Boolean(enabled);
-}
-
-export function getEffectiveLanguage(state, env) {
-  const fromState = normalizeLanguage(state?.settings?.language);
-  if (fromState) return fromState;
-  return normalizeLanguage(env?.BOT_LANGUAGE) || 'en';
-}
-
-export function setLanguage(state, lang) {
-  const normalized = normalizeLanguage(lang);
-  if (!normalized) return null;
-  if (!state.settings || typeof state.settings !== 'object') {
-    state.settings = { sendAsDocument: null, language: null };
-  }
-  state.settings.language = normalized;
-  return normalized;
-}
-
-export function getEffectiveRecipients(state, env) {
-  if (Array.isArray(state?.recipientChats)) {
-    return parseChatIds(state.recipientChats);
-  }
-  return parseChatIds(env?.TELEGRAM_CHAT_ID);
-}
-
-export function addRecipientChat(state, env, rawChatId, maxRecipients = 5) {
-  const clean = String(rawChatId || '').trim();
-  if (!/^-?\d+$/.test(clean)) {
-    return { added: false, reason: 'invalid', chatId: clean, chats: getEffectiveRecipients(state, env) };
-  }
-  const current = getEffectiveRecipients(state, env);
-  if (!Array.isArray(state.recipientChats)) {
-    state.recipientChats = [...current];
-  }
-  if (state.recipientChats.includes(clean)) {
-    return { added: false, reason: 'exists', chatId: clean, chats: state.recipientChats };
-  }
-  if (state.recipientChats.length >= maxRecipients) {
-    return { added: false, reason: 'limit', chatId: clean, chats: state.recipientChats };
-  }
-  state.recipientChats.push(clean);
-  return { added: true, chatId: clean, chats: state.recipientChats };
-}
-
-export function removeRecipientChat(state, env, rawChatId) {
-  const clean = String(rawChatId || '').trim();
-  const current = getEffectiveRecipients(state, env);
-  if (!Array.isArray(state.recipientChats)) {
-    state.recipientChats = [...current];
-  }
-  const before = state.recipientChats.length;
-  state.recipientChats = state.recipientChats.filter((id) => id !== clean);
-  return { removed: state.recipientChats.length < before, chatId: clean, chats: state.recipientChats };
-}
-
-export async function saveState(kv, state) {
-  if (!kv) return;
-  const entries = Object.entries(state.sentMedia || {});
-  if (entries.length > MAX_SENT_ENTRIES) {
-    entries.sort((a, b) => String(b[1]?.at || '').localeCompare(String(a[1]?.at || '')));
-    state.sentMedia = Object.fromEntries(entries.slice(0, MAX_SENT_ENTRIES));
-  }
-  await kv.put(STATE_KEY, JSON.stringify(state));
-}
-
-export function hasAccount(state, username) {
-  return Boolean(state.accounts[normUser(username)]);
-}
-
-export function getLastTweetId(state, username) {
-  return state.accounts[normUser(username)]?.lastTweetId || null;
-}
-
-export function getMediaStatus(state, tweetId, mediaId) {
-  return state.sentMedia[`${tweetId}:${mediaId}`]?.status || null;
-}
-
-export function isMediaSeen(state, tweetId, mediaId) {
-  return getMediaStatus(state, tweetId, mediaId) !== null;
-}
-
-export function isMediaDelivered(state, tweetId, mediaId) {
-  const status = getMediaStatus(state, tweetId, mediaId);
-  return status === 'sent' || status === 'link';
-}
-
-export function markMedia(state, username, tweetId, mediaId, status = 'sent') {
-  state.sentMedia[`${tweetId}:${mediaId}`] = {
-    account: normUser(username),
-    status,
-    at: new Date().toISOString(),
-  };
-}
-
-export function markBaseline(state, username, lastTweetId, mediaKeys) {
-  const key = normUser(username);
-  const now = new Date().toISOString();
-  state.accounts[key] = {
-    username,
-    lastTweetId: lastTweetId || null,
-    lastCheckedAt: now,
-    lastError: null,
-    sentCount: 0,
-  };
-  for (const [tweetId, mediaId] of mediaKeys) {
-    const mediaKey = `${tweetId}:${mediaId}`;
-    if (!state.sentMedia[mediaKey]) {
-      state.sentMedia[mediaKey] = { account: key, status: 'baseline', at: now };
+async function runBatchChunked(db, stmts, chunkSize = 50) {
+  for (let i = 0; i < stmts.length; i += chunkSize) {
+    const chunk = stmts.slice(i, i + chunkSize);
+    if (chunk.length) {
+      await db.batch(chunk);
     }
   }
 }
 
-export function updateAccount(state, username, { lastTweetId, lastError = null, incrementSent = 0 } = {}) {
-  const key = normUser(username);
-  const existing = state.accounts[key] || {
-    username,
-    lastTweetId: null,
-    lastCheckedAt: null,
-    lastError: null,
-    sentCount: 0,
-  };
-  existing.username = username;
-  if (lastTweetId !== undefined && lastTweetId !== null) {
-    existing.lastTweetId = String(lastTweetId);
+export async function ensureSchema(db) {
+  if (!db) throw new Error('Missing D1 binding STATE_DB');
+  if (initializedDbs.has(db)) return;
+  for (const stmt of SCHEMA_STATEMENTS) {
+    await db.prepare(stmt).run();
   }
-  existing.lastCheckedAt = new Date().toISOString();
-  existing.lastError = lastError;
-  existing.sentCount = (Number(existing.sentCount) || 0) + Math.max(0, Number(incrementSent) || 0);
-  state.accounts[key] = existing;
+  initializedDbs.add(db);
+}
+
+export async function getSetting(db, key) {
+  const row = await db.prepare('SELECT value FROM settings WHERE key = ?').bind(key).first();
+  return row ? row.value : null;
+}
+
+export async function setSetting(db, key, value) {
+  await db
+    .prepare(
+      `INSERT INTO settings (key, value, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    )
+    .bind(key, String(value), nowIso())
+    .run();
+}
+
+export async function migrateFromKvIfNeeded(db, kv) {
+  if (!kv) return { migrated: false };
+  const already = await getSetting(db, 'kv_migrated_v1');
+  if (already === 'true') return { migrated: false };
+
+  const raw = await kv.get(KV_STATE_KEY, { type: 'json' });
+  const ts = nowIso();
+  if (!raw || typeof raw !== 'object') {
+    await setSetting(db, 'kv_migrated_v1', 'true');
+    return { migrated: false, emptyKv: true };
+  }
+
+  const stmts = [];
+  if (typeof raw.settings?.sendAsDocument === 'boolean') {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+        )
+        .bind('send_as_document', raw.settings.sendAsDocument ? 'true' : 'false', ts)
+    );
+  }
+  const lang = normalizeLanguage(raw.settings?.language);
+  if (lang) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+        )
+        .bind('language', lang, ts)
+    );
+  }
+
+  const targetAccounts = Array.isArray(raw.targetAccounts) ? parseAccountList(raw.targetAccounts) : null;
+  const targetSet = targetAccounts ? new Set(targetAccounts.map((u) => normUser(u))) : null;
+  const rawAccounts = raw.accounts && typeof raw.accounts === 'object' ? raw.accounts : {};
+
+  if (targetAccounts) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+        )
+        .bind('accounts_seeded', 'true', ts)
+    );
+    for (const username of targetAccounts) {
+      const key = normUser(username);
+      const info = rawAccounts[key] || {};
+      stmts.push(
+        db
+          .prepare(
+            `INSERT INTO accounts (account_key, username, is_monitored, last_tweet_id, last_checked_at, last_error, sent_count, added_at)
+             VALUES (?, ?, 1, ?, ?, ?, ?, ?)
+             ON CONFLICT(account_key) DO NOTHING`
+          )
+          .bind(
+            key,
+            cleanUsername(info.username || username),
+            info.lastTweetId ? String(info.lastTweetId) : null,
+            info.lastCheckedAt || null,
+            info.lastError || null,
+            Number(info.sentCount) || 0,
+            info.lastCheckedAt || ts
+          )
+      );
+    }
+  }
+
+  for (const [key, info] of Object.entries(rawAccounts)) {
+    if (!info || typeof info !== 'object') continue;
+    const normKey = normUser(key);
+    const isMonitored = targetSet ? (targetSet.has(normKey) ? 1 : 0) : 1;
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO accounts (account_key, username, is_monitored, last_tweet_id, last_checked_at, last_error, sent_count, added_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(account_key) DO UPDATE SET
+             last_tweet_id = COALESCE(excluded.last_tweet_id, accounts.last_tweet_id),
+             last_checked_at = COALESCE(excluded.last_checked_at, accounts.last_checked_at),
+             last_error = excluded.last_error,
+             sent_count = MAX(accounts.sent_count, excluded.sent_count)`
+        )
+        .bind(
+          normKey,
+          cleanUsername(info.username || key),
+          isMonitored,
+          info.lastTweetId ? String(info.lastTweetId) : null,
+          info.lastCheckedAt || null,
+          info.lastError || null,
+          Number(info.sentCount) || 0,
+          info.lastCheckedAt || ts
+        )
+    );
+  }
+
+  const recipientChats = Array.isArray(raw.recipientChats) ? parseChatIds(raw.recipientChats) : null;
+  if (recipientChats) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+        )
+        .bind('recipients_seeded', 'true', ts)
+    );
+    for (const chatId of recipientChats) {
+      stmts.push(
+        db
+          .prepare(
+            `INSERT INTO recipient_chats (chat_id, status, added_at)
+             VALUES (?, 'active', ?)
+             ON CONFLICT(chat_id) DO NOTHING`
+          )
+          .bind(chatId, ts)
+      );
+    }
+  }
+
+  const sentMedia = raw.sentMedia && typeof raw.sentMedia === 'object' ? raw.sentMedia : {};
+  let mediaCount = 0;
+  for (const [compoundKey, entry] of Object.entries(sentMedia)) {
+    const sep = compoundKey.indexOf(':');
+    if (sep <= 0) continue;
+    const tweetId = compoundKey.slice(0, sep);
+    const mediaId = compoundKey.slice(sep + 1);
+    const accountKey = normUser(entry?.account || '');
+    const status = String(entry?.status || 'sent');
+    const createdAt = String(entry?.at || ts);
+    stmts.push(
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO sent_media (tweet_id, media_id, chat_id, account_key, status, created_at)
+           VALUES (?, ?, '*', ?, ?, ?)`
+        )
+        .bind(tweetId, mediaId, accountKey, status, createdAt)
+    );
+    mediaCount++;
+  }
+
+  stmts.push(
+    db
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+      )
+      .bind('kv_migrated_v1', 'true', ts)
+  );
+
+  await runBatchChunked(db, stmts);
+  return {
+    migrated: true,
+    accountsCount: targetAccounts ? targetAccounts.length : Object.keys(rawAccounts).length,
+    mediaCount,
+  };
+}
+
+export async function initStorage(env) {
+  const db = env?.STATE_DB;
+  if (!db) throw new Error('Missing D1 binding STATE_DB');
+  await ensureSchema(db);
+  await migrateFromKvIfNeeded(db, env?.STATE_KV);
+  return db;
+}
+
+export async function seedAccountsIfNeeded(db, env) {
+  const seeded = await getSetting(db, 'accounts_seeded');
+  if (seeded === 'true') return;
+  const envAccounts = parseAccountList(env?.TARGET_ACCOUNTS);
+  const ts = nowIso();
+  const stmts = envAccounts.map((username) =>
+    db
+      .prepare(
+        `INSERT INTO accounts (account_key, username, is_monitored, added_at)
+         VALUES (?, ?, 1, ?)
+         ON CONFLICT(account_key) DO UPDATE SET is_monitored = 1`
+      )
+      .bind(normUser(username), username, ts)
+  );
+  stmts.push(
+    db
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at) VALUES ('accounts_seeded', 'true', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+      )
+      .bind(ts)
+  );
+  await runBatchChunked(db, stmts);
+}
+
+export async function seedRecipientsIfNeeded(db, env) {
+  const seeded = await getSetting(db, 'recipients_seeded');
+  if (seeded === 'true') return;
+  const envChats = parseChatIds(env?.TELEGRAM_CHAT_ID);
+  const ts = nowIso();
+  const stmts = envChats.map((chatId) =>
+    db
+      .prepare(
+        `INSERT INTO recipient_chats (chat_id, status, added_at)
+         VALUES (?, 'active', ?)
+         ON CONFLICT(chat_id) DO NOTHING`
+      )
+      .bind(chatId, ts)
+  );
+  stmts.push(
+    db
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at) VALUES ('recipients_seeded', 'true', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+      )
+      .bind(ts)
+  );
+  await runBatchChunked(db, stmts);
+}
+
+export async function getEffectiveAccounts(db, env) {
+  const seeded = await getSetting(db, 'accounts_seeded');
+  if (seeded !== 'true') {
+    return parseAccountList(env?.TARGET_ACCOUNTS);
+  }
+  const res = await db
+    .prepare('SELECT username FROM accounts WHERE is_monitored = 1 ORDER BY added_at ASC, account_key ASC')
+    .all();
+  return (res?.results || []).map((r) => r.username);
+}
+
+export async function getPollableAccounts(db, env) {
+  await seedAccountsIfNeeded(db, env);
+  const nowStr = nowIso();
+  const res = await db
+    .prepare(
+      `SELECT username FROM accounts
+       WHERE is_monitored = 1
+         AND status != 'paused'
+         AND (next_poll_at IS NULL OR next_poll_at <= ?)
+       ORDER BY added_at ASC, account_key ASC`
+    )
+    .bind(nowStr)
+    .all();
+  return (res?.results || []).map((r) => r.username);
+}
+
+export async function getAccountRow(db, username) {
+  const row = await db
+    .prepare('SELECT * FROM accounts WHERE account_key = ?')
+    .bind(normUser(username))
+    .first();
+  if (!row) return null;
+  return {
+    ...row,
+    aliases: parseJsonArray(row.aliases_json),
+    isMonitored: Number(row.is_monitored) === 1,
+  };
+}
+
+export async function findAccountByXUserId(db, xUserId) {
+  if (!xUserId) return null;
+  const row = await db
+    .prepare('SELECT * FROM accounts WHERE x_user_id = ? LIMIT 1')
+    .bind(String(xUserId))
+    .first();
+  if (!row) return null;
+  return {
+    ...row,
+    aliases: parseJsonArray(row.aliases_json),
+    isMonitored: Number(row.is_monitored) === 1,
+  };
+}
+
+export async function addTargetAccount(db, env, username, meta = {}) {
+  const clean = cleanUsername(username);
+  if (!clean) {
+    return { added: false, username: clean, accounts: await getEffectiveAccounts(db, env) };
+  }
+  await seedAccountsIfNeeded(db, env);
+  const key = normUser(clean);
+  const xUserId = meta.xUserId ? String(meta.xUserId) : null;
+
+  if (xUserId) {
+    const byId = await findAccountByXUserId(db, xUserId);
+    if (byId && byId.isMonitored && byId.account_key !== key) {
+      return {
+        added: false,
+        reason: 'duplicate_id',
+        existingUsername: byId.username,
+        username: clean,
+        accounts: await getEffectiveAccounts(db, env),
+      };
+    }
+  }
+
+  const existing = await db
+    .prepare('SELECT account_key, is_monitored FROM accounts WHERE account_key = ?')
+    .bind(key)
+    .first();
+
+  if (existing && Number(existing.is_monitored) === 1) {
+    return { added: false, reason: 'exists', username: clean, accounts: await getEffectiveAccounts(db, env) };
+  }
+
+  const ts = nowIso();
+  if (existing) {
+    await db
+      .prepare(
+        `UPDATE accounts
+         SET username = ?, is_monitored = 1, status = 'active',
+             x_user_id = COALESCE(?, x_user_id),
+             next_poll_at = NULL, consecutive_errors = 0, consecutive_404 = 0
+         WHERE account_key = ?`
+      )
+      .bind(clean, xUserId, key)
+      .run();
+  } else {
+    await db
+      .prepare(
+        `INSERT INTO accounts (account_key, username, x_user_id, status, is_monitored, added_at)
+         VALUES (?, ?, ?, 'active', 1, ?)`
+      )
+      .bind(key, clean, xUserId, ts)
+      .run();
+  }
+
+  return { added: true, username: clean, accounts: await getEffectiveAccounts(db, env) };
+}
+
+export async function removeTargetAccount(db, env, username) {
+  await seedAccountsIfNeeded(db, env);
+  const key = normUser(username);
+  const result = await db
+    .prepare('UPDATE accounts SET is_monitored = 0 WHERE account_key = ? AND is_monitored = 1')
+    .bind(key)
+    .run();
+  const removed = Number(result?.meta?.changes || 0) > 0;
+  return { removed, accounts: await getEffectiveAccounts(db, env) };
+}
+
+export async function setAccountStatus(
+  db,
+  username,
+  status,
+  { lastError = undefined, lastErrorCode = undefined, nextPollAt = undefined, resetErrors = false } = {}
+) {
+  const key = normUser(username);
+  const row = await db.prepare('SELECT * FROM accounts WHERE account_key = ?').bind(key).first();
+  if (!row) return { updated: false };
+
+  const newErrors = resetErrors ? 0 : Number(row.consecutive_errors) || 0;
+  const new404 = resetErrors ? 0 : Number(row.consecutive_404) || 0;
+  const newNextPoll = nextPollAt === undefined ? (resetErrors ? null : row.next_poll_at) : nextPollAt;
+  const newErr = lastError === undefined ? (resetErrors ? null : row.last_error) : lastError;
+  const newErrCode = lastErrorCode === undefined ? (resetErrors ? null : row.last_error_code) : lastErrorCode;
+
+  await db
+    .prepare(
+      `UPDATE accounts
+       SET status = ?, consecutive_errors = ?, consecutive_404 = ?,
+           next_poll_at = ?, last_error = ?, last_error_code = ?
+       WHERE account_key = ?`
+    )
+    .bind(status, newErrors, new404, newNextPoll, newErr, newErrCode, key)
+    .run();
+  return { updated: true, username: row.username, status };
+}
+
+export async function recordAccountSuccess(
+  db,
+  username,
+  { lastTweetId = null, xUserId = null, canonicalUsername = null, incrementSent = 0 } = {}
+) {
+  const key = normUser(username);
+  const ts = nowIso();
+  const inc = Math.max(0, Number(incrementSent) || 0);
+  const existing = await db.prepare('SELECT * FROM accounts WHERE account_key = ?').bind(key).first();
+
+  let renamedFrom = null;
+  let finalUsername = canonicalUsername ? cleanUsername(canonicalUsername) : cleanUsername(username);
+  let aliases = existing ? parseJsonArray(existing.aliases_json) : [];
+
+  if (existing && canonicalUsername && existing.username.toLowerCase() !== canonicalUsername.toLowerCase()) {
+    renamedFrom = existing.username;
+    if (!aliases.some((a) => a.toLowerCase() === renamedFrom.toLowerCase())) {
+      aliases.push(renamedFrom);
+    }
+  }
+
+  await db
+    .prepare(
+      `INSERT INTO accounts (
+        account_key, username, x_user_id, aliases_json, status, is_monitored,
+        last_tweet_id, last_checked_at, last_success_at, consecutive_errors,
+        consecutive_404, next_poll_at, last_error_code, last_error, sent_count, added_at
+      ) VALUES (?, ?, ?, ?, 'active', 1, ?, ?, ?, 0, 0, NULL, NULL, NULL, ?, ?)
+      ON CONFLICT(account_key) DO UPDATE SET
+        username = excluded.username,
+        x_user_id = COALESCE(excluded.x_user_id, accounts.x_user_id),
+        aliases_json = excluded.aliases_json,
+        status = CASE WHEN accounts.status = 'paused' THEN 'paused' ELSE 'active' END,
+        last_tweet_id = COALESCE(excluded.last_tweet_id, accounts.last_tweet_id),
+        last_checked_at = excluded.last_checked_at,
+        last_success_at = excluded.last_success_at,
+        consecutive_errors = 0,
+        consecutive_404 = 0,
+        next_poll_at = NULL,
+        last_error_code = NULL,
+        last_error = NULL,
+        sent_count = accounts.sent_count + ?`
+    )
+    .bind(
+      key,
+      finalUsername,
+      xUserId ? String(xUserId) : null,
+      JSON.stringify(aliases),
+      lastTweetId !== null && lastTweetId !== undefined ? String(lastTweetId) : null,
+      ts,
+      ts,
+      inc,
+      ts,
+      inc
+    )
+    .run();
+
+  return { renamedFrom, username: finalUsername, aliases };
+}
+
+export async function recordAccountFailure(
+  db,
+  username,
+  { errorCode = 'POLL_ERROR', errorMessage = '', is404 = false, isPermanentBlock = false } = {}
+) {
+  const key = normUser(username);
+  const ts = nowIso();
+  const existing = await db.prepare('SELECT * FROM accounts WHERE account_key = ?').bind(key).first();
+
+  const prevStatus = existing?.status || 'active';
+  const prevErrors = Number(existing?.consecutive_errors) || 0;
+  const prev404 = Number(existing?.consecutive_404) || 0;
+
+  const consecutiveErrors = prevErrors + 1;
+  const consecutive404 = is404 ? prev404 + 1 : prev404;
+
+  let status = prevStatus === 'paused' ? 'paused' : 'active';
+  if (status !== 'paused') {
+    if (isPermanentBlock) {
+      status = 'suspended';
+    } else if (consecutive404 >= 3 || consecutiveErrors >= 3) {
+      status = 'error';
+    }
+  }
+
+  let nextPollAt = null;
+  if (status === 'error' || status === 'suspended') {
+    const idx = Math.min(ERROR_BACKOFF_MINUTES.length - 1, Math.max(0, consecutiveErrors - 3));
+    const mins = ERROR_BACKOFF_MINUTES[idx];
+    nextPollAt = new Date(Date.now() + mins * 60 * 1000).toISOString();
+  }
+
+  const safeMsg = String(errorMessage || '').slice(0, 300);
+  await db
+    .prepare(
+      `INSERT INTO accounts (
+        account_key, username, status, is_monitored, last_checked_at,
+        consecutive_errors, consecutive_404, next_poll_at, last_error_code, last_error, added_at
+      ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(account_key) DO UPDATE SET
+        status = excluded.status,
+        last_checked_at = excluded.last_checked_at,
+        consecutive_errors = excluded.consecutive_errors,
+        consecutive_404 = excluded.consecutive_404,
+        next_poll_at = excluded.next_poll_at,
+        last_error_code = excluded.last_error_code,
+        last_error = excluded.last_error`
+    )
+    .bind(key, cleanUsername(username), status, ts, consecutiveErrors, consecutive404, nextPollAt, errorCode, safeMsg, ts)
+    .run();
+
+  const transitionedToBlocked =
+    prevStatus !== 'suspended' &&
+    (status === 'suspended' || (is404 && consecutive404 === 3));
+
+  return { transitionedToBlocked, status, consecutiveErrors, consecutive404, nextPollAt };
+}
+
+export async function getEffectiveSendAsDocument(db, env) {
+  const val = await getSetting(db, 'send_as_document');
+  if (val === 'true') return true;
+  if (val === 'false') return false;
+  return String(env?.SEND_AS_DOCUMENT || 'false').toLowerCase() === 'true';
+}
+
+export async function setSendAsDocument(db, enabled) {
+  await setSetting(db, 'send_as_document', enabled ? 'true' : 'false');
+}
+
+export async function getEffectiveLanguage(db, env) {
+  const fromDb = normalizeLanguage(await getSetting(db, 'language'));
+  if (fromDb) return fromDb;
+  return normalizeLanguage(env?.BOT_LANGUAGE) || 'en';
+}
+
+export async function setLanguage(db, lang) {
+  const normalized = normalizeLanguage(lang);
+  if (!normalized) return null;
+  await setSetting(db, 'language', normalized);
+  return normalized;
+}
+
+export async function getEffectiveRecipients(db, env) {
+  const seeded = await getSetting(db, 'recipients_seeded');
+  if (seeded !== 'true') {
+    return parseChatIds(env?.TELEGRAM_CHAT_ID);
+  }
+  const res = await db
+    .prepare("SELECT chat_id FROM recipient_chats WHERE status = 'active' ORDER BY added_at ASC, chat_id ASC")
+    .all();
+  return (res?.results || []).map((r) => r.chat_id);
+}
+
+export async function addRecipientChat(db, env, rawChatId, maxRecipients = 5, meta = {}) {
+  const clean = String(rawChatId || '').trim();
+  if (!/^-?\d+$/.test(clean)) {
+    return { added: false, reason: 'invalid', chatId: clean, chats: await getEffectiveRecipients(db, env) };
+  }
+  await seedRecipientsIfNeeded(db, env);
+  const current = await getEffectiveRecipients(db, env);
+  if (current.includes(clean)) {
+    return { added: false, reason: 'exists', chatId: clean, chats: current };
+  }
+  if (current.length >= maxRecipients) {
+    return { added: false, reason: 'limit', chatId: clean, chats: current };
+  }
+  await db
+    .prepare(
+      `INSERT INTO recipient_chats (chat_id, title, chat_type, status, added_at)
+       VALUES (?, ?, ?, 'active', ?)
+       ON CONFLICT(chat_id) DO UPDATE SET
+         title = COALESCE(excluded.title, recipient_chats.title),
+         chat_type = COALESCE(excluded.chat_type, recipient_chats.chat_type),
+         status = 'active'`
+    )
+    .bind(clean, meta.title || null, meta.chatType || null, nowIso())
+    .run();
+  return { added: true, chatId: clean, chats: await getEffectiveRecipients(db, env) };
+}
+
+export async function removeRecipientChat(db, env, rawChatId) {
+  const clean = String(rawChatId || '').trim();
+  await seedRecipientsIfNeeded(db, env);
+  const result = await db.prepare('DELETE FROM recipient_chats WHERE chat_id = ?').bind(clean).run();
+  const removed = Number(result?.meta?.changes || 0) > 0;
+  return { removed, chatId: clean, chats: await getEffectiveRecipients(db, env) };
+}
+
+export async function disableRecipientChat(db, chatId) {
+  await db
+    .prepare("UPDATE recipient_chats SET status = 'disabled' WHERE chat_id = ?")
+    .bind(String(chatId))
+    .run();
+}
+
+export async function hasAccount(db, username) {
+  const row = await db
+    .prepare('SELECT last_checked_at, last_tweet_id FROM accounts WHERE account_key = ?')
+    .bind(normUser(username))
+    .first();
+  if (!row) return false;
+  return Boolean(row.last_checked_at || row.last_tweet_id);
+}
+
+export async function getLastTweetId(db, username) {
+  const row = await db
+    .prepare('SELECT last_tweet_id FROM accounts WHERE account_key = ?')
+    .bind(normUser(username))
+    .first();
+  return row?.last_tweet_id ? String(row.last_tweet_id) : null;
+}
+
+export async function listAccountsMap(db) {
+  const res = await db.prepare('SELECT * FROM accounts ORDER BY added_at ASC, account_key ASC').all();
+  const map = {};
+  for (const r of res?.results || []) {
+    if (!r.last_checked_at && !r.last_tweet_id && Number(r.sent_count) === 0 && !r.last_error && r.status === 'active') {
+      continue;
+    }
+    map[r.account_key] = {
+      username: r.username,
+      xUserId: r.x_user_id || null,
+      aliases: parseJsonArray(r.aliases_json),
+      status: r.status || 'active',
+      isMonitored: Number(r.is_monitored) === 1,
+      lastTweetId: r.last_tweet_id || null,
+      lastCheckedAt: r.last_checked_at || null,
+      lastSuccessAt: r.last_success_at || null,
+      consecutiveErrors: Number(r.consecutive_errors) || 0,
+      consecutive404: Number(r.consecutive_404) || 0,
+      nextPollAt: r.next_poll_at || null,
+      lastErrorCode: r.last_error_code || null,
+      lastError: r.last_error || null,
+      sentCount: Number(r.sent_count) || 0,
+    };
+  }
+  return map;
+}
+
+export async function getTrackedMediaCount(db) {
+  const row = await db.prepare('SELECT COUNT(*) AS cnt FROM sent_media').first();
+  return Number(row?.cnt || 0);
+}
+
+export async function getMediaStatus(db, tweetId, mediaId, chatId = null) {
+  let row;
+  if (chatId) {
+    row = await db
+      .prepare(
+        `SELECT status FROM sent_media
+         WHERE tweet_id = ? AND media_id = ? AND (chat_id = ? OR chat_id = '*')
+         ORDER BY CASE WHEN chat_id = ? THEN 0 ELSE 1 END
+         LIMIT 1`
+      )
+      .bind(String(tweetId), String(mediaId), String(chatId), String(chatId))
+      .first();
+  } else {
+    row = await db
+      .prepare('SELECT status FROM sent_media WHERE tweet_id = ? AND media_id = ? LIMIT 1')
+      .bind(String(tweetId), String(mediaId))
+      .first();
+  }
+  return row ? String(row.status) : null;
+}
+
+export async function isMediaSeen(db, tweetId, mediaId, chatId = null) {
+  return (await getMediaStatus(db, tweetId, mediaId, chatId)) !== null;
+}
+
+export async function isMediaDelivered(db, tweetId, mediaId, chatId = null) {
+  const status = await getMediaStatus(db, tweetId, mediaId, chatId);
+  return status === 'sent' || status === 'link';
+}
+
+export async function getPendingMediaByChat(db, tweet, recipients, { mode = 'poll', includeBaseline = false } = {}) {
+  const map = {};
+  if (!recipients?.length || !tweet?.media?.length) return map;
+
+  const res = await db
+    .prepare('SELECT media_id, chat_id, status FROM sent_media WHERE tweet_id = ?')
+    .bind(String(tweet.tweetId))
+    .all();
+
+  const statusLookup = new Map();
+  for (const r of res?.results || []) {
+    statusLookup.set(`${r.media_id}|${r.chat_id}`, String(r.status));
+  }
+
+  for (const cid of recipients) {
+    const pending = [];
+    for (const m of tweet.media) {
+      const exact = statusLookup.get(`${m.mediaId}|${cid}`);
+      const wildcard = statusLookup.get(`${m.mediaId}|*`);
+      const st = exact || wildcard || null;
+      if (mode === 'backfill' || includeBaseline) {
+        if (st !== 'sent' && st !== 'link') pending.push(m);
+      } else {
+        if (st === null) pending.push(m);
+      }
+    }
+    if (pending.length) map[cid] = pending;
+  }
+  return map;
+}
+
+export async function markMedia(db, username, tweetId, mediaId, status = 'sent', chatId = '*') {
+  await db
+    .prepare(
+      `INSERT INTO sent_media (tweet_id, media_id, chat_id, account_key, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(tweet_id, media_id, chat_id) DO UPDATE SET
+         account_key = excluded.account_key,
+         status = excluded.status,
+         created_at = excluded.created_at`
+    )
+    .bind(String(tweetId), String(mediaId), String(chatId), normUser(username), status, nowIso())
+    .run();
+}
+
+export async function markBaseline(db, username, lastTweetId, mediaKeys) {
+  const key = normUser(username);
+  const ts = nowIso();
+  const stmts = [
+    db
+      .prepare(
+        `INSERT INTO accounts (account_key, username, is_monitored, last_tweet_id, last_checked_at, last_success_at, last_error, last_error_code, sent_count, added_at)
+         VALUES (?, ?, 1, ?, ?, ?, NULL, NULL, 0, ?)
+         ON CONFLICT(account_key) DO UPDATE SET
+           username = excluded.username,
+           last_tweet_id = COALESCE(excluded.last_tweet_id, accounts.last_tweet_id),
+           last_checked_at = excluded.last_checked_at,
+           last_success_at = excluded.last_success_at,
+           last_error = NULL,
+           last_error_code = NULL`
+      )
+      .bind(key, username, lastTweetId ? String(lastTweetId) : null, ts, ts, ts),
+  ];
+
+  for (const [tweetId, mediaId] of mediaKeys) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO sent_media (tweet_id, media_id, chat_id, account_key, status, created_at)
+           VALUES (?, ?, '*', ?, 'baseline', ?)`
+        )
+        .bind(String(tweetId), String(mediaId), key, ts)
+    );
+  }
+  await runBatchChunked(db, stmts);
+}
+
+export async function updateAccount(
+  db,
+  username,
+  { lastTweetId, lastError = null, lastErrorCode = null, incrementSent = 0 } = {}
+) {
+  const key = normUser(username);
+  const ts = nowIso();
+  const inc = Math.max(0, Number(incrementSent) || 0);
+  await db
+    .prepare(
+      `INSERT INTO accounts (account_key, username, is_monitored, last_tweet_id, last_checked_at, last_error, last_error_code, sent_count, added_at)
+       VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(account_key) DO UPDATE SET
+         username = excluded.username,
+         last_tweet_id = COALESCE(excluded.last_tweet_id, accounts.last_tweet_id),
+         last_checked_at = excluded.last_checked_at,
+         last_error = excluded.last_error,
+         last_error_code = excluded.last_error_code,
+         sent_count = accounts.sent_count + ?`
+    )
+    .bind(
+      key,
+      username,
+      lastTweetId !== undefined && lastTweetId !== null ? String(lastTweetId) : null,
+      ts,
+      lastError,
+      lastErrorCode,
+      inc,
+      ts,
+      inc
+    )
+    .run();
+}
+
+// --- Retry Queue & Dead-Letter Queue (DLQ) ---
+
+export async function upsertRetryItem(
+  db,
+  { tweetId, accountKey, payload, errorCode = 'UNKNOWN', error = '', maxRetries = 5, retryAfterSeconds = null }
+) {
+  const tid = String(tweetId);
+  const existing = await db.prepare('SELECT retry_count FROM retry_queue WHERE tweet_id = ?').bind(tid).first();
+  const retryCount = (Number(existing?.retry_count) || 0) + 1;
+  const safeErr = String(error || '').slice(0, 400);
+  const ts = nowIso();
+
+  if (retryCount >= maxRetries) {
+    await db
+      .prepare('DELETE FROM retry_queue WHERE tweet_id = ?')
+      .bind(tid)
+      .run();
+    await db
+      .prepare(
+        `INSERT INTO dead_letter (tweet_id, account_key, payload_json, retry_count, last_error_code, last_error, failed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(tweet_id) DO UPDATE SET
+           retry_count = excluded.retry_count,
+           last_error_code = excluded.last_error_code,
+           last_error = excluded.last_error,
+           failed_at = excluded.failed_at`
+      )
+      .bind(tid, normUser(accountKey), JSON.stringify(payload), retryCount, String(errorCode), safeErr, ts)
+      .run();
+    return { movedToDlq: true, retryCount, nextRetryAt: null };
+  }
+
+  const delayMs =
+    retryAfterSeconds !== null && retryAfterSeconds > 0
+      ? retryAfterSeconds * 1000
+      : RETRY_BACKOFF_MINUTES[Math.min(RETRY_BACKOFF_MINUTES.length - 1, retryCount - 1)] * 60 * 1000;
+  const nextRetryAt = new Date(Date.now() + delayMs).toISOString();
+
+  await db
+    .prepare(
+      `INSERT INTO retry_queue (tweet_id, account_key, payload_json, retry_count, next_retry_at, last_error_code, last_error, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(tweet_id) DO UPDATE SET
+         payload_json = excluded.payload_json,
+         retry_count = excluded.retry_count,
+         next_retry_at = excluded.next_retry_at,
+         last_error_code = excluded.last_error_code,
+         last_error = excluded.last_error,
+         updated_at = excluded.updated_at`
+    )
+    .bind(tid, normUser(accountKey), JSON.stringify(payload), retryCount, nextRetryAt, String(errorCode), safeErr, ts)
+    .run();
+
+  return { movedToDlq: false, retryCount, nextRetryAt };
+}
+
+export async function getDueRetryItems(db, limit = 5) {
+  const res = await db
+    .prepare(
+      `SELECT * FROM retry_queue
+       WHERE next_retry_at IS NULL OR next_retry_at <= ?
+       ORDER BY next_retry_at ASC, updated_at ASC
+       LIMIT ?`
+    )
+    .bind(nowIso(), Math.max(1, limit))
+    .all();
+  return (res?.results || []).map((r) => ({
+    tweetId: r.tweet_id,
+    accountKey: r.account_key,
+    payload: JSON.parse(r.payload_json || '{}'),
+    retryCount: Number(r.retry_count) || 0,
+    nextRetryAt: r.next_retry_at,
+    lastErrorCode: r.last_error_code,
+    lastError: r.last_error,
+  }));
+}
+
+export async function deleteRetryItem(db, tweetId) {
+  await db.prepare('DELETE FROM retry_queue WHERE tweet_id = ?').bind(String(tweetId)).run();
+}
+
+export async function getRetryQueueCount(db) {
+  const row = await db.prepare('SELECT COUNT(*) AS cnt FROM retry_queue').first();
+  return Number(row?.cnt || 0);
+}
+
+export async function listDeadLetter(db, limit = 20) {
+  const res = await db
+    .prepare('SELECT * FROM dead_letter ORDER BY failed_at DESC LIMIT ?')
+    .bind(Math.max(1, Math.min(100, limit)))
+    .all();
+  return (res?.results || []).map((r) => ({
+    tweetId: r.tweet_id,
+    accountKey: r.account_key,
+    retryCount: Number(r.retry_count) || 0,
+    lastErrorCode: r.last_error_code,
+    lastError: r.last_error,
+    failedAt: r.failed_at,
+  }));
+}
+
+export async function getDeadLetterCount(db) {
+  const row = await db.prepare('SELECT COUNT(*) AS cnt FROM dead_letter').first();
+  return Number(row?.cnt || 0);
+}
+
+export async function requeueDeadLetter(db, tweetIdOrAll) {
+  const ts = nowIso();
+  let rows = [];
+  if (String(tweetIdOrAll).toLowerCase() === 'all') {
+    const res = await db.prepare('SELECT * FROM dead_letter').all();
+    rows = res?.results || [];
+  } else {
+    const row = await db
+      .prepare('SELECT * FROM dead_letter WHERE tweet_id = ?')
+      .bind(String(tweetIdOrAll).trim())
+      .first();
+    if (row) rows = [row];
+  }
+  if (!rows.length) return 0;
+
+  const stmts = [];
+  for (const r of rows) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO retry_queue (tweet_id, account_key, payload_json, retry_count, next_retry_at, last_error_code, last_error, updated_at)
+           VALUES (?, ?, ?, 0, ?, ?, ?, ?)
+           ON CONFLICT(tweet_id) DO UPDATE SET
+             retry_count = 0, next_retry_at = excluded.next_retry_at, updated_at = excluded.updated_at`
+        )
+        .bind(r.tweet_id, r.account_key, r.payload_json, ts, r.last_error_code, r.last_error, ts)
+    );
+    stmts.push(db.prepare('DELETE FROM dead_letter WHERE tweet_id = ?').bind(r.tweet_id));
+  }
+  await runBatchChunked(db, stmts);
+  return rows.length;
+}
+
+// --- Circuit Breaker (stored in settings) ---
+
+export async function getCircuitState(db, name = 'fx') {
+  const raw = await getSetting(db, `circuit:${name}`);
+  if (!raw) return { state: 'closed', failures: 0, openUntil: null };
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed.state === 'open' && parsed.openUntil && Date.parse(parsed.openUntil) <= Date.now()) {
+      return { state: 'half-open', failures: Number(parsed.failures) || 0, openUntil: null };
+    }
+    return {
+      state: parsed.state || 'closed',
+      failures: Number(parsed.failures) || 0,
+      openUntil: parsed.openUntil || null,
+    };
+  } catch {
+    return { state: 'closed', failures: 0, openUntil: null };
+  }
+}
+
+export async function recordCircuitSuccess(db, name = 'fx') {
+  await setSetting(db, `circuit:${name}`, JSON.stringify({ state: 'closed', failures: 0, openUntil: null }));
+}
+
+export async function recordCircuitFailure(db, name = 'fx', { threshold = 3, cooldownSeconds = 600 } = {}) {
+  const current = await getCircuitState(db, name);
+  const failures = (current.state === 'half-open' ? threshold : current.failures) + 1;
+  const opened = failures >= threshold;
+  const next = opened
+    ? {
+        state: 'open',
+        failures,
+        openUntil: new Date(Date.now() + cooldownSeconds * 1000).toISOString(),
+      }
+    : { state: 'closed', failures, openUntil: null };
+  await setSetting(db, `circuit:${name}`, JSON.stringify(next));
+  return { ...next, justOpened: opened && current.state !== 'open' };
+}
+
+// --- Resumable Backfill Jobs ---
+
+export async function createOrUpdateBackfillJob(db, job) {
+  const ts = nowIso();
+  const jobId = job.jobId || `bf_${Date.now()}_${normUser(job.username)}`;
+  await db
+    .prepare(
+      `INSERT INTO backfill_jobs (
+        job_id, account_key, username, requested_count, delivered_count,
+        cursor, status, last_error, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(job_id) DO UPDATE SET
+        requested_count = excluded.requested_count,
+        delivered_count = excluded.delivered_count,
+        cursor = excluded.cursor,
+        status = excluded.status,
+        last_error = excluded.last_error,
+        updated_at = excluded.updated_at`
+    )
+    .bind(
+      jobId,
+      normUser(job.username),
+      cleanUsername(job.username),
+      Math.max(1, Number(job.requestedCount) || 2),
+      Math.max(0, Number(job.deliveredCount) || 0),
+      job.cursor || null,
+      job.status || 'running',
+      job.lastError ? String(job.lastError).slice(0, 300) : null,
+      job.createdAt || ts,
+      ts
+    )
+    .run();
+  return jobId;
+}
+
+export async function getActiveBackfillJobs(db, limit = 3) {
+  const res = await db
+    .prepare(
+      `SELECT * FROM backfill_jobs
+       WHERE status IN ('queued', 'running')
+       ORDER BY updated_at ASC
+       LIMIT ?`
+    )
+    .bind(Math.max(1, limit))
+    .all();
+  return res?.results || [];
+}
+
+export async function listBackfillJobs(db, limit = 20) {
+  const res = await db
+    .prepare('SELECT * FROM backfill_jobs ORDER BY updated_at DESC LIMIT ?')
+    .bind(Math.max(1, Math.min(50, limit)))
+    .all();
+  return res?.results || [];
+}
+
+export async function updateBackfillJobStatus(db, usernameOrJobId, status, extra = {}) {
+  const raw = String(usernameOrJobId || '').trim();
+  const key = normUser(raw);
+  const ts = nowIso();
+  const result = await db
+    .prepare(
+      `UPDATE backfill_jobs
+       SET status = ?, last_error = COALESCE(?, last_error), updated_at = ?
+       WHERE job_id = ? OR (account_key = ? AND status IN ('queued', 'running', 'paused'))`
+    )
+    .bind(status, extra.lastError ?? null, ts, raw, key)
+    .run();
+  return Number(result?.meta?.changes || 0);
+}
+
+// --- Poll Runs & Error Logs ---
+
+export async function recordPollRun(db, stats) {
+  await db
+    .prepare(
+      `INSERT INTO poll_runs (
+        run_id, source, started_at, finished_at, duration_ms, accounts_total,
+        failed_accounts_json, fetched, delivered, failed, deferred, subrequests_used
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      String(stats.runId),
+      String(stats.source || 'cron'),
+      String(stats.startedAt || nowIso()),
+      String(stats.finishedAt || nowIso()),
+      Number(stats.durationMs) || 0,
+      Number(stats.accountsTotal) || 0,
+      JSON.stringify(stats.failedAccounts || []),
+      Number(stats.fetched) || 0,
+      Number(stats.delivered) || 0,
+      Number(stats.failed) || 0,
+      Number(stats.deferred) || 0,
+      Number(stats.subrequestsUsed) || 0
+    )
+    .run();
+  await db
+    .prepare('DELETE FROM poll_runs WHERE run_id NOT IN (SELECT run_id FROM poll_runs ORDER BY started_at DESC LIMIT 200)')
+    .run();
+}
+
+export async function insertErrorLog(db, entry) {
+  await db
+    .prepare(
+      `INSERT INTO error_logs (ts, run_id, component, account_key, tweet_id, chat_id, error_code, reason)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      entry.ts || nowIso(),
+      entry.runId || null,
+      String(entry.component || 'worker'),
+      entry.accountKey ? normUser(entry.accountKey) : null,
+      entry.tweetId ? String(entry.tweetId) : null,
+      entry.chatId ? String(entry.chatId) : null,
+      String(entry.errorCode || 'UNKNOWN'),
+      String(entry.reason || '').slice(0, 500)
+    )
+    .run();
+}
+
+export async function queryLogs(db, { type = 'errors', account = null, code = null, limit = 20 } = {}) {
+  const safeLimit = Math.max(1, Math.min(100, Number(limit) || 20));
+  if (type === 'runs') {
+    const res = await db
+      .prepare('SELECT * FROM poll_runs ORDER BY started_at DESC LIMIT ?')
+      .bind(safeLimit)
+      .all();
+    return (res?.results || []).map((r) => ({
+      ...r,
+      failedAccounts: parseJsonArray(r.failed_accounts_json),
+    }));
+  }
+
+  const clauses = [];
+  const params = [];
+  if (account) {
+    clauses.push('account_key = ?');
+    params.push(normUser(account));
+  }
+  if (code) {
+    clauses.push('error_code = ?');
+    params.push(String(code).trim().toUpperCase());
+  }
+  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+  params.push(safeLimit);
+  const res = await db
+    .prepare(`SELECT * FROM error_logs ${where} ORDER BY id DESC LIMIT ?`)
+    .bind(...params)
+    .all();
+  return res?.results || [];
+}
+
+// --- Maintenance & Locking ---
+
+export async function pruneSentMedia(db, maxEntries = MAX_SENT_ENTRIES) {
+  const count = await getTrackedMediaCount(db);
+  if (count <= maxEntries) return 0;
+  const excess = count - maxEntries;
+  const result = await db
+    .prepare(
+      `DELETE FROM sent_media
+       WHERE rowid IN (
+         SELECT rowid FROM sent_media
+         WHERE tweet_id NOT IN (SELECT tweet_id FROM retry_queue)
+           AND tweet_id NOT IN (SELECT tweet_id FROM dead_letter)
+         ORDER BY created_at ASC
+         LIMIT ?
+       )`
+    )
+    .bind(excess)
+    .run();
+  return Number(result?.meta?.changes || 0);
+}
+
+export async function acquirePollLock(db, lockName = 'poll', runId = 'manual', source = 'cron', ttlSeconds = 90) {
+  const now = new Date();
+  const nowStr = now.toISOString();
+  const expiresStr = new Date(now.getTime() + Math.max(10, Number(ttlSeconds) || 90) * 1000).toISOString();
+
+  await db
+    .prepare('DELETE FROM poll_locks WHERE lock_name = ? AND expires_at <= ?')
+    .bind(lockName, nowStr)
+    .run();
+
+  await db
+    .prepare(
+      `INSERT OR IGNORE INTO poll_locks (lock_name, run_id, source, acquired_at, expires_at)
+       VALUES (?, ?, ?, ?, ?)`
+    )
+    .bind(lockName, runId, source, nowStr, expiresStr)
+    .run();
+
+  const row = await db
+    .prepare('SELECT run_id FROM poll_locks WHERE lock_name = ?')
+    .bind(lockName)
+    .first();
+  return row?.run_id === runId;
+}
+
+export async function releasePollLock(db, lockName = 'poll', runId = 'manual') {
+  await db
+    .prepare('DELETE FROM poll_locks WHERE lock_name = ? AND run_id = ?')
+    .bind(lockName, runId)
+    .run();
+}
+
+// --- Backup & Restore ---
+
+export async function exportBackup(db, env) {
+  const [settingsRes, accountsRes, chatsRes, sentRes, retryRes, dlqRes, jobsRes] = await Promise.all([
+    db.prepare('SELECT key, value, updated_at FROM settings ORDER BY key ASC').all(),
+    db.prepare('SELECT * FROM accounts ORDER BY account_key ASC').all(),
+    db.prepare('SELECT * FROM recipient_chats ORDER BY chat_id ASC').all(),
+    db.prepare('SELECT * FROM sent_media ORDER BY created_at DESC LIMIT ?').bind(MAX_SENT_ENTRIES).all(),
+    db.prepare('SELECT * FROM retry_queue ORDER BY updated_at ASC').all(),
+    db.prepare('SELECT * FROM dead_letter ORDER BY failed_at DESC').all(),
+    db.prepare('SELECT * FROM backfill_jobs ORDER BY updated_at DESC').all(),
+  ]);
+
+  return {
+    version: 2,
+    exportedAt: nowIso(),
+    settings: settingsRes?.results || [],
+    accounts: accountsRes?.results || [],
+    recipientChats: chatsRes?.results || [],
+    sentMedia: sentRes?.results || [],
+    retryQueue: retryRes?.results || [],
+    deadLetter: dlqRes?.results || [],
+    backfillJobs: jobsRes?.results || [],
+    meta: {
+      effectiveAccounts: await getEffectiveAccounts(db, env),
+      effectiveRecipients: await getEffectiveRecipients(db, env),
+    },
+  };
+}
+
+export function validateBackupPayload(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error('Backup payload must be a JSON object');
+  }
+  if (Number(payload.version) !== 2) {
+    throw new Error(`Unsupported backup version: ${payload.version}. Expected 2.`);
+  }
+  const requiredArrays = ['settings', 'accounts', 'recipientChats', 'sentMedia'];
+  for (const field of requiredArrays) {
+    if (!Array.isArray(payload[field])) {
+      throw new Error(`Backup field "${field}" must be an array`);
+    }
+  }
+}
+
+export async function restoreBackup(db, payload, { dryRun = false } = {}) {
+  validateBackupPayload(payload);
+  const counts = {
+    settings: payload.settings.length,
+    accounts: payload.accounts.length,
+    recipientChats: payload.recipientChats.length,
+    sentMedia: payload.sentMedia.length,
+    retryQueue: Array.isArray(payload.retryQueue) ? payload.retryQueue.length : 0,
+    deadLetter: Array.isArray(payload.deadLetter) ? payload.deadLetter.length : 0,
+    backfillJobs: Array.isArray(payload.backfillJobs) ? payload.backfillJobs.length : 0,
+  };
+
+  if (dryRun) {
+    return { ok: true, restored: false, dryRun: true, counts };
+  }
+
+  const ts = nowIso();
+  const stmts = [
+    db.prepare('DELETE FROM settings'),
+    db.prepare('DELETE FROM accounts'),
+    db.prepare('DELETE FROM recipient_chats'),
+    db.prepare('DELETE FROM sent_media'),
+    db.prepare('DELETE FROM retry_queue'),
+    db.prepare('DELETE FROM dead_letter'),
+    db.prepare('DELETE FROM backfill_jobs'),
+  ];
+
+  for (const row of payload.settings) {
+    if (!row?.key) continue;
+    stmts.push(
+      db
+        .prepare('INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)')
+        .bind(String(row.key), String(row.value ?? ''), row.updated_at || ts)
+    );
+  }
+  for (const row of payload.accounts) {
+    if (!row?.account_key || !row?.username) continue;
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO accounts (
+            account_key, username, x_user_id, aliases_json, status, is_monitored,
+            last_tweet_id, last_checked_at, last_success_at, consecutive_errors,
+            consecutive_404, next_poll_at, last_error_code, last_error, sent_count, added_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          normUser(row.account_key),
+          cleanUsername(row.username),
+          row.x_user_id || null,
+          row.aliases_json || '[]',
+          row.status || 'active',
+          row.is_monitored === undefined ? 1 : Number(row.is_monitored) ? 1 : 0,
+          row.last_tweet_id || null,
+          row.last_checked_at || null,
+          row.last_success_at || null,
+          Number(row.consecutive_errors) || 0,
+          Number(row.consecutive_404) || 0,
+          row.next_poll_at || null,
+          row.last_error_code || null,
+          row.last_error || null,
+          Number(row.sent_count) || 0,
+          row.added_at || ts
+        )
+    );
+  }
+  for (const row of payload.recipientChats) {
+    if (!row?.chat_id) continue;
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO recipient_chats (chat_id, title, chat_type, status, allowed_accounts_json, added_at)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          String(row.chat_id),
+          row.title || null,
+          row.chat_type || null,
+          row.status || 'active',
+          row.allowed_accounts_json || null,
+          row.added_at || ts
+        )
+    );
+  }
+  for (const row of payload.sentMedia) {
+    if (!row?.tweet_id || !row?.media_id) continue;
+    stmts.push(
+      db
+        .prepare(
+          `INSERT OR REPLACE INTO sent_media (tweet_id, media_id, chat_id, account_key, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          String(row.tweet_id),
+          String(row.media_id),
+          String(row.chat_id || '*'),
+          normUser(row.account_key || ''),
+          String(row.status || 'sent'),
+          row.created_at || ts
+        )
+    );
+  }
+  for (const row of payload.retryQueue || []) {
+    if (!row?.tweet_id) continue;
+    stmts.push(
+      db
+        .prepare(
+          `INSERT OR REPLACE INTO retry_queue (tweet_id, account_key, payload_json, retry_count, next_retry_at, last_error_code, last_error, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          String(row.tweet_id),
+          normUser(row.account_key || ''),
+          String(row.payload_json || '{}'),
+          Number(row.retry_count) || 0,
+          row.next_retry_at || null,
+          row.last_error_code || null,
+          row.last_error || null,
+          row.updated_at || ts
+        )
+    );
+  }
+  for (const row of payload.deadLetter || []) {
+    if (!row?.tweet_id) continue;
+    stmts.push(
+      db
+        .prepare(
+          `INSERT OR REPLACE INTO dead_letter (tweet_id, account_key, payload_json, retry_count, last_error_code, last_error, failed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          String(row.tweet_id),
+          normUser(row.account_key || ''),
+          String(row.payload_json || '{}'),
+          Number(row.retry_count) || 0,
+          row.last_error_code || null,
+          row.last_error || null,
+          row.failed_at || ts
+        )
+    );
+  }
+  for (const row of payload.backfillJobs || []) {
+    if (!row?.job_id) continue;
+    stmts.push(
+      db
+        .prepare(
+          `INSERT OR REPLACE INTO backfill_jobs (job_id, account_key, username, requested_count, delivered_count, cursor, status, last_error, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          String(row.job_id),
+          normUser(row.account_key || row.username || ''),
+          cleanUsername(row.username || row.account_key || ''),
+          Number(row.requested_count) || 0,
+          Number(row.delivered_count) || 0,
+          row.cursor || null,
+          String(row.status || 'queued'),
+          row.last_error || null,
+          row.created_at || ts,
+          row.updated_at || ts
+        )
+    );
+  }
+
+  await runBatchChunked(db, stmts);
+  return { ok: true, restored: true, dryRun: false, counts };
 }

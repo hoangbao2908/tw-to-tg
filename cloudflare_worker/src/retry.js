@@ -33,6 +33,13 @@ export const ErrorCodes = Object.freeze({
   LOCK_BUSY: 'LOCK_BUSY',
   CIRCUIT_OPEN: 'CIRCUIT_OPEN',
   DLQ_MOVED: 'DLQ_MOVED',
+
+  // Multi-provider fallbacks
+  PROVIDER_ALL_FAILED: 'PROVIDER_ALL_FAILED',
+  VX_5XX: 'VX_5XX',
+  SYND_429: 'SYND_429',
+  SYND_403: 'SYND_403',
+  RSS_PARSE_ERROR: 'RSS_PARSE_ERROR',
 });
 
 export function computeBackoffMs(

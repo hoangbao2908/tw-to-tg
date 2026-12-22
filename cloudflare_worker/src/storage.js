@@ -1,5 +1,6 @@
 const KV_STATE_KEY = 'state:v1';
-const MAX_SENT_ENTRIES = 5000;
+const MAX_SENT_ENTRIES = 50000;
+const EXPORT_DEFAULT_SENT_ENTRIES = 5000;
 const ERROR_BACKOFF_MINUTES = [15, 60, 360, 1440]; // 15m -> 1h -> 6h -> 24h
 const RETRY_BACKOFF_MINUTES = [5, 15, 30, 60, 120];
 
@@ -27,7 +28,13 @@ export const SCHEMA_STATEMENTS = [
     last_error_code TEXT,
     last_error TEXT,
     sent_count INTEGER NOT NULL DEFAULT 0,
-    added_at TEXT NOT NULL
+    added_at TEXT NOT NULL,
+    sensitive_mode TEXT,
+    media_types_override TEXT,
+    include_reposts INTEGER,
+    include_quotes INTEGER,
+    keyword_allow_json TEXT,
+    keyword_block_json TEXT
   )`,
   `CREATE TABLE IF NOT EXISTS recipient_chats (
     chat_id TEXT PRIMARY KEY,
@@ -35,7 +42,9 @@ export const SCHEMA_STATEMENTS = [
     chat_type TEXT,
     status TEXT NOT NULL DEFAULT 'active',
     allowed_accounts_json TEXT,
-    added_at TEXT NOT NULL
+    added_at TEXT NOT NULL,
+    thread_id INTEGER,
+    topic_title TEXT
   )`,
   `CREATE TABLE IF NOT EXISTS sent_media (
     tweet_id TEXT NOT NULL,
@@ -106,6 +115,7 @@ export const SCHEMA_STATEMENTS = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_error_logs_ts ON error_logs (ts)`,
   `CREATE INDEX IF NOT EXISTS idx_error_logs_account ON error_logs (account_key)`,
+  `CREATE INDEX IF NOT EXISTS idx_poll_runs_started ON poll_runs (started_at)`,
   `CREATE TABLE IF NOT EXISTS poll_locks (
     lock_name TEXT PRIMARY KEY,
     run_id TEXT NOT NULL,
@@ -153,17 +163,69 @@ export function normalizeLanguage(raw) {
   return null;
 }
 
+export function parseRecipientTarget(raw) {
+  const str = String(raw || '').trim();
+  const match = /^(-?\d+)(?:_(\d+))?$/.exec(str);
+  if (!match) return { targetKey: str, chatId: str, threadId: null, valid: false };
+  const chatId = match[1];
+  const threadId = match[2] ? Number(match[2]) : null;
+  const targetKey = threadId !== null && Number.isFinite(threadId) && threadId > 0 ? `${chatId}_${threadId}` : chatId;
+  return {
+    targetKey,
+    chatId,
+    threadId: threadId !== null && Number.isFinite(threadId) && threadId > 0 ? threadId : null,
+    valid: true,
+  };
+}
+
+export function formatRecipientTarget(chatId, threadId = null) {
+  const cid = String(chatId || '').trim();
+  const tid = Number(threadId);
+  if (Number.isInteger(tid) && tid > 0) return `${cid}_${tid}`;
+  return cid;
+}
+
 export function parseChatIds(raw) {
   const seen = new Set();
   const list = [];
   const items = Array.isArray(raw) ? raw : String(raw || '').split(',');
   for (const part of items) {
-    const clean = String(part || '').trim();
-    if (!/^-?\d+$/.test(clean) || seen.has(clean)) continue;
-    seen.add(clean);
-    list.push(clean);
+    const parsed = parseRecipientTarget(part);
+    if (!parsed.valid || seen.has(parsed.targetKey)) continue;
+    seen.add(parsed.targetKey);
+    list.push(parsed.targetKey);
   }
   return list;
+}
+
+export function normalizeSensitiveMode(raw) {
+  const val = String(raw ?? '').trim().toLowerCase();
+  if (val === 'off' || val === 'false' || val === '0' || val === 'none') return 'off';
+  if (val === 'on' || val === 'true' || val === '1' || val === 'spoiler' || val === 'blur') return 'on';
+  if (val === 'skip' || val === 'ignore' || val === 'drop' || val === 'hide') return 'skip';
+  return null;
+}
+
+export function parseKeywordList(raw) {
+  if (raw === null || raw === undefined || raw === '') return [];
+  let parsed = raw;
+  if (typeof raw === 'string') {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      parsed = raw.split(',');
+    }
+  }
+  if (!Array.isArray(parsed)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of parsed) {
+    const kw = String(item || '').trim().toLowerCase();
+    if (!kw || seen.has(kw)) continue;
+    seen.add(kw);
+    out.push(kw);
+  }
+  return out;
 }
 
 function parseJsonArray(raw) {
@@ -197,22 +259,55 @@ export function parseAllowedAccounts(raw) {
   return list;
 }
 
-export async function resolveAccountKey(db, accountKeyOrUsername) {
+function formatAccountRow(row) {
+  if (!row) return null;
+  return {
+    ...row,
+    accountKey: normUser(row.account_key),
+    xUserId: row.x_user_id || null,
+    aliases: parseJsonArray(row.aliases_json),
+    isMonitored: Number(row.is_monitored) === 1,
+    sensitiveMode: normalizeSensitiveMode(row.sensitive_mode),
+    mediaTypesOverride: row.media_types_override || null,
+    includeReposts: row.include_reposts === null || row.include_reposts === undefined ? null : Number(row.include_reposts) === 1,
+    includeQuotes: row.include_quotes === null || row.include_quotes === undefined ? null : Number(row.include_quotes) === 1,
+    keywordAllow: row.keyword_allow_json ? parseKeywordList(row.keyword_allow_json) : null,
+    keywordBlock: row.keyword_block_json ? parseKeywordList(row.keyword_block_json) : null,
+  };
+}
+
+export async function resolveAccountRow(db, accountKeyOrUsername) {
   const key = normUser(accountKeyOrUsername);
-  if (!key) return '';
+  if (!key) return null;
   const direct = await db
-    .prepare('SELECT account_key FROM accounts WHERE account_key = ? LIMIT 1')
+    .prepare('SELECT * FROM accounts WHERE account_key = ? LIMIT 1')
     .bind(key)
     .first();
-  if (direct?.account_key) return normUser(direct.account_key);
+  if (direct) return formatAccountRow(direct);
 
   const byUsername = await db
-    .prepare('SELECT account_key FROM accounts WHERE LOWER(username) = ? LIMIT 1')
+    .prepare('SELECT * FROM accounts WHERE LOWER(username) = ? LIMIT 1')
     .bind(key)
     .first();
-  if (byUsername?.account_key) return normUser(byUsername.account_key);
+  if (byUsername) return formatAccountRow(byUsername);
 
-  return key;
+  // Check aliases_json for renamed handles (#3)
+  const allAliasRows = await db
+    .prepare("SELECT * FROM accounts WHERE aliases_json IS NOT NULL AND aliases_json != '[]'")
+    .all();
+  for (const row of allAliasRows?.results || []) {
+    const aliases = parseJsonArray(row.aliases_json);
+    if (aliases.some((a) => normUser(a) === key)) {
+      return formatAccountRow(row);
+    }
+  }
+  return null;
+}
+
+export async function resolveAccountKey(db, accountKeyOrUsername) {
+  const row = await resolveAccountRow(db, accountKeyOrUsername);
+  if (row?.accountKey) return row.accountKey;
+  return normUser(accountKeyOrUsername);
 }
 
 async function runBatchChunked(db, stmts, chunkSize = 50) {
@@ -224,10 +319,42 @@ async function runBatchChunked(db, stmts, chunkSize = 50) {
   }
 }
 
+async function ensureAdditiveColumns(db) {
+  const accountCols = [
+    ['sensitive_mode', 'TEXT'],
+    ['media_types_override', 'TEXT'],
+    ['include_reposts', 'INTEGER'],
+    ['include_quotes', 'INTEGER'],
+    ['keyword_allow_json', 'TEXT'],
+    ['keyword_block_json', 'TEXT'],
+  ];
+  const chatCols = [
+    ['thread_id', 'INTEGER'],
+    ['topic_title', 'TEXT'],
+  ];
+
+  const accInfo = await db.prepare('PRAGMA table_info(accounts)').all();
+  const accNames = new Set((accInfo?.results || []).map((r) => r.name));
+  for (const [col, type] of accountCols) {
+    if (!accNames.has(col)) {
+      await db.prepare(`ALTER TABLE accounts ADD COLUMN ${col} ${type}`).run();
+    }
+  }
+
+  const chatInfo = await db.prepare('PRAGMA table_info(recipient_chats)').all();
+  const chatNames = new Set((chatInfo?.results || []).map((r) => r.name));
+  for (const [col, type] of chatCols) {
+    if (!chatNames.has(col)) {
+      await db.prepare(`ALTER TABLE recipient_chats ADD COLUMN ${col} ${type}`).run();
+    }
+  }
+}
+
 export async function ensureSchema(db) {
   if (!db) throw new Error('Missing D1 binding STATE_DB');
   if (initializedDbs.has(db)) return;
   await db.batch(SCHEMA_STATEMENTS.map((stmt) => db.prepare(stmt)));
+  await ensureAdditiveColumns(db);
   initializedDbs.add(db);
 }
 
@@ -481,28 +608,39 @@ export async function getPollableAccounts(db, env) {
   const nowStr = nowIso();
   const res = await db
     .prepare(
-      `SELECT username FROM accounts
+      `SELECT account_key, username, x_user_id, sensitive_mode, media_types_override,
+              include_reposts, include_quotes, keyword_allow_json, keyword_block_json
+       FROM accounts
        WHERE is_monitored = 1
          AND status != 'paused'
          AND (next_poll_at IS NULL OR next_poll_at <= ?)
-       ORDER BY added_at ASC, account_key ASC`
+       ORDER BY COALESCE(last_checked_at, '') ASC, added_at ASC, account_key ASC`
     )
     .bind(nowStr)
     .all();
-  return (res?.results || []).map((r) => r.username);
+  return (res?.results || []).map((r) => ({
+    accountKey: normUser(r.account_key),
+    username: r.username,
+    xUserId: r.x_user_id || null,
+    sensitiveMode: normalizeSensitiveMode(r.sensitive_mode),
+    mediaTypesOverride: r.media_types_override || null,
+    includeReposts: r.include_reposts === null || r.include_reposts === undefined ? null : Number(r.include_reposts) === 1,
+    includeQuotes: r.include_quotes === null || r.include_quotes === undefined ? null : Number(r.include_quotes) === 1,
+    keywordAllow: r.keyword_allow_json ? parseKeywordList(r.keyword_allow_json) : null,
+    keywordBlock: r.keyword_block_json ? parseKeywordList(r.keyword_block_json) : null,
+  }));
+}
+
+export async function touchAccountChecked(db, accountKeyOrUsername) {
+  const key = await resolveAccountKey(db, accountKeyOrUsername);
+  await db
+    .prepare('UPDATE accounts SET last_checked_at = ? WHERE account_key = ?')
+    .bind(nowIso(), key)
+    .run();
 }
 
 export async function getAccountRow(db, username) {
-  const row = await db
-    .prepare('SELECT * FROM accounts WHERE account_key = ?')
-    .bind(normUser(username))
-    .first();
-  if (!row) return null;
-  return {
-    ...row,
-    aliases: parseJsonArray(row.aliases_json),
-    isMonitored: Number(row.is_monitored) === 1,
-  };
+  return resolveAccountRow(db, username);
 }
 
 export async function findAccountByXUserId(db, xUserId) {
@@ -511,12 +649,7 @@ export async function findAccountByXUserId(db, xUserId) {
     .prepare('SELECT * FROM accounts WHERE x_user_id = ? LIMIT 1')
     .bind(String(xUserId))
     .first();
-  if (!row) return null;
-  return {
-    ...row,
-    aliases: parseJsonArray(row.aliases_json),
-    isMonitored: Number(row.is_monitored) === 1,
-  };
+  return formatAccountRow(row);
 }
 
 export async function addTargetAccount(db, env, username, meta = {}) {
@@ -637,7 +770,7 @@ export async function setAccountStatus(
   status,
   { lastError = undefined, lastErrorCode = undefined, nextPollAt = undefined, resetErrors = false } = {}
 ) {
-  const key = normUser(username);
+  const key = await resolveAccountKey(db, username);
   const row = await db.prepare('SELECT * FROM accounts WHERE account_key = ?').bind(key).first();
   if (!row) return { updated: false };
 
@@ -656,21 +789,27 @@ export async function setAccountStatus(
     )
     .bind(status, newErrors, new404, newNextPoll, newErr, newErrCode, key)
     .run();
-  return { updated: true, username: row.username, status };
+  return { updated: true, username: row.username, status, accountKey: key };
 }
 
 export async function recordAccountSuccess(
   db,
-  username,
+  accountKeyOrUsername,
   { lastTweetId = null, xUserId = null, canonicalUsername = null, incrementSent = 0 } = {}
 ) {
-  const key = normUser(username);
+  const key = await resolveAccountKey(db, accountKeyOrUsername);
   const ts = nowIso();
   const inc = Math.max(0, Number(incrementSent) || 0);
   const existing = await db.prepare('SELECT * FROM accounts WHERE account_key = ?').bind(key).first();
 
   let renamedFrom = null;
-  let finalUsername = canonicalUsername ? cleanUsername(canonicalUsername) : cleanUsername(username);
+  let finalUsername = canonicalUsername ? cleanUsername(canonicalUsername) : existing?.username || cleanUsername(accountKeyOrUsername);
+  if (!canonicalUsername && existing?.username === key) {
+    const rawClean = cleanUsername(accountKeyOrUsername);
+    if (rawClean && rawClean.toLowerCase() === key && rawClean !== key) {
+      finalUsername = rawClean;
+    }
+  }
   let aliases = existing ? parseJsonArray(existing.aliases_json) : [];
 
   if (existing && canonicalUsername && existing.username.toLowerCase() !== canonicalUsername.toLowerCase()) {
@@ -721,10 +860,10 @@ export async function recordAccountSuccess(
 
 export async function recordAccountFailure(
   db,
-  username,
+  accountKeyOrUsername,
   { errorCode = 'POLL_ERROR', errorMessage = '', is404 = false, isPermanentBlock = false } = {}
 ) {
-  const key = normUser(username);
+  const key = await resolveAccountKey(db, accountKeyOrUsername);
   const ts = nowIso();
   const existing = await db.prepare('SELECT * FROM accounts WHERE account_key = ?').bind(key).first();
 
@@ -801,6 +940,115 @@ export async function setLanguage(db, lang) {
   return normalized;
 }
 
+export async function getEffectiveSensitiveMode(db, env, accountRowOrKey = null) {
+  if (accountRowOrKey) {
+    let rowMode = null;
+    if (typeof accountRowOrKey === 'object') {
+      rowMode = normalizeSensitiveMode(accountRowOrKey.sensitiveMode ?? accountRowOrKey.sensitive_mode);
+    } else if (db) {
+      const row = await resolveAccountRow(db, accountRowOrKey);
+      rowMode = row?.sensitiveMode || null;
+    }
+    if (rowMode) return rowMode;
+  }
+  if (db) {
+    const fromDb = normalizeSensitiveMode(await getSetting(db, 'sensitive_mode'));
+    if (fromDb) return fromDb;
+  }
+  return normalizeSensitiveMode(env?.SENSITIVE_MODE) || 'off';
+}
+
+export async function setGlobalSensitiveMode(db, mode) {
+  const normalized = normalizeSensitiveMode(mode);
+  if (!normalized) return null;
+  await setSetting(db, 'sensitive_mode', normalized);
+  return normalized;
+}
+
+export async function setAccountSensitiveMode(db, accountKeyOrUsername, modeOrNull) {
+  const row = await resolveAccountRow(db, accountKeyOrUsername);
+  if (!row) return { updated: false };
+  const val = modeOrNull === null || modeOrNull === 'inherit' ? null : normalizeSensitiveMode(modeOrNull);
+  if (modeOrNull !== null && modeOrNull !== 'inherit' && !val) {
+    return { updated: false, invalid: true };
+  }
+  await db
+    .prepare('UPDATE accounts SET sensitive_mode = ? WHERE account_key = ?')
+    .bind(val, row.accountKey)
+    .run();
+  return { updated: true, accountKey: row.accountKey, username: row.username, sensitiveMode: val };
+}
+
+export async function listAccountSensitiveOverrides(db) {
+  const res = await db
+    .prepare("SELECT account_key, username, sensitive_mode FROM accounts WHERE is_monitored = 1 AND sensitive_mode IS NOT NULL ORDER BY account_key ASC")
+    .all();
+  return (res?.results || []).map((r) => ({
+    accountKey: normUser(r.account_key),
+    username: r.username,
+    sensitiveMode: normalizeSensitiveMode(r.sensitive_mode),
+  }));
+}
+
+export async function updateAccountFilters(db, accountKeyOrUsername, patch = {}) {
+  const row = await resolveAccountRow(db, accountKeyOrUsername);
+  if (!row) return { updated: false };
+  if (patch.reset) {
+    await db
+      .prepare(
+        `UPDATE accounts
+         SET media_types_override = NULL, include_reposts = NULL, include_quotes = NULL,
+             keyword_allow_json = NULL, keyword_block_json = NULL
+         WHERE account_key = ?`
+      )
+      .bind(row.accountKey)
+      .run();
+    return { updated: true, account: await resolveAccountRow(db, row.accountKey) };
+  }
+
+  const nextMedia = patch.mediaTypesOverride === undefined ? row.media_types_override : patch.mediaTypesOverride;
+  const nextReposts =
+    patch.includeReposts === undefined
+      ? row.include_reposts
+      : patch.includeReposts === null
+        ? null
+        : patch.includeReposts
+          ? 1
+          : 0;
+  const nextQuotes =
+    patch.includeQuotes === undefined
+      ? row.include_quotes
+      : patch.includeQuotes === null
+        ? null
+        : patch.includeQuotes
+          ? 1
+          : 0;
+  const nextAllow =
+    patch.keywordAllow === undefined
+      ? row.keyword_allow_json
+      : patch.keywordAllow === null
+        ? null
+        : JSON.stringify(parseKeywordList(patch.keywordAllow));
+  const nextBlock =
+    patch.keywordBlock === undefined
+      ? row.keyword_block_json
+      : patch.keywordBlock === null
+        ? null
+        : JSON.stringify(parseKeywordList(patch.keywordBlock));
+
+  await db
+    .prepare(
+      `UPDATE accounts
+       SET media_types_override = ?, include_reposts = ?, include_quotes = ?,
+           keyword_allow_json = ?, keyword_block_json = ?
+       WHERE account_key = ?`
+    )
+    .bind(nextMedia, nextReposts, nextQuotes, nextAllow, nextBlock, row.accountKey)
+    .run();
+
+  return { updated: true, account: await resolveAccountRow(db, row.accountKey) };
+}
+
 export async function getEffectiveRecipients(db, env) {
   const seeded = await getSetting(db, 'recipients_seeded');
   if (seeded !== 'true') {
@@ -815,17 +1063,24 @@ export async function getEffectiveRecipients(db, env) {
 export async function listRecipientChats(db, env, { includeDisabled = false } = {}) {
   await seedRecipientsIfNeeded(db, env);
   const sql = includeDisabled
-    ? 'SELECT chat_id, title, chat_type, status, allowed_accounts_json, added_at FROM recipient_chats ORDER BY added_at ASC, chat_id ASC'
-    : "SELECT chat_id, title, chat_type, status, allowed_accounts_json, added_at FROM recipient_chats WHERE status = 'active' ORDER BY added_at ASC, chat_id ASC";
+    ? 'SELECT chat_id, title, chat_type, status, allowed_accounts_json, added_at, thread_id, topic_title FROM recipient_chats ORDER BY added_at ASC, chat_id ASC'
+    : "SELECT chat_id, title, chat_type, status, allowed_accounts_json, added_at, thread_id, topic_title FROM recipient_chats WHERE status = 'active' ORDER BY added_at ASC, chat_id ASC";
   const res = await db.prepare(sql).all();
-  return (res?.results || []).map((r) => ({
-    chatId: String(r.chat_id),
-    title: r.title || null,
-    chatType: r.chat_type || null,
-    status: r.status || 'active',
-    allowedAccounts: parseAllowedAccounts(r.allowed_accounts_json),
-    addedAt: r.added_at || null,
-  }));
+  return (res?.results || []).map((r) => {
+    const parsed = parseRecipientTarget(r.chat_id);
+    const threadId = r.thread_id !== null && r.thread_id !== undefined ? Number(r.thread_id) : parsed.threadId;
+    return {
+      chatId: String(r.chat_id),
+      rawChatId: parsed.chatId,
+      threadId: threadId && Number.isFinite(threadId) && threadId > 0 ? threadId : null,
+      topicTitle: r.topic_title || null,
+      title: r.title || null,
+      chatType: r.chat_type || null,
+      status: r.status || 'active',
+      allowedAccounts: parseAllowedAccounts(r.allowed_accounts_json),
+      addedAt: r.added_at || null,
+    };
+  });
 }
 
 export async function getRecipientChat(db, env, rawChatId) {
@@ -834,13 +1089,18 @@ export async function getRecipientChat(db, env, rawChatId) {
   if (!clean) return null;
   const r = await db
     .prepare(
-      'SELECT chat_id, title, chat_type, status, allowed_accounts_json, added_at FROM recipient_chats WHERE chat_id = ? LIMIT 1'
+      'SELECT chat_id, title, chat_type, status, allowed_accounts_json, added_at, thread_id, topic_title FROM recipient_chats WHERE chat_id = ? LIMIT 1'
     )
     .bind(clean)
     .first();
   if (!r) return null;
+  const parsed = parseRecipientTarget(r.chat_id);
+  const threadId = r.thread_id !== null && r.thread_id !== undefined ? Number(r.thread_id) : parsed.threadId;
   return {
     chatId: String(r.chat_id),
+    rawChatId: parsed.chatId,
+    threadId: threadId && Number.isFinite(threadId) && threadId > 0 ? threadId : null,
+    topicTitle: r.topic_title || null,
     title: r.title || null,
     chatType: r.chat_type || null,
     status: r.status || 'active',
@@ -852,11 +1112,11 @@ export async function getRecipientChat(db, env, rawChatId) {
 export async function updateRecipientChatMeta(
   db,
   rawChatId,
-  { title = undefined, chatType = undefined, status = undefined } = {}
+  { title = undefined, chatType = undefined, status = undefined, topicTitle = undefined } = {}
 ) {
   const clean = String(rawChatId || '').trim();
   const existing = await db
-    .prepare('SELECT chat_id, title, chat_type, status FROM recipient_chats WHERE chat_id = ? LIMIT 1')
+    .prepare('SELECT chat_id, title, chat_type, status, topic_title FROM recipient_chats WHERE chat_id = ? LIMIT 1')
     .bind(clean)
     .first();
   if (!existing) return { updated: false };
@@ -864,13 +1124,14 @@ export async function updateRecipientChatMeta(
   const nextTitle = title === undefined ? existing.title : title || null;
   const nextChatType = chatType === undefined ? existing.chat_type : chatType || null;
   const nextStatus = status === undefined ? existing.status : status || 'active';
+  const nextTopicTitle = topicTitle === undefined ? existing.topic_title : topicTitle || null;
 
   await db
-    .prepare('UPDATE recipient_chats SET title = ?, chat_type = ?, status = ? WHERE chat_id = ?')
-    .bind(nextTitle, nextChatType, nextStatus, clean)
+    .prepare('UPDATE recipient_chats SET title = ?, chat_type = ?, status = ?, topic_title = ? WHERE chat_id = ?')
+    .bind(nextTitle, nextChatType, nextStatus, nextTopicTitle, clean)
     .run();
 
-  return { updated: true, chatId: clean, title: nextTitle, chatType: nextChatType, status: nextStatus };
+  return { updated: true, chatId: clean, title: nextTitle, chatType: nextChatType, status: nextStatus, topicTitle: nextTopicTitle };
 }
 
 export async function setChatAllowedAccounts(db, env, rawChatId, allowedAccountKeysOrNull) {
@@ -972,31 +1233,36 @@ export async function getRecipientCountsByAccount(db, env) {
   return { totalActiveChats: activeChats.length, byAccount };
 }
 
-export async function addRecipientChat(db, env, rawChatId, maxRecipients = 5, meta = {}) {
-  const clean = String(rawChatId || '').trim();
-  if (!/^-?\d+$/.test(clean)) {
-    return { added: false, reason: 'invalid', chatId: clean, chats: await getEffectiveRecipients(db, env) };
+export async function addRecipientChat(db, env, rawChatId, maxRecipients = 10, meta = {}) {
+  const parsed = parseRecipientTarget(rawChatId);
+  if (!parsed.valid) {
+    return { added: false, reason: 'invalid', chatId: String(rawChatId || '').trim(), chats: await getEffectiveRecipients(db, env) };
   }
+  const threadId = meta.threadId ? Number(meta.threadId) : parsed.threadId;
+  const targetKey = formatRecipientTarget(parsed.chatId, threadId);
+
   await seedRecipientsIfNeeded(db, env);
   const current = await getEffectiveRecipients(db, env);
-  if (current.includes(clean)) {
-    return { added: false, reason: 'exists', chatId: clean, chats: current };
+  if (current.includes(targetKey)) {
+    return { added: false, reason: 'exists', chatId: targetKey, chats: current };
   }
   if (current.length >= maxRecipients) {
-    return { added: false, reason: 'limit', chatId: clean, chats: current };
+    return { added: false, reason: 'limit', chatId: targetKey, chats: current };
   }
   await db
     .prepare(
-      `INSERT INTO recipient_chats (chat_id, title, chat_type, status, added_at)
-       VALUES (?, ?, ?, 'active', ?)
+      `INSERT INTO recipient_chats (chat_id, title, chat_type, status, added_at, thread_id, topic_title)
+       VALUES (?, ?, ?, 'active', ?, ?, ?)
        ON CONFLICT(chat_id) DO UPDATE SET
          title = COALESCE(excluded.title, recipient_chats.title),
          chat_type = COALESCE(excluded.chat_type, recipient_chats.chat_type),
+         thread_id = COALESCE(excluded.thread_id, recipient_chats.thread_id),
+         topic_title = COALESCE(excluded.topic_title, recipient_chats.topic_title),
          status = 'active'`
     )
-    .bind(clean, meta.title || null, meta.chatType || null, nowIso())
+    .bind(targetKey, meta.title || null, meta.chatType || null, nowIso(), threadId || null, meta.topicTitle || null)
     .run();
-  return { added: true, chatId: clean, chats: await getEffectiveRecipients(db, env) };
+  return { added: true, chatId: targetKey, chats: await getEffectiveRecipients(db, env) };
 }
 
 export async function removeRecipientChat(db, env, rawChatId) {
@@ -1014,19 +1280,21 @@ export async function disableRecipientChat(db, chatId) {
     .run();
 }
 
-export async function hasAccount(db, username) {
+export async function hasAccount(db, accountKeyOrUsername) {
+  const key = await resolveAccountKey(db, accountKeyOrUsername);
   const row = await db
     .prepare('SELECT last_checked_at, last_tweet_id FROM accounts WHERE account_key = ?')
-    .bind(normUser(username))
+    .bind(key)
     .first();
   if (!row) return false;
   return Boolean(row.last_checked_at || row.last_tweet_id);
 }
 
-export async function getLastTweetId(db, username) {
+export async function getLastTweetId(db, accountKeyOrUsername) {
+  const key = await resolveAccountKey(db, accountKeyOrUsername);
   const row = await db
     .prepare('SELECT last_tweet_id FROM accounts WHERE account_key = ?')
-    .bind(normUser(username))
+    .bind(key)
     .first();
   return row?.last_tweet_id ? String(row.last_tweet_id) : null;
 }
@@ -1053,6 +1321,12 @@ export async function listAccountsMap(db) {
       lastErrorCode: r.last_error_code || null,
       lastError: r.last_error || null,
       sentCount: Number(r.sent_count) || 0,
+      sensitiveMode: normalizeSensitiveMode(r.sensitive_mode),
+      mediaTypesOverride: r.media_types_override || null,
+      includeReposts: r.include_reposts === null || r.include_reposts === undefined ? null : Number(r.include_reposts) === 1,
+      includeQuotes: r.include_quotes === null || r.include_quotes === undefined ? null : Number(r.include_quotes) === 1,
+      keywordAllow: r.keyword_allow_json ? parseKeywordList(r.keyword_allow_json) : null,
+      keywordBlock: r.keyword_block_json ? parseKeywordList(r.keyword_block_json) : null,
     };
   }
   return map;
@@ -1343,10 +1617,16 @@ export async function requeueDeadLetter(db, tweetIdOrAll) {
   return rows.length;
 }
 
-// --- Circuit Breaker (stored in settings) ---
+// --- Circuit Breaker (per-provider + backward-compatible alias stored in settings) ---
 
-export async function getCircuitState(db, name = 'fx') {
-  const raw = await getSetting(db, `circuit:${name}`);
+function circuitSettingKey(name = 'fx') {
+  const clean = String(name || 'fx').trim().toLowerCase();
+  if (clean === 'fx' || clean === 'fxtwitter') return 'circuit:fx';
+  return `circuit:provider:${clean}`;
+}
+
+export async function getProviderCircuitState(db, name = 'fxtwitter') {
+  const raw = await getSetting(db, circuitSettingKey(name));
   if (!raw) return { state: 'closed', failures: 0, openUntil: null };
   try {
     const parsed = JSON.parse(raw);
@@ -1363,12 +1643,16 @@ export async function getCircuitState(db, name = 'fx') {
   }
 }
 
-export async function recordCircuitSuccess(db, name = 'fx') {
-  await setSetting(db, `circuit:${name}`, JSON.stringify({ state: 'closed', failures: 0, openUntil: null }));
+export async function recordProviderCircuitSuccess(db, name = 'fxtwitter') {
+  await setSetting(db, circuitSettingKey(name), JSON.stringify({ state: 'closed', failures: 0, openUntil: null }));
 }
 
-export async function recordCircuitFailure(db, name = 'fx', { threshold = 3, cooldownSeconds = 600 } = {}) {
-  const current = await getCircuitState(db, name);
+export async function recordProviderCircuitFailure(
+  db,
+  name = 'fxtwitter',
+  { threshold = 3, cooldownSeconds = 600 } = {}
+) {
+  const current = await getProviderCircuitState(db, name);
   const failures = (current.state === 'half-open' ? threshold : current.failures) + 1;
   const opened = failures >= threshold;
   const next = opened
@@ -1378,8 +1662,20 @@ export async function recordCircuitFailure(db, name = 'fx', { threshold = 3, coo
         openUntil: new Date(Date.now() + cooldownSeconds * 1000).toISOString(),
       }
     : { state: 'closed', failures, openUntil: null };
-  await setSetting(db, `circuit:${name}`, JSON.stringify(next));
+  await setSetting(db, circuitSettingKey(name), JSON.stringify(next));
   return { ...next, justOpened: opened && current.state !== 'open' };
+}
+
+export async function getCircuitState(db, name = 'fx') {
+  return getProviderCircuitState(db, name);
+}
+
+export async function recordCircuitSuccess(db, name = 'fx') {
+  return recordProviderCircuitSuccess(db, name);
+}
+
+export async function recordCircuitFailure(db, name = 'fx', opts = {}) {
+  return recordProviderCircuitFailure(db, name, opts);
 }
 
 // --- Resumable Backfill Jobs ---
@@ -1478,9 +1774,38 @@ export async function recordPollRun(db, stats) {
       Number(stats.subrequestsUsed) || 0
     )
     .run();
-  await db
+}
+
+export async function runPeriodicMaintenance(db, { intervalMinutes = 120, force = false } = {}) {
+  if (!force) {
+    const last = await getSetting(db, 'last_prune_at');
+    if (last) {
+      const elapsedMs = Date.now() - Date.parse(last);
+      if (Number.isFinite(elapsedMs) && elapsedMs < intervalMinutes * 60 * 1000) {
+        return { skipped: true };
+      }
+    }
+  }
+  const mediaPruned = await pruneSentMedia(db, MAX_SENT_ENTRIES);
+  const runsRes = await db
     .prepare('DELETE FROM poll_runs WHERE run_id NOT IN (SELECT run_id FROM poll_runs ORDER BY started_at DESC LIMIT 200)')
     .run();
+  const logsRes = await db
+    .prepare('DELETE FROM error_logs WHERE id NOT IN (SELECT id FROM error_logs ORDER BY id DESC LIMIT 500)')
+    .run();
+  const cutoffIso = new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString();
+  const alertsRes = await db
+    .prepare('DELETE FROM alert_cooldowns WHERE last_sent_at < ?')
+    .bind(cutoffIso)
+    .run();
+  await setSetting(db, 'last_prune_at', nowIso());
+  return {
+    skipped: false,
+    mediaPruned,
+    runsPruned: Number(runsRes?.meta?.changes || 0),
+    logsPruned: Number(logsRes?.meta?.changes || 0),
+    alertsPruned: Number(alertsRes?.meta?.changes || 0),
+  };
 }
 
 export async function insertErrorLog(db, entry) {
@@ -1590,12 +1915,13 @@ export async function releasePollLock(db, lockName = 'poll', runId = 'manual') {
 
 // --- Backup & Restore ---
 
-export async function exportBackup(db, env) {
+export async function exportBackup(db, env, { full = false } = {}) {
+  const sentLimit = full ? MAX_SENT_ENTRIES : EXPORT_DEFAULT_SENT_ENTRIES;
   const [settingsRes, accountsRes, chatsRes, sentRes, retryRes, dlqRes, jobsRes] = await Promise.all([
     db.prepare('SELECT key, value, updated_at FROM settings ORDER BY key ASC').all(),
     db.prepare('SELECT * FROM accounts ORDER BY account_key ASC').all(),
     db.prepare('SELECT * FROM recipient_chats ORDER BY chat_id ASC').all(),
-    db.prepare('SELECT * FROM sent_media ORDER BY created_at DESC LIMIT ?').bind(MAX_SENT_ENTRIES).all(),
+    db.prepare('SELECT * FROM sent_media ORDER BY created_at DESC LIMIT ?').bind(sentLimit).all(),
     db.prepare('SELECT * FROM retry_queue ORDER BY updated_at ASC').all(),
     db.prepare('SELECT * FROM dead_letter ORDER BY failed_at DESC').all(),
     db.prepare('SELECT * FROM backfill_jobs ORDER BY updated_at DESC').all(),
@@ -1676,8 +2002,10 @@ export async function restoreBackup(db, payload, { dryRun = false } = {}) {
           `INSERT INTO accounts (
             account_key, username, x_user_id, aliases_json, status, is_monitored,
             last_tweet_id, last_checked_at, last_success_at, consecutive_errors,
-            consecutive_404, next_poll_at, last_error_code, last_error, sent_count, added_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            consecutive_404, next_poll_at, last_error_code, last_error, sent_count, added_at,
+            sensitive_mode, media_types_override, include_reposts, include_quotes,
+            keyword_allow_json, keyword_block_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .bind(
           normUser(row.account_key),
@@ -1695,7 +2023,13 @@ export async function restoreBackup(db, payload, { dryRun = false } = {}) {
           row.last_error_code || null,
           row.last_error || null,
           Number(row.sent_count) || 0,
-          row.added_at || ts
+          row.added_at || ts,
+          row.sensitive_mode || null,
+          row.media_types_override || null,
+          row.include_reposts === undefined ? null : row.include_reposts,
+          row.include_quotes === undefined ? null : row.include_quotes,
+          row.keyword_allow_json || null,
+          row.keyword_block_json || null
         )
     );
   }
@@ -1704,8 +2038,8 @@ export async function restoreBackup(db, payload, { dryRun = false } = {}) {
     stmts.push(
       db
         .prepare(
-          `INSERT INTO recipient_chats (chat_id, title, chat_type, status, allowed_accounts_json, added_at)
-           VALUES (?, ?, ?, ?, ?, ?)`
+          `INSERT INTO recipient_chats (chat_id, title, chat_type, status, allowed_accounts_json, added_at, thread_id, topic_title)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .bind(
           String(row.chat_id),
@@ -1713,7 +2047,9 @@ export async function restoreBackup(db, payload, { dryRun = false } = {}) {
           row.chat_type || null,
           row.status || 'active',
           row.allowed_accounts_json || null,
-          row.added_at || ts
+          row.added_at || ts,
+          row.thread_id ?? null,
+          row.topic_title || null
         )
     );
   }

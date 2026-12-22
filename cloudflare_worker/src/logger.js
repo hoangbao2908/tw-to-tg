@@ -59,12 +59,6 @@ export function createLogger({ env = {}, runId = null, db = null } = {}) {
           safeReason
         )
         .run();
-      await db
-        .prepare(
-          `DELETE FROM error_logs
-           WHERE id NOT IN (SELECT id FROM error_logs ORDER BY id DESC LIMIT 500)`
-        )
-        .run();
     } catch (err) {
       console.error('Failed persisting error_log:', redactSecrets(err.message, env));
     }

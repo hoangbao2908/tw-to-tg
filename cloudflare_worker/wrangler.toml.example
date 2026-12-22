@@ -33,9 +33,18 @@ MAX_SUBREQUESTS_PER_RUN = "40"
 MAX_BACKFILL_COUNT = "50"
 SEND_DELAY_MS = "1200"
 ENABLE_ADMIN_ALERTS = "true"
+SENSITIVE_MODE = "off"
+MAX_RECIPIENTS = "10"
+INCLUDE_QUOTE_MEDIA = "false"
+INCLUDE_ALT_TEXT = "false"
 FXTWITTER_BASE_URL = "https://api.fxtwitter.com"
-# Optional comma-separated fallback FxTwitter-compatible endpoints:
-# FXTWITTER_BASE_URLS = "https://api.fxtwitter.com,https://api.vxtwitter.com"
+# Optional: FxTwitter-v2-compatible mirror(s) (NOT api.vxtwitter.com!)
+FXEMBED_MIRROR_URLS = ""
+# Independent built-in zero-auth fallbacks (no extra setup, no cookies):
+ENABLE_VXTWITTER_FALLBACK = "true"
+ENABLE_SYNDICATION_FALLBACK = "true"
+# Optional: comma-separated RSS/Atom templates using {username}
+RSS_FALLBACK_URL_TEMPLATES = ""
 
 # Secrets — DO NOT commit here; set via `npx wrangler secret put <NAME>`:
 #   TELEGRAM_BOT_TOKEN

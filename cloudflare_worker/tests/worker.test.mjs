@@ -9,18 +9,29 @@ import {
   isAuthorizedMessage,
   setupTelegramWebhook,
 } from '../src/bot.js';
-import { fetchProfile, fetchUserMedia, normalizePhotoUrl, parseFxTwitterStatus } from '../src/fx.js';
+import { fetchProfile, fetchUserMedia, fetchUserMediaWithCursor, normalizePhotoUrl, parseFxTwitterStatus } from '../src/fx.js';
+import { fetchSingleTweetWithFallback, fetchTimelineWithFallback, getAllProviderStates } from '../src/providers/index.js';
+import { parseRssTweetIds, fetchRssTimeline } from '../src/providers/rss.js';
+import { computeSyndicationToken, extractSyndicationTimelineTweets, parseSyndicationTweet } from '../src/providers/syndication.js';
+import { parseVxTwitterStatus } from '../src/providers/vxtwitter.js';
 import worker, { pollAccount, processBackfillJob, runPoll } from '../src/index.js';
 import { sendAdminAlert } from '../src/logger.js';
 import { ErrorCodes, SubrequestBudget, computeBackoffMs, parseRetryAfterSeconds } from '../src/retry.js';
 import { redactSecrets } from '../src/security.js';
 import {
   acquirePollLock,
+  addRecipientChat,
   getEffectiveAccounts,
+  getEffectiveSensitiveMode,
+  getPollableAccounts,
+  getProviderCircuitState,
   getRecipientChat,
   initStorage,
   listDeadLetter,
   listRecipientChats,
+  parseRecipientTarget,
+  recordAccountSuccess,
+  recordProviderCircuitFailure,
   releasePollLock,
   removeTargetAccount,
   setChatAllowedAccounts,
@@ -31,6 +42,7 @@ import {
 import {
   buildCaption,
   callTelegram,
+  deliverTweet,
   detectMediaExtension,
   needsPhotoDownscale,
   validateMagicBytes,
@@ -1136,4 +1148,425 @@ test('/add uses fast v2 /media first, falls back to v1 profile when /media 404s,
     { fetchImpl: mockFetch }
   );
   assert.ok((await getEffectiveAccounts(db, env)).includes('GhostUser'));
+});
+
+test('v0.6.0 fixes: backfill retains cursor until page drained, LRU round-robin, noRecipients skip, rename recovery via x_user_id, pinned tweet guard', async () => {
+  const db = createMemoryD1();
+  const env = {
+    STATE_DB: db,
+    TARGET_ACCOUNTS: 'AccA,AccB,AccC',
+    TELEGRAM_BOT_TOKEN: '123:TEST',
+    TELEGRAM_CHAT_ID: '-100111',
+    SEND_DELAY_MS: '0',
+  };
+  await initStorage(env);
+
+  // 1) Backfill 20 tweets with maxPerBatch=3 keeps cursor on page 1 until all 20 delivered
+  const page1Tweets = Array.from({ length: 6 }, (_, i) => ({
+    id: String(100 - i),
+    text: `t${i}`,
+    author: { screen_name: 'AccA', id: '9001' },
+    media: { all: [{ type: 'photo', id: `p${100 - i}`, url: `https://pbs.twimg.com/media/${100 - i}.jpg` }] },
+  }));
+  const bfDelivered = [];
+  const bfFetch = async (url, init = {}) => {
+    const s = String(url);
+    if (s.includes('/2/profile/AccA/media')) {
+      return new Response(JSON.stringify({ code: 200, results: page1Tweets, cursor: { bottom: 'CUR_P2' } }), { status: 200 });
+    }
+    if (s.includes('api.telegram.org/bot')) {
+      const body = JSON.parse(init.body);
+      bfDelivered.push(body.photo.split('/').pop());
+      return new Response(JSON.stringify({ ok: true, result: { photo: [{ file_id: `fid_${bfDelivered.length}` }] } }), { status: 200 });
+    }
+    return new Response('not found', { status: 404 });
+  };
+  const job = { jobId: 'bf_keep', username: 'AccA', requestedCount: 6, deliveredCount: 0, cursor: null, status: 'running' };
+  const r1 = await processBackfillJob(job, db, env, { fetchImpl: bfFetch, sendDelayMs: 0, maxPerBatch: 3 });
+  assert.equal(r1.deliveredTweets, 3);
+  assert.equal(r1.remainingPendingOnPage, 3);
+  const row1 = await db.prepare('SELECT * FROM backfill_jobs WHERE job_id = ?').bind('bf_keep').first();
+  assert.equal(row1.cursor, null); // MUST stay on page 1!
+  const r2 = await processBackfillJob(row1, db, env, { fetchImpl: bfFetch, sendDelayMs: 0, maxPerBatch: 3 });
+  assert.equal(r2.deliveredTweets, 3);
+  assert.equal(r2.status, 'done');
+  assert.equal(new Set(bfDelivered).size, 6);
+
+  // 2) LRU Round-Robin ordering (#4)
+  await recordAccountSuccess(db, 'AccA', { lastTweetId: '100', xUserId: '9001', canonicalUsername: 'AccA' });
+  const order = await getPollableAccounts(db, env);
+  assert.equal(order[order.length - 1].accountKey, 'acca');
+
+  // 3) Rename recovery via /2/profile/id:{xUserId}/media without duplicate row (#3)
+  await setChatAllowedAccounts(db, env, '-100111', ['acca']);
+  await recordAccountSuccess(db, 'AccA', { lastTweetId: '100', xUserId: '9001', canonicalUsername: 'AccARenamed' });
+  const renameFetch = async (url) => {
+    const s = String(url);
+    if (s.includes('/2/profile/AccARenamed/media')) return new Response('not found', { status: 404 });
+    if (s.includes('/2/profile/id%3A9001/media') || s.includes('/2/profile/id:9001/media')) {
+      return new Response(
+        JSON.stringify({
+          code: 200,
+          results: [{ id: '101', text: 'new', author: { screen_name: 'AccANew', id: '9001' }, media: { all: [{ type: 'photo', id: 'p101', url: 'https://pbs.twimg.com/media/101.jpg' }] } }],
+        }),
+        { status: 200 }
+      );
+    }
+    if (s.includes('api.telegram.org/bot')) return new Response(JSON.stringify({ ok: true, result: { photo: [{ file_id: 'f1' }] } }), { status: 200 });
+    return new Response('not found', { status: 404 });
+  };
+  await pollAccount({ accountKey: 'acca', username: 'AccARenamed', xUserId: '9001' }, db, env, { fetchImpl: renameFetch, sendDelayMs: 0 });
+  const allAccRows = await db.prepare('SELECT account_key, username FROM accounts').all();
+  assert.equal(allAccRows.results.filter((r) => r.account_key.startsWith('acca')).length, 1);
+  assert.equal((await getRecipientChat(db, env, '-100111')).allowedAccounts[0], 'acca');
+
+  // 4) noRecipients skips fetch and preserves last_tweet_id (#5)
+  await setChatAllowedAccounts(db, env, '-100111', []);
+  let fetchedWhenEmpty = false;
+  const skipRes = await pollAccount('acca', db, env, {
+    fetchImpl: async () => { fetchedWhenEmpty = true; throw new Error('Should not fetch'); },
+  });
+  assert.equal(skipRes.skipped, 'no_recipients');
+  assert.equal(fetchedWhenEmpty, false);
+
+  // 5) Pinned old tweet does not stop autoExpandPages (#7)
+  let pagesHit = 0;
+  const pinnedRes = await fetchUserMediaWithCursor('PinnedAcc', {
+    maxPages: 1,
+    stopBeforeId: '50',
+    autoExpandPages: true,
+    baseDelayMs: 0,
+    fetchImpl: async (url) => {
+      pagesHit++;
+      if (!String(url).includes('cursor=')) {
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            results: [
+              { id: '10', text: 'pinned old', author: { screen_name: 'PinnedAcc' }, media: { all: [{ type: 'photo', id: 'p10', url: 'https://pbs.twimg.com/media/10.jpg' }] } },
+              { id: '90', text: 'new1', author: { screen_name: 'PinnedAcc' }, media: { all: [{ type: 'photo', id: 'p90', url: 'https://pbs.twimg.com/media/90.jpg' }] } },
+              { id: '80', text: 'new2', author: { screen_name: 'PinnedAcc' }, media: { all: [{ type: 'photo', id: 'p80', url: 'https://pbs.twimg.com/media/80.jpg' }] } },
+            ],
+            cursor: { bottom: 'NEXT_PG' },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          code: 200,
+          results: [
+            { id: '40', text: 'old1', author: { screen_name: 'PinnedAcc' }, media: { all: [{ type: 'photo', id: 'p40', url: 'https://pbs.twimg.com/media/40.jpg' }] } },
+            { id: '30', text: 'old2', author: { screen_name: 'PinnedAcc' }, media: { all: [{ type: 'photo', id: 'p30', url: 'https://pbs.twimg.com/media/30.jpg' }] } },
+          ],
+          cursor: {},
+        }),
+        { status: 200 }
+      );
+    },
+  });
+  assert.equal(pagesHit, 2);
+  assert.equal(pinnedRes.tweets.length, 5);
+});
+
+test('v0.6.0 fixes: file_id reuse across chats, /check rejects unmonitored, and POST /restore respects poll lock & 10 MB limit', async () => {
+  const db = createMemoryD1();
+  const env = {
+    STATE_DB: db,
+    TARGET_ACCOUNTS: 'NASA',
+    TELEGRAM_BOT_TOKEN: '123:TEST',
+    TELEGRAM_CHAT_ID: '-100111',
+    TRIGGER_KEY: 'secret-key',
+    ADMIN_USER_ID: '42',
+    SEND_DELAY_MS: '0',
+  };
+  await initStorage(env);
+
+  // file_id reuse across 2 chats
+  const tgPhotos = [];
+  const tweet = {
+    tweetId: '555',
+    username: 'NASA',
+    authorUsername: 'NASA',
+    text: 'hi',
+    url: 'https://x.com/NASA/status/555',
+    createdTimestamp: 1734000000,
+    isRepost: false,
+    isSensitive: false,
+    media: [{ mediaId: 'm1', type: 'photo', url: 'https://pbs.twimg.com/media/x.jpg?name=orig', width: 800, height: 600 }],
+  };
+  await deliverTweet(tweet, { '-100111': tweet.media, '-100222': tweet.media }, env, {
+    sendDelayMs: 0,
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      tgPhotos.push(body.photo);
+      return new Response(JSON.stringify({ ok: true, result: { photo: [{ file_id: 'REUSED_FILE_ID' }] } }), { status: 200 });
+    },
+  });
+  assert.ok(tgPhotos[0].includes('pbs.twimg.com'));
+  assert.equal(tgPhotos[1], 'REUSED_FILE_ID');
+
+  // /check @UnknownAccount does NOT insert into DB (#6)
+  let pollCalled = false;
+  await handleTelegramUpdate(
+    { message: { text: '/check @UnknownUser', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+    env,
+    {
+      fetchImpl: async () => new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 }),
+      pollAccountFn: async () => { pollCalled = true; return {}; },
+    }
+  );
+  assert.equal(pollCalled, false);
+  const ghost = await db.prepare('SELECT * FROM accounts WHERE account_key = ?').bind('unknownuser').first();
+  assert.equal(ghost, null);
+
+  // POST /restore returns 409 when poll lock held (#12)
+  assert.equal(await acquirePollLock(db, 'poll', 'held_run', 'cron', 60), true);
+  const conflictRes = await worker.fetch(
+    new Request('https://w.test/restore', {
+      method: 'POST',
+      headers: { 'X-Trigger-Key': 'secret-key', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ version: 2, settings: [], accounts: [], recipientChats: [], sentMedia: [] }),
+    }),
+    env,
+    { waitUntil: () => {} }
+  );
+  assert.equal(conflictRes.status, 409);
+  await releasePollLock(db, 'poll', 'held_run');
+
+  // POST /restore rejects Content-Length > 10 MB with 413
+  const tooBigRes = await worker.fetch(
+    new Request('https://w.test/restore', {
+      method: 'POST',
+      headers: { 'X-Trigger-Key': 'secret-key', 'Content-Type': 'application/json', 'Content-Length': String(11 * 1024 * 1024) },
+      body: '{}',
+    }),
+    env,
+    { waitUntil: () => {} }
+  );
+  assert.equal(tooBigRes.status, 413);
+});
+
+test('v0.7.0 multi-provider zero-auth fallback: VxTwitter, Syndication CDN/Timeline, RSS, and per-provider circuit breaker', async () => {
+  // 1) VxTwitter schema normalization
+  const vx = parseVxTwitterStatus(
+    {
+      tweetID: '777',
+      user_screen_name: 'NASA',
+      date_epoch: 1734000000,
+      text: 'vx text',
+      possibly_sensitive: true,
+      media_extended: [
+        { type: 'image', url: 'https://pbs.twimg.com/media/a.jpg', size: { width: 1000, height: 800 }, altText: 'nebula' },
+        { type: 'video', url: 'https://video.twimg.com/v.mp4', duration_millis: 5500, size: { width: 1280, height: 720 } },
+      ],
+    },
+    'NASA'
+  );
+  assert.equal(vx.tweetId, '777');
+  assert.equal(vx.isSensitive, true);
+  assert.equal(vx.provider, 'vxtwitter');
+  assert.equal(vx.media[0].type, 'photo');
+  assert.equal(vx.media[0].altText, 'nebula');
+  assert.equal(vx.media[1].duration, 5.5);
+
+  // 2) Syndication token & tweet parsing
+  const tok = computeSyndicationToken('1870000000000000000');
+  assert.ok(tok.length > 0);
+  const syn = parseSyndicationTweet(
+    {
+      id_str: '888',
+      text: 'syn text',
+      created_at: 'Wed Oct 05 18:40:30 +0000 2022',
+      user: { screen_name: 'SpaceX', id_str: '34743251' },
+      mediaDetails: [
+        { id_str: 'm8', type: 'animated_gif', media_url_https: 'https://pbs.twimg.com/t.jpg', video_info: { variants: [{ content_type: 'video/mp4', url: 'https://video.twimg.com/g.mp4', bitrate: 0 }] } },
+      ],
+    },
+    'SpaceX'
+  );
+  assert.equal(syn.tweetId, '888');
+  assert.equal(syn.media[0].type, 'gif');
+
+  // 3) Syndication Timeline __NEXT_DATA__ extraction
+  const fakeHtml = `<html><script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+    props: {
+      pageProps: {
+        timeline: {
+          entries: [
+            { content: { tweet: { id_str: '901', text: 'tl', user: { screen_name: 'NASA', id_str: '1' }, extended_entities: { media: [{ id_str: 'pm1', type: 'photo', media_url_https: 'https://pbs.twimg.com/media/tl1.jpg' }] } } } },
+          ],
+        },
+      },
+    },
+  })}</script></html>`;
+  const tlTweets = extractSyndicationTimelineTweets(fakeHtml, 'NASA');
+  assert.equal(tlTweets.length, 1);
+  assert.equal(tlTweets[0].provider, 'syndication_tl');
+
+  // 4) RSS adapter only hydrates unseen tweet IDs
+  const xml = `<rss><channel><item><link>https://x.com/NASA/status/100</link></item><item><link>https://x.com/NASA/status/101</link></item></channel></rss>`;
+  assert.deepEqual(parseRssTweetIds(xml), ['101', '100']);
+  const hydratedIds = [];
+  const rssRes = await fetchRssTimeline('NASA', ['https://rss.invalid/{username}'], {
+    fetchImpl: async () => new Response(xml, { status: 200 }),
+    seenCheckFn: async (id) => id === '100',
+    hydrateFn: async (_u, id) => { hydratedIds.push(id); return { tweetId: id, media: [{ mediaId: 'm', type: 'photo' }] }; },
+  });
+  assert.deepEqual(hydratedIds, ['101']);
+  assert.equal(rssRes.tweets.length, 1);
+
+  // 5) Per-provider circuit breaker isolation & Pipeline A/B fallback
+  const db = createMemoryD1();
+  const env = { STATE_DB: db, ENABLE_VXTWITTER_FALLBACK: 'true', ENABLE_SYNDICATION_FALLBACK: 'true' };
+  await initStorage(env);
+  await recordProviderCircuitFailure(db, 'fxtwitter', { threshold: 2, cooldownSeconds: 600 });
+  await recordProviderCircuitFailure(db, 'fxtwitter', { threshold: 2, cooldownSeconds: 600 });
+  assert.equal((await getProviderCircuitState(db, 'fxtwitter')).state, 'open');
+  assert.equal((await getProviderCircuitState(db, 'vxtwitter')).state, 'closed');
+
+  // Pipeline B skips open fxtwitter and falls through to VxTwitter
+  const single = await fetchSingleTweetWithFallback('NASA', '777', db, env, {
+    fetchImpl: async (url) => {
+      assert.ok(String(url).includes('api.vxtwitter.com'));
+      return new Response(
+        JSON.stringify({ tweetID: '777', user_screen_name: 'NASA', media_extended: [{ type: 'image', url: 'https://pbs.twimg.com/media/vx.jpg' }] }),
+        { status: 200 }
+      );
+    },
+  });
+  assert.equal(single.provider, 'vxtwitter');
+
+  // Pipeline A skips open fxtwitter and falls through to Syndication Timeline
+  const tl = await fetchTimelineWithFallback('NASA', db, env, {
+    fetchImpl: async (url) => {
+      assert.ok(String(url).includes('syndication.twitter.com'));
+      return new Response(fakeHtml, { status: 200 });
+    },
+  });
+  assert.equal(tl.provider, 'syndication_tl');
+  assert.equal(tl.tweets.length, 1);
+
+  const allStates = await getAllProviderStates(db, env);
+  assert.equal(allStates.fxtwitter.state, 'open');
+  assert.equal(allStates.vxtwitter.state, 'closed');
+});
+
+test('v0.8.0 features: /sensitive off|on|skip & override, spoiler skips sendDocument, Forum Topics, /grab, and /filter', async () => {
+  const db = createMemoryD1();
+  const env = {
+    STATE_DB: db,
+    TARGET_ACCOUNTS: 'ArtAcc',
+    TELEGRAM_BOT_TOKEN: '123:TEST',
+    TELEGRAM_CHAT_ID: '-100111',
+    ADMIN_USER_ID: '42',
+    SENSITIVE_MODE: 'off',
+    SEND_DELAY_MS: '0',
+  };
+  await initStorage(env);
+
+  // Default sensitive mode is off
+  assert.equal(await getEffectiveSensitiveMode(db, env), 'off');
+
+  // /sensitive on & per-account override
+  const tgCalls = [];
+  const noopTg = async (url, init = {}) => {
+    const method = String(url).split('/').pop();
+    const body = init.body instanceof FormData ? { formData: true } : JSON.parse(init.body || '{}');
+    tgCalls.push({ method, body });
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 1, title: 'Forum', type: 'supergroup', photo: [{ file_id: 'f_sp' }] } }), { status: 200 });
+  };
+
+  await handleTelegramUpdate(
+    { message: { text: '/sensitive on', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+    env,
+    { fetchImpl: noopTg }
+  );
+  assert.equal(await getEffectiveSensitiveMode(db, env), 'on');
+
+  // deliverTweet with sensitiveMode='on' & sendAsDocument=true sets has_spoiler and SKIPS sendDocument
+  tgCalls.length = 0;
+  const sensitiveTweet = {
+    tweetId: '999',
+    username: 'ArtAcc',
+    authorUsername: 'ArtAcc',
+    text: 'spicy art',
+    url: 'https://x.com/ArtAcc/status/999',
+    createdTimestamp: 1734000000,
+    isRepost: false,
+    isSensitive: true,
+    media: [{ mediaId: 'sm1', type: 'photo', url: 'https://pbs.twimg.com/media/s.jpg?name=orig', width: 800, height: 800, altText: 'sketch' }],
+  };
+  await deliverTweet(sensitiveTweet, { '-100111_42': sensitiveTweet.media }, env, {
+    fetchImpl: noopTg,
+    sendAsDocument: true,
+    sensitiveMode: 'on',
+    includeAltText: true,
+    sendDelayMs: 0,
+  });
+  const photoCall = tgCalls.find((c) => c.method === 'sendPhoto');
+  assert.ok(photoCall);
+  assert.equal(photoCall.body.has_spoiler, true);
+  assert.equal(photoCall.body.message_thread_id, 42);
+  assert.ok(photoCall.body.caption.includes('ALT: sketch'));
+  assert.equal(tgCalls.some((c) => c.method === 'sendDocument'), false);
+
+  // Seed accounts before per-account /sensitive override
+  await getPollableAccounts(db, env);
+  // Per-account override /sensitive @ArtAcc off
+  await handleTelegramUpdate(
+    { message: { text: '/sensitive @ArtAcc off', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+    env,
+    { fetchImpl: noopTg }
+  );
+  assert.equal(await getEffectiveSensitiveMode(db, env, 'artacc'), 'off');
+
+  // /sensitive @ArtAcc skip skips tweet and records skipped_nsfw
+  await handleTelegramUpdate(
+    { message: { text: '/sensitive @ArtAcc skip', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+    env,
+    { fetchImpl: noopTg }
+  );
+  // Seed baseline first so poll checks new tweets
+  await db.prepare("UPDATE accounts SET last_tweet_id = '500', last_checked_at = ? WHERE account_key = 'artacc'").bind(new Date().toISOString()).run();
+  tgCalls.length = 0;
+  await pollAccount('artacc', db, env, {
+    sendDelayMs: 0,
+    fetchImpl: async (url) => {
+      if (String(url).includes('/2/profile/')) {
+        return new Response(JSON.stringify({ code: 200, results: [{ id: '999', text: 'nsfw', possibly_sensitive: true, author: { screen_name: 'ArtAcc' }, media: { all: [{ type: 'photo', id: 'sm1', url: 'https://pbs.twimg.com/media/s.jpg' }] } }] }), { status: 200 });
+      }
+      return noopTg(url, {});
+    },
+  });
+  assert.equal(tgCalls.length, 0);
+  const skippedRow = await db.prepare("SELECT status FROM sent_media WHERE tweet_id = '999'").first();
+  assert.equal(skippedRow.status, 'skipped_nsfw');
+
+  // Forum Topic /addchat -100999 77 FanArt
+  const parsed = parseRecipientTarget('-100999_77');
+  assert.equal(parsed.chatId, '-100999');
+  assert.equal(parsed.threadId, 77);
+  await addRecipientChat(db, env, '-100999_77', 10, { title: 'Main Group', chatType: 'supergroup', topicTitle: 'FanArt' });
+  const topicRow = await getRecipientChat(db, env, '-100999_77');
+  assert.equal(topicRow.threadId, 77);
+  assert.equal(topicRow.topicTitle, 'FanArt');
+
+  // /grab <url> archives on demand without altering timeline bookmark
+  tgCalls.length = 0;
+  await handleTelegramUpdate(
+    { message: { text: '/grab https://x.com/NASA/status/321', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+    env,
+    {
+      fetchImpl: async (url, init = {}) => {
+        if (String(url).includes('api.fxtwitter.com/NASA/status/321')) {
+          return new Response(JSON.stringify({ code: 200, tweet: { id: '321', text: 'grabbed', author: { screen_name: 'NASA' }, media: { all: [{ type: 'photo', id: 'g1', url: 'https://pbs.twimg.com/media/g1.jpg' }] } } }), { status: 200 });
+        }
+        return noopTg(url, init);
+      },
+    }
+  );
+  assert.ok(tgCalls.some((c) => c.method === 'sendPhoto'));
+  const accAfterGrab = await db.prepare("SELECT last_tweet_id FROM accounts WHERE account_key = 'artacc'").first();
+  assert.equal(accAfterGrab.last_tweet_id, '999');
 });

@@ -6,11 +6,12 @@
 
 ## Highlights
 
-`tw-to-tg` (`v0.5.0`) is built to make archiving X (Twitter) media into Telegram effortless, reliable, secure, and free to run 24/7:
+`tw-to-tg` (`v0.8.0`) is built to make archiving X (Twitter) media into Telegram effortless, reliable, secure, and free to run 24/7:
 
 - **Zero-Auth & Zero-Cookie:** No paid X API keys, no burner accounts, and no session cookies at risk of suspension.
 - **Full Media Support & Hardening:** Archives **original-quality photos (`?name=orig`), mixed photo+video albums (`sendMediaGroup` with per-item fallback), MP4 videos, and GIFs (`sendAnimation`)** — plus optional **`/doc on`** (`SEND_AS_DOCUMENT=true`) to keep uncompressed original files with real extension detection and magic-bytes validation.
-- **Resilient Fetching & Multi-Upstream:** Uses FxTwitter's `/2/profile/{username}/media` endpoint with **Exponential Backoff + Jitter**, `Cache-Control: no-cache` on transient `404`s, `Retry-After` handling on `429`s, **Circuit Breaker**, and optional **`FXTWITTER_BASE_URLS`** multi-upstream failover.
+- **Resilient Fetching & Multi-Provider Zero-Auth Fallbacks:** Splits fetching into **Pipeline A (Timeline Discovery: `FxTwitter` → optional `FXEMBED_MIRROR_URLS` → built-in `X Syndication Timeline` → optional `RSS_FALLBACK_URL_TEMPLATES`)** and **Pipeline B (Single-Tweet Hydration: `FxTwitter` → built-in `api.vxtwitter.com` → built-in `cdn.syndication.twimg.com`)**, with **per-provider Circuit Breakers**, Exponential Backoff + Jitter, `Cache-Control: no-cache`, and `id:{x_user_id}` rename recovery.
+- **On-Demand & Smart Filtering:** Archive individual posts with **`/grab <url>`** (or paste an X link in private chat), control NSFW spoiler/skip via **`/sensitive [@user] [off|on|skip|inherit]`**, route into **Telegram Forum Topics (`message_thread_id`)**, and configure per-account filters via **`/filter`**.
 - **100% Standalone 24/7 Serverless (Cloudflare Workers + D1):** Runs free on **Cloudflare Workers + Cloudflare D1** (`5M reads/day`, `100k writes/day`), with atomic poll locks and JSON backup/restore.
 - **Data-Loss Prevention & DLQ:** Tracks delivery **per recipient chat**, queues temporary failures in `retry_queue`, moves poison-pill tweets after max retries to `dead_letter` (DLQ) without blocking newer posts, and guards Cloudflare Free Tier's `50` subrequests/invocation limit (`SubrequestBudget`).
 - **Hardened Security (Fail-Closed):** Requires `TRIGGER_KEY` and `ADMIN_USER_ID`, disables `?key=` query strings, enforces `POST` + header auth (`X-Trigger-Key` / `Authorization: Bearer`), uses constant-time comparison, SHA-256 webhook secrets, and automatic secret redaction across logs and error messages.
@@ -35,13 +36,21 @@ tw-to-tg/
 │   └── test.yml                  # GitHub Actions CI (Node 22 + D1 SQLite tests)
 ├── cloudflare_worker/
 │   ├── migrations/
-│   │   └── 0001_init.sql         # Cloudflare D1 SQLite schema (11 tables)
+│   │   ├── 0001_init.sql         # Cloudflare D1 SQLite schema (11 tables)
+│   │   └── 0002_topics_and_filters.sql # Forum Topics, /sensitive, and per-account filters
 │   ├── src/
+│   │   ├── providers/
+│   │   │   ├── contract.js       # NormalizedTweet schema, photo URL & video candidate helpers
+│   │   │   ├── fxtwitter.js      # FxTwitter v2 + FxEmbed mirrors (+ id:{x_user_id} recovery)
+│   │   │   ├── vxtwitter.js      # VxTwitter single-tweet hydration adapter
+│   │   │   ├── syndication.js    # Zero-auth X Syndication CDN + __NEXT_DATA__ timeline
+│   │   │   ├── rss.js            # Optional RSS/Atom fallback reader
+│   │   │   └── index.js          # Multi-provider router & per-provider circuit breakers
 │   │   ├── index.js              # Cron trigger, retry/backfill orchestration & HTTP endpoints
 │   │   ├── bot.js                # Interactive Telegram Bot commands (EN/VI)
-│   │   ├── fx.js                 # Multi-upstream FxTwitter client, profile lookup & media probe
+│   │   ├── fx.js                 # Backward-compatible re-export shim
 │   │   ├── storage.js            # Cloudflare D1 storage, locks, DLQ, backfill jobs & backups
-│   │   ├── telegram.js           # Telegram Bot API delivery, FormData fallback & magic-bytes check
+│   │   ├── telegram.js           # Telegram Bot API delivery, file_id reuse, spoiler & FormData
 │   │   ├── retry.js              # ErrorCodes, backoff+jitter, timeout & SubrequestBudget
 │   │   ├── logger.js             # Structured JSON logger & Admin Alert Digest (3 critical events)
 │   │   └── security.js           # Fail-closed auth, timingSafeEqual & secret redaction
@@ -145,7 +154,14 @@ Invoke-RestMethod "https://<your-worker>.<subdomain>.workers.dev/status" -Header
 | `SEND_DELAY_MS` | `"1200"` | Minimum pacing delay (ms) between Telegram sends to avoid rate limits |
 | `ENABLE_ADMIN_ALERTS` | `"true"` | Send 6h-cooldown admin alerts for account blocks/3×404, DLQ moves, and `TG_401`/`DB_WRITE_FAIL` |
 | `FXTWITTER_BASE_URL` | `"https://api.fxtwitter.com"` | Primary FxTwitter API endpoint |
-| `FXTWITTER_BASE_URLS` | *(unset)* | Optional comma-separated failover endpoints (e.g., `"https://api.fxtwitter.com,https://api.vxtwitter.com"`) |
+| `FXEMBED_MIRROR_URLS` | `""` | Optional comma-separated **FxTwitter-v2-compatible** mirror endpoints (do **not** put `api.vxtwitter.com` here — it is built in for Pipeline B automatically) |
+| `ENABLE_VXTWITTER_FALLBACK` | `"true"` | Built-in zero-auth single-tweet fallback (`api.vxtwitter.com`) |
+| `ENABLE_SYNDICATION_FALLBACK` | `"true"` | Built-in zero-auth X Syndication fallback (single-tweet CDN + Tier 3 emergency timeline) |
+| `RSS_FALLBACK_URL_TEMPLATES` | `""` | Optional comma-separated RSS/Atom feed templates containing `{username}` |
+| `SENSITIVE_MODE` | `"off"` | Default NSFW handling: `off` (normal), `on` (Telegram spoiler blur), or `skip` |
+| `MAX_RECIPIENTS` | `"10"` | Maximum recipient chats/topics (1–25) |
+| `INCLUDE_QUOTE_MEDIA` | `"false"` | Also extract media attached to quoted tweets |
+| `INCLUDE_ALT_TEXT` | `"false"` | Include concise image `ALT` text inside captions |
 
 ---
 
@@ -162,8 +178,12 @@ Open a **direct private chat with your bot** (only User IDs listed in `ADMIN_USE
 | `/account @user` | Inspect X User ID, username aliases, error counts, next retry time, and last error |
 | `/listchat` | Open recipient chats & **Inline Keyboard routing menu** (alias of `/route`) |
 | `/route` | Select which X accounts each chat receives via **Inline Keyboard** (`All` / `Custom` / `Muted`, 8/page) |
-| `/addchat <chat_id>` | Verify bot access via `getChat` and add a recipient chat/channel (max 5) |
-| `/removechat <chat_id>` | Remove a recipient chat or channel |
+| `/addchat <chat_id> [thread_id] [topic_name]` | Verify bot access via `getChat` and add a recipient chat, channel, or Forum Topic |
+| `/removechat <chat_id>` | Remove a recipient chat, channel, or topic target |
+| `/grab <x_status_url>` | Archive a single X post immediately (or paste an X status URL in private chat) |
+| `/sensitive [@user] [off\|on\|skip\|inherit]` | Toggle NSFW spoiler blur / skip globally or per account (default: `off`) |
+| `/filter @user [media\|reposts\|quotes\|allow\|block\|reset]` | Configure per-account media & keyword filters |
+| `/providers` | Inspect health/circuit breaker state of all zero-auth fallback providers |
 | `/check [user]` | Poll all active accounts (or one account) immediately (guarded by D1 poll lock) |
 | `/backfill @user [1-50]` | Backfill up to `N` media posts; `N > 5` runs as a resumable cron job |
 | `/backfill status\|resume\|cancel` | Inspect, resume, or cancel resumable backfill jobs |

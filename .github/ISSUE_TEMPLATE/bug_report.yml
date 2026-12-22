@@ -1,0 +1,54 @@
+name: Bug Report
+description: Report a bug, delivery failure, or unexpected behavior in tw-to-tg
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve **tw-to-tg**! Please make sure all secrets (`TELEGRAM_BOT_TOKEN`, `TRIGGER_KEY`, `WEBHOOK_SECRET`) are **redacted** before submitting.
+
+  - type: input
+    id: version
+    attributes:
+      label: tw-to-tg Version / Commit
+      description: e.g. v0.8.0 or commit SHA
+      placeholder: v0.8.0
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug and what you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Commands sent, settings changed, or endpoint called.
+      placeholder: |
+        1. Configure ...
+        2. Run ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: providers_and_logs
+    attributes:
+      label: Provider Status & Sanitized Logs
+      description: Paste output from `/providers`, `/logs`, or `wrangler tail` with any tokens/IDs redacted.
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: security_confirm
+    attributes:
+      label: Secret Redaction Checklist
+      options:
+        - label: I confirm that I have NOT included any `TELEGRAM_BOT_TOKEN`, `TRIGGER_KEY`, `WEBHOOK_SECRET`, or private credentials.
+          required: true

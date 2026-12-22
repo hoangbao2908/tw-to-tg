@@ -1,0 +1,40 @@
+name: Feature Request
+description: Suggest a new feature or improvement aligned with tw-to-tg's zero-auth design
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **tw-to-tg** strictly follows: **Zero-auth, 24/7 X (Twitter) to Telegram media archiver — no paid X API, no login, and no cookies required**, running on **Cloudflare Workers + D1 Free Tier**.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What problem would this feature solve for you?
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: Describe how you envision this feature working (e.g., Bot command, provider fallback, filter).
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds or alternative designs you have thought about.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: motto_confirm
+    attributes:
+      label: Design Principle Alignment
+      options:
+        - label: This proposal does NOT require paid X API keys, X account login, or browser cookies.
+          required: true

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability (Private)
+    url: https://github.com/hoangbao2908/tw-to-tg/security/advisories/new
+    about: Please report security issues privately here instead of opening a public issue.
+  - name: Setup Guide & Documentation (README)
+    url: https://github.com/hoangbao2908/tw-to-tg#readme
+    about: Check deployment steps, configuration options, and troubleshooting notes first.

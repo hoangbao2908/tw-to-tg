@@ -1,4 +1,7 @@
 import { getFxBaseUrls, lookupProfileDetailed } from './fx.js';
+import { createLogger } from './logger.js';
+import { fetchSingleTweetWithFallback, getAllProviderStates } from './providers/index.js';
+import { SubrequestBudget } from './retry.js';
 import { deriveWebhookSecret, redactSecrets } from './security.js';
 import {
   acquirePollLock,
@@ -6,15 +9,18 @@ import {
   addTargetAccount,
   createOrUpdateBackfillJob,
   exportBackup,
+  formatRecipientTarget,
   getAccountRow,
   getEffectiveAccounts,
   getEffectiveLanguage,
   getEffectiveRecipients,
   getEffectiveSendAsDocument,
+  getEffectiveSensitiveMode,
   getRecipientChat,
   getRecipientCountsByAccount,
   getRecipientsForAccount,
   initStorage,
+  listAccountSensitiveOverrides,
   listAccountsMap,
   listBackfillJobs,
   listDeadLetter,
@@ -22,25 +28,47 @@ import {
   listRecipientChats,
   normUser,
   normalizeLanguage,
+  normalizeSensitiveMode,
+  parseRecipientTarget,
   queryLogs,
+  recordAccountFailure,
+  recordPollRun,
   releasePollLock,
   removeRecipientChat,
   removeTargetAccount,
   requeueDeadLetter,
+  resolveAccountRow,
+  setAccountSensitiveMode,
   setAccountStatus,
   setChatAllowedAccounts,
+  setGlobalSensitiveMode,
   setLanguage,
   setSendAsDocument,
   toggleChatAllowedAccount,
+  updateAccountFilters,
   updateBackfillJobStatus,
   updateRecipientChatMeta,
 } from './storage.js';
-import { callTelegram, escapeHtml } from './telegram.js';
+import { callTelegram, deliverTweet, escapeHtml } from './telegram.js';
 
 export { deriveWebhookSecret };
 
-const MAX_RECIPIENTS = 5;
+const DEFAULT_MAX_RECIPIENTS = 10;
 const ROUTE_PAGE_SIZE = 8; // 2 columns x 4 rows
+
+function getMaxRecipients(env) {
+  const n = Number(env?.MAX_RECIPIENTS);
+  return Number.isFinite(n) && n >= 1 ? Math.min(25, Math.floor(n)) : DEFAULT_MAX_RECIPIENTS;
+}
+
+const X_STATUS_URL_RE =
+  /https?:\/\/(?:www\.|mobile\.)?(?:x|twitter|fxtwitter|fixupx|vxtwitter)\.com\/([A-Za-z0-9_]{1,15}|i)\/status\/(\d{1,25})/i;
+
+function extractXStatusLink(text) {
+  const m = X_STATUS_URL_RE.exec(String(text || ''));
+  if (!m) return null;
+  return { username: m[1] === 'i' ? 'i' : m[1], tweetId: m[2], url: m[0] };
+}
 
 const BOT_COMMANDS = [
   { command: 'list', description: 'List monitored X accounts & status' },
@@ -50,11 +78,15 @@ const BOT_COMMANDS = [
   { command: 'pause', description: 'Pause monitoring an account: /pause user' },
   { command: 'resume', description: 'Resume monitoring an account: /resume user' },
   { command: 'account', description: 'Show account details: /account user' },
-  { command: 'listchat', description: 'List recipient chats/channels' },
-  { command: 'addchat', description: 'Add recipient chat/channel: /addchat <id>' },
-  { command: 'removechat', description: 'Remove recipient chat: /removechat <id>' },
+  { command: 'listchat', description: 'List recipient chats/topics' },
+  { command: 'addchat', description: 'Add chat or topic: /addchat <id> [thread_id] [name]' },
+  { command: 'removechat', description: 'Remove recipient chat/topic: /removechat <id>' },
   { command: 'check', description: 'Check for new media now: /check [user]' },
   { command: 'backfill', description: 'Backfill: /backfill user [1-50] | status | cancel' },
+  { command: 'grab', description: 'Archive a single X post URL on demand' },
+  { command: 'sensitive', description: 'NSFW mode: /sensitive [@user] [off|on|skip|inherit]' },
+  { command: 'filter', description: 'Per-account filters: /filter @user [opts]' },
+  { command: 'providers', description: 'Show zero-auth fallback provider health' },
   { command: 'dlq', description: 'List tweets in Dead-Letter Queue' },
   { command: 'retry', description: 'Retry DLQ tweet: /retry <tweet_id|all>' },
   { command: 'logs', description: 'View logs: /logs [errors|runs] [user] [limit]' },
@@ -88,6 +120,10 @@ const BOT_STRINGS = {
       '/removechat <code>&lt;chat_id&gt;</code> — Remove a recipient chat or channel',
       '/check <code>[user]</code> — Poll for new media right now',
       '/backfill <code>@user [1-50]</code> — Resumable backfill (also <code>status</code>, <code>resume</code>, <code>cancel</code>)',
+      '/grab <code>&lt;x_url&gt;</code> — Archive a single X post URL on demand',
+      '/sensitive <code>[@user] [off|on|skip|inherit]</code> — NSFW spoiler/skip mode (default: off)',
+      '/filter <code>@user [media|reposts|quotes|allow|block|reset]</code> — Per-account filters',
+      '/providers — Show zero-auth fallback provider health',
       '/dlq — View Dead-Letter Queue',
       '/retry <code>&lt;tweet_id|all&gt;</code> — Requeue failed tweet(s) from DLQ',
       '/logs <code>[errors|runs] [@user] [limit]</code> — Query recent logs',
@@ -177,6 +213,29 @@ const BOT_STRINGS = {
     backfillFailed: (err) => `❌ Backfill failed: ${err}`,
     backfillEmpty: 'No backfill jobs found.',
     dlqEmpty: '✅ Dead-Letter Queue is empty.',
+    dlqHeader: (n) => `<b>☠️ Dead-Letter Queue (${n})</b>`,
+    dlqHint: '<i>Use /retry &lt;tweet_id|all&gt; to requeue.</i>',
+    checkNotMonitored: (u) => `ℹ️ <b>@${u}</b> is not monitored yet. Use <code>/add @${u}</code> first.`,
+    sensitiveHeader: (mode) => `🔞 Sensitive media mode: <b>${mode.toUpperCase()}</b>`,
+    sensitiveHelp: '<i>Usage: /sensitive off | on | skip  ·  /sensitive @user off | on | skip | inherit</i>',
+    sensitiveSetGlobal: (mode) => `🔞 Global sensitive media mode set to <b>${mode.toUpperCase()}</b>.`,
+    sensitiveSetAccount: (u, mode) =>
+      mode ? `🔞 Sensitive mode for <b>@${u}</b> set to <b>${mode.toUpperCase()}</b>.` : `🔞 Sensitive mode for <b>@${u}</b> reset to <b>INHERIT</b>.`,
+    sensitiveInvalid: 'Invalid mode. Use <code>off</code>, <code>on</code> (spoiler), <code>skip</code>, or <code>inherit</code>.',
+    providersHeader: '<b>🔌 Zero-Auth Providers Health</b>',
+    grabUsage: 'Usage: <code>/grab &lt;x_status_url&gt;</code> (or paste an X post link in this chat).',
+    grabbing: '⏳ Fetching post via zero-auth pipeline...',
+    grabNotFound: '❌ Could not fetch media for this X post across all enabled providers.',
+    grabForwarded: (label) => `✅ Sent to <b>${label}</b>.`,
+    filterUsage: 'Usage:\n• <code>/filter @user</code>\n• <code>/filter @user media photo,video</code>\n• <code>/filter @user reposts on|off|default</code>\n• <code>/filter @user quotes on|off|default</code>\n• <code>/filter @user allow kw1,kw2|clear</code>\n• <code>/filter @user block kw1,kw2|clear</code>\n• <code>/filter @user reset</code>',
+    filterUpdated: (u) => `✅ Updated filters for <b>@${u}</b>.`,
+    accMonitored: (v) => `• Monitored: <b>${v ? 'yes' : 'no'}</b>`,
+    accXId: (id) => `• X User ID: <code>${id}</code>`,
+    accAliases: (v) => `• Aliases: ${v}`,
+    accSent: (n) => `• Sent count: <b>${n}</b>`,
+    accLastTweet: (id) => `• Last tweet ID: <code>${id}</code>`,
+    accErrors: (e, e404) => `• Errors: ${e} (404s: ${e404})`,
+    accSensitive: (m) => `• Sensitive: <b>${m}</b>`,
     retryUsage: 'Usage: <code>/retry &lt;tweet_id|all&gt;</code>',
     retryDone: (n) => `🔁 Requeued <b>${n}</b> tweet(s) from DLQ into retry queue.`,
     logsEmpty: 'No log entries matching this filter.',
@@ -246,6 +305,10 @@ const BOT_STRINGS = {
       '/removechat <code>&lt;chat_id&gt;</code> — Xóa chat/channel nhận ảnh',
       '/check <code>[user]</code> — Quét bài mới ngay lập tức',
       '/backfill <code>@user [1-50]</code> — Kéo bù có resume (<code>status</code>, <code>resume</code>, <code>cancel</code>)',
+      '/grab <code>&lt;x_url&gt;</code> — Lưu lẻ 1 bài X bất kỳ (hoặc dán thẳng link)',
+      '/sensitive <code>[@user] [off|on|skip|inherit]</code> — Làm mờ/bỏ qua bài nhạy cảm (mặc định: off)',
+      '/filter <code>@user [media|reposts|quotes|allow|block|reset]</code> — Bộ lọc riêng theo tài khoản',
+      '/providers — Xem sức khỏe các nguồn fallback zero-auth',
       '/dlq — Xem danh sách bài lỗi trong DLQ',
       '/retry <code>&lt;tweet_id|all&gt;</code> — Thử gửi lại bài từ DLQ',
       '/logs <code>[errors|runs] [@user] [limit]</code> — Truy vấn lịch sử log &amp; lỗi',
@@ -335,6 +398,29 @@ const BOT_STRINGS = {
     backfillFailed: (err) => `❌ Kéo bù thất bại: ${err}`,
     backfillEmpty: 'Không có tác vụ kéo bù nào.',
     dlqEmpty: '✅ Hàng đợi DLQ đang trống.',
+    dlqHeader: (n) => `<b>☠️ Hàng đợi lỗi DLQ (${n})</b>`,
+    dlqHint: '<i>Dùng /retry &lt;tweet_id|all&gt; để thử gửi lại.</i>',
+    checkNotMonitored: (u) => `ℹ️ <b>@${u}</b> chưa được theo dõi. Hãy dùng <code>/add @${u}</code> trước.`,
+    sensitiveHeader: (mode) => `🔞 Chế độ nội dung nhạy cảm: <b>${mode.toUpperCase()}</b>`,
+    sensitiveHelp: '<i>Cách dùng: /sensitive off | on | skip  ·  /sensitive @user off | on | skip | inherit</i>',
+    sensitiveSetGlobal: (mode) => `🔞 Đã chuyển chế độ nội dung nhạy cảm toàn cục sang <b>${mode.toUpperCase()}</b>.`,
+    sensitiveSetAccount: (u, mode) =>
+      mode ? `🔞 Đã đặt chế độ nhạy cảm cho <b>@${u}</b>: <b>${mode.toUpperCase()}</b>.` : `🔞 Đã đặt <b>@${u}</b> kế thừa chế độ chung (<b>INHERIT</b>).`,
+    sensitiveInvalid: 'Chế độ không hợp lệ. Dùng <code>off</code>, <code>on</code> (làm mờ spoiler), <code>skip</code>, hoặc <code>inherit</code>.',
+    providersHeader: '<b>🔌 Trạng thái nguồn fallback Zero-Auth</b>',
+    grabUsage: 'Cách dùng: <code>/grab &lt;x_status_url&gt;</code> (hoặc dán thẳng link bài X vào chat này).',
+    grabbing: '⏳ Đang tải bài X qua pipeline zero-auth...',
+    grabNotFound: '❌ Không lấy được media của bài X này trên tất cả nguồn fallback.',
+    grabForwarded: (label) => `✅ Đã chuyển vào <b>${label}</b>.`,
+    filterUsage: 'Cách dùng:\n• <code>/filter @user</code>\n• <code>/filter @user media photo,video</code>\n• <code>/filter @user reposts on|off|default</code>\n• <code>/filter @user quotes on|off|default</code>\n• <code>/filter @user allow kw1,kw2|clear</code>\n• <code>/filter @user block kw1,kw2|clear</code>\n• <code>/filter @user reset</code>',
+    filterUpdated: (u) => `✅ Đã cập nhật bộ lọc cho <b>@${u}</b>.`,
+    accMonitored: (v) => `• Đang theo dõi: <b>${v ? 'có' : 'không'}</b>`,
+    accXId: (id) => `• X User ID: <code>${id}</code>`,
+    accAliases: (v) => `• Tên cũ: ${v}`,
+    accSent: (n) => `• Đã gửi: <b>${n}</b>`,
+    accLastTweet: (id) => `• Tweet mới nhất: <code>${id}</code>`,
+    accErrors: (e, e404) => `• Lỗi liên tiếp: ${e} (404: ${e404})`,
+    accSensitive: (m) => `• Nhạy cảm (sensitive): <b>${m}</b>`,
     retryUsage: 'Cách dùng: <code>/retry &lt;tweet_id|all&gt;</code>',
     retryDone: (n) => `🔁 Đã đưa <b>${n}</b> bài từ DLQ quay lại hàng đợi thử lại.`,
     logsEmpty: 'Không có bản ghi log nào khớp bộ lọc.',
@@ -483,7 +569,12 @@ function truncateLabel(text, maxLen = 22) {
 }
 
 function formatChatLabel(chat) {
-  return chat?.title ? String(chat.title) : String(chat?.chatId || '');
+  const base = chat?.title ? String(chat.title) : String(chat?.rawChatId || chat?.chatId || '');
+  if (chat?.threadId) {
+    const topicPart = chat.topicTitle ? String(chat.topicTitle) : `#${chat.threadId}`;
+    return `${base} › 🧵 ${topicPart}`;
+  }
+  return base;
 }
 
 function formatChatModeShort(chat, totalAccounts, s) {
@@ -503,10 +594,11 @@ async function hydrateMissingChatTitles(db, env, chats, fetchImpl, { force = fal
   const targets = chats.filter((c) => force || !c.title).slice(0, 8);
   for (const c of targets) {
     try {
+      const lookupId = c.rawChatId || parseRecipientTarget(c.chatId).chatId;
       const info = await callTelegram(
         env.TELEGRAM_BOT_TOKEN,
         'getChat',
-        { chat_id: c.chatId },
+        { chat_id: lookupId },
         fetchImpl,
         false,
         { maxAttempts: 1, baseDelayMs: 0 }
@@ -538,8 +630,9 @@ async function renderChannelListView(
     chats = await listRecipientChats(db, env, { includeDisabled: true });
   }
   const totalAccounts = monitored.length;
+  const maxRecipients = getMaxRecipients(env);
 
-  const lines = [s.routeHeader(chats.length, MAX_RECIPIENTS)];
+  const lines = [s.routeHeader(chats.length, maxRecipients)];
   if (!chats.length) {
     lines.push('', s.routeEmpty);
     return { text: lines.join('\n'), replyMarkup: null };
@@ -653,12 +746,14 @@ async function formatAccountsList(db, env, lang) {
   const accountsMap = await listAccountsMap(db);
   const { totalActiveChats, byAccount } = await getRecipientCountsByAccount(db, env);
   const sendAsDoc = await getEffectiveSendAsDocument(db, env);
+  const sensitiveMode = await getEffectiveSensitiveMode(db, env);
+  const maxRecipients = getMaxRecipients(env);
   const langUpper = lang.toUpperCase();
   const recList = recipients.map((id) => `<code>${escapeHtml(id)}</code>`).join(', ') || s.none;
   const lines = [
     s.listHeader(accounts.length),
-    `${s.docLine(sendAsDoc)} · ${s.langLabel(langUpper)}`,
-    s.recipientsLabel(recipients.length, MAX_RECIPIENTS, recList),
+    `${s.docLine(sendAsDoc)} · 🔞 <b>${sensitiveMode.toUpperCase()}</b> · ${s.langLabel(langUpper)}`,
+    s.recipientsLabel(recipients.length, maxRecipients, recList),
     '',
   ];
 
@@ -851,11 +946,12 @@ export async function handleCallbackQuery(callbackQuery, env, { fetchImpl = fetc
 
   if (parts[0] === 'rt' && parts[1] === 'en' && parts.length >= 3) {
     const targetChatId = parts[2];
+    const parsedTarget = parseRecipientTarget(targetChatId);
     try {
       const info = await callTelegram(
         env.TELEGRAM_BOT_TOKEN,
         'getChat',
-        { chat_id: targetChatId },
+        { chat_id: parsedTarget.chatId },
         fetchImpl,
         false,
         { maxAttempts: 1, baseDelayMs: 0 }
@@ -884,14 +980,17 @@ export async function handleCallbackQuery(callbackQuery, env, { fetchImpl = fetc
 
   if (parts[0] === 'ch' && parts[1] === 'add' && parts.length >= 3) {
     const rawChatId = String(parts[2] || '').trim();
-    if (!/^-?\d+$/.test(rawChatId)) {
+    const parsedTarget = parseRecipientTarget(rawChatId);
+    const maxRecipients = getMaxRecipients(env);
+    if (!parsedTarget.valid) {
       await answerCallback(env, cbId, s.invalidChatId(rawChatId), true, fetchImpl);
       return { handled: true, action: 'ch:add', added: false };
     }
-    let meta = {};
+    let meta = { threadId: parsedTarget.threadId };
     try {
-      const info = await callTelegram(env.TELEGRAM_BOT_TOKEN, 'getChat', { chat_id: rawChatId }, fetchImpl);
+      const info = await callTelegram(env.TELEGRAM_BOT_TOKEN, 'getChat', { chat_id: parsedTarget.chatId }, fetchImpl);
       meta = {
+        ...meta,
         title: info?.result?.title || info?.result?.username || info?.result?.first_name || null,
         chatType: info?.result?.type || null,
       };
@@ -911,9 +1010,9 @@ export async function handleCallbackQuery(callbackQuery, env, { fetchImpl = fetc
       return { handled: true, action: 'ch:add', added: false };
     }
 
-    const res = await addRecipientChat(db, env, rawChatId, MAX_RECIPIENTS, meta);
+    const res = await addRecipientChat(db, env, rawChatId, maxRecipients, meta);
     const configMarkup = {
-      inline_keyboard: [[{ text: s.btnConfigureChannel, callback_data: `rt:c:${rawChatId}:0` }]],
+      inline_keyboard: [[{ text: s.btnConfigureChannel, callback_data: `rt:c:${res.chatId}:0` }]],
     };
     if (res.added) {
       const list = res.chats.map((id) => `<code>${escapeHtml(id)}</code>`).join(', ');
@@ -922,7 +1021,7 @@ export async function handleCallbackQuery(callbackQuery, env, { fetchImpl = fetc
           env,
           chatId,
           messageId,
-          s.addedChat(escapeHtml(res.chatId), res.chats.length, MAX_RECIPIENTS, list),
+          s.addedChat(escapeHtml(res.chatId), res.chats.length, maxRecipients, list),
           configMarkup,
           fetchImpl
         ),
@@ -938,11 +1037,45 @@ export async function handleCallbackQuery(callbackQuery, env, { fetchImpl = fetc
       return { handled: true, action: 'ch:add', added: false, reason: 'exists' };
     }
     if (res.reason === 'limit') {
-      await answerCallback(env, cbId, s.toastChatLimit(MAX_RECIPIENTS), true, fetchImpl);
+      await answerCallback(env, cbId, s.toastChatLimit(maxRecipients), true, fetchImpl);
       return { handled: true, action: 'ch:add', added: false, reason: 'limit' };
     }
     await answerCallback(env, cbId, s.invalidChatId(rawChatId), true, fetchImpl);
     return { handled: true, action: 'ch:add', added: false };
+  }
+
+  if (parts[0] === 'gr' && parts[1] === 'f' && parts.length >= 4) {
+    const tweetId = parts[2];
+    const targetKey = parts[3];
+    const targetChat = await getRecipientChat(db, env, targetKey);
+    if (!targetChat) {
+      await answerCallback(env, cbId, s.toastChatNotFound, true, fetchImpl);
+      return { handled: true, action: 'gr:f', ok: false };
+    }
+    const allowedTypes = new Set(['photo', 'video', 'gif']);
+    const includeQuoteMedia = String(env.INCLUDE_QUOTE_MEDIA || 'false').toLowerCase() === 'true';
+    const tweet = await fetchSingleTweetWithFallback('i', tweetId, db, env, {
+      allowedTypes,
+      includeQuoteMedia,
+      fetchImpl,
+    });
+    if (!tweet) {
+      await answerCallback(env, cbId, s.grabNotFound, true, fetchImpl);
+      return { handled: true, action: 'gr:f', ok: false };
+    }
+    const sendAsDocument = await getEffectiveSendAsDocument(db, env);
+    const sensitiveMode = await getEffectiveSensitiveMode(db, env);
+    const includeAltText = String(env.INCLUDE_ALT_TEXT || 'false').toLowerCase() === 'true';
+    await deliverTweet(tweet, { [targetChat.chatId]: tweet.media }, env, {
+      fetchImpl,
+      sendAsDocument,
+      language: lang,
+      sensitiveMode,
+      includeAltText,
+      sendDelayMs: 0,
+    });
+    await answerCallback(env, cbId, s.grabForwarded(formatChatLabel(targetChat)), false, fetchImpl);
+    return { handled: true, action: 'gr:f', ok: true, tweetId, targetKey: targetChat.chatId };
   }
 
   if (parts[0] === 'ac' && parts[1] === 'add' && parts.length >= 3) {
@@ -991,17 +1124,28 @@ export async function handleTelegramUpdate(
   const fwdChat = message.forward_origin?.chat || message.forward_from_chat;
   if (fwdChat?.id && !String(message.text || '').trim().startsWith('/')) {
     if (message.chat.type === 'private' || isAuthorizedMessage(message, env)) {
+      const isAdmin = isAuthorizedMessage(message, env);
+      let activeStrings = envStrings;
+      if (isAdmin && env?.STATE_DB) {
+        try {
+          const db = await initStorage(env);
+          const dbLang = await getEffectiveLanguage(db, env);
+          activeStrings = getBotStrings(dbLang);
+        } catch {
+          activeStrings = envStrings;
+        }
+      }
       const title = escapeHtml(fwdChat.title || fwdChat.username || 'Channel');
       const chatType = escapeHtml(fwdChat.type || 'channel');
-      const markup = isAuthorizedMessage(message, env)
+      const markup = isAdmin
         ? {
-            inline_keyboard: [[{ text: envStrings.btnAddThisChat, callback_data: `ch:add:${fwdChat.id}` }]],
+            inline_keyboard: [[{ text: activeStrings.btnAddThisChat, callback_data: `ch:add:${fwdChat.id}` }]],
           }
         : null;
       await replyText(
         env,
         message.chat.id,
-        envStrings.forwardedChatReply(title, escapeHtml(fwdChat.id), chatType),
+        activeStrings.forwardedChatReply(title, escapeHtml(fwdChat.id), chatType),
         fetchImpl,
         markup
       );
@@ -1015,11 +1159,16 @@ export async function handleTelegramUpdate(
   }
 
   const parsed = parseCommand(message.text);
-  if (!parsed) return { handled: false };
+  const autoGrabLink =
+    !parsed && message.chat.type === 'private' && isAuthorizedMessage(message, env)
+      ? extractXStatusLink(message.text)
+      : null;
+  if (!parsed && !autoGrabLink) return { handled: false };
 
   const chatId = message.chat.id;
   const fromId = message.from?.id;
-  const { cmd, args } = parsed;
+  const cmd = parsed ? parsed.cmd : 'grab';
+  const args = parsed ? parsed.args : [autoGrabLink.url];
 
   if (cmd === 'id') {
     if (message.chat.type === 'private' || isAuthorizedMessage(message, env)) {
@@ -1174,14 +1323,17 @@ export async function handleTelegramUpdate(
       return { handled: true, command: cmd };
     }
     const icon = STATUS_ICON[row.status] || '🟢';
+    const effSensitive = await getEffectiveSensitiveMode(db, env, row);
+    const sensitiveTag = row.sensitiveMode ? `${effSensitive.toUpperCase()} (override)` : `${effSensitive.toUpperCase()} (inherit)`;
     const lines = [
       `${icon} <b>@${escapeHtml(row.username)}</b> (${escapeHtml(row.status)})`,
-      `• Monitored: <b>${row.isMonitored ? 'yes' : 'no'}</b>`,
-      `• X User ID: <code>${escapeHtml(row.x_user_id || '-')}</code>`,
-      `• Aliases: ${row.aliases.length ? row.aliases.map((a) => `@${escapeHtml(a)}`).join(', ') : s.none}`,
-      `• Sent count: <b>${Number(row.sent_count) || 0}</b>`,
-      `• Last tweet ID: <code>${escapeHtml(row.last_tweet_id || '-')}</code>`,
-      `• Errors: ${Number(row.consecutive_errors) || 0} (404s: ${Number(row.consecutive_404) || 0})`,
+      s.accMonitored(row.isMonitored),
+      s.accXId(escapeHtml(row.x_user_id || '-')),
+      s.accAliases(row.aliases.length ? row.aliases.map((a) => `@${escapeHtml(a)}`).join(', ') : s.none),
+      s.accSent(Number(row.sent_count) || 0),
+      s.accLastTweet(escapeHtml(row.last_tweet_id || '-')),
+      s.accErrors(Number(row.consecutive_errors) || 0, Number(row.consecutive_404) || 0),
+      s.accSensitive(sensitiveTag),
     ];
     if (row.last_error_code || row.last_error) {
       lines.push(`• Last error: <code>${escapeHtml(row.last_error_code || '')}</code> ${escapeHtml(redactSecrets(row.last_error || '', env))}`);
@@ -1239,21 +1391,198 @@ export async function handleTelegramUpdate(
     return { handled: true, command: cmd };
   }
 
+  if (cmd === 'sensitive' || cmd === 'spoiler') {
+    if (!args.length) {
+      const globalMode = await getEffectiveSensitiveMode(db, env);
+      const overrides = await listAccountSensitiveOverrides(db);
+      const lines = [s.sensitiveHeader(globalMode)];
+      if (overrides.length) {
+        lines.push('', ...overrides.map((o) => `• @${escapeHtml(o.username)}: <b>${o.sensitiveMode.toUpperCase()}</b>`));
+      }
+      lines.push('', s.sensitiveHelp);
+      await replyText(env, chatId, lines.join('\n'), fetchImpl);
+      return { handled: true, command: 'sensitive' };
+    }
+
+    const firstArg = String(args[0] || '').trim();
+    const globalCandidate = normalizeSensitiveMode(firstArg);
+    if (globalCandidate && args.length === 1) {
+      await setGlobalSensitiveMode(db, globalCandidate);
+      await replyText(env, chatId, s.sensitiveSetGlobal(globalCandidate), fetchImpl);
+      return { handled: true, command: 'sensitive', mode: globalCandidate };
+    }
+
+    const target = firstArg.replace(/^@+/, '');
+    if (args.length === 1) {
+      const row = await resolveAccountRow(db, target);
+      if (!row) {
+        await replyText(env, chatId, s.accountNotFound(escapeHtml(target)), fetchImpl);
+        return { handled: true, command: 'sensitive' };
+      }
+      const eff = await getEffectiveSensitiveMode(db, env, row);
+      const tag = row.sensitiveMode ? `${eff.toUpperCase()} (override)` : `${eff.toUpperCase()} (inherit)`;
+      await replyText(env, chatId, `🔞 <b>@${escapeHtml(row.username)}</b>: <b>${tag}</b>\n${s.sensitiveHelp}`, fetchImpl);
+      return { handled: true, command: 'sensitive' };
+    }
+
+    const modeArg = String(args[1] || '').trim().toLowerCase();
+    const res =
+      modeArg === 'inherit' || modeArg === 'default' || modeArg === 'reset'
+        ? await setAccountSensitiveMode(db, target, 'inherit')
+        : await setAccountSensitiveMode(db, target, modeArg);
+    if (res.invalid) {
+      await replyText(env, chatId, s.sensitiveInvalid, fetchImpl);
+    } else if (!res.updated) {
+      await replyText(env, chatId, s.accountNotFound(escapeHtml(target)), fetchImpl);
+    } else {
+      await replyText(env, chatId, s.sensitiveSetAccount(escapeHtml(res.username), res.sensitiveMode), fetchImpl);
+    }
+    return { handled: true, command: 'sensitive' };
+  }
+
+  if (cmd === 'providers') {
+    const states = await getAllProviderStates(db, env);
+    const lines = [s.providersHeader, ''];
+    for (const [name, st] of Object.entries(states)) {
+      const icon = !st.enabled ? '⚪' : st.state === 'open' ? '🔴' : st.state === 'half-open' ? '🟡' : '🟢';
+      const detail = !st.enabled
+        ? 'disabled'
+        : `${st.state}${st.failures ? ` (fail=${st.failures})` : ''}${st.openUntil ? ` until ${st.openUntil.slice(11, 19)}Z` : ''}`;
+      lines.push(`${icon} <b>${escapeHtml(name)}</b> — ${escapeHtml(detail)}`);
+    }
+    await replyText(env, chatId, lines.join('\n'), fetchImpl);
+    return { handled: true, command: 'providers' };
+  }
+
+  if (cmd === 'filter') {
+    const target = args[0] ? args[0].trim().replace(/^@+/, '') : '';
+    if (!target) {
+      await replyText(env, chatId, s.filterUsage, fetchImpl);
+      return { handled: true, command: 'filter' };
+    }
+    const row = await resolveAccountRow(db, target);
+    if (!row) {
+      await replyText(env, chatId, s.accountNotFound(escapeHtml(target)), fetchImpl);
+      return { handled: true, command: 'filter' };
+    }
+    const sub = String(args[1] || '').toLowerCase();
+    if (!sub) {
+      const lines = [
+        `<b>🎛 Filters: @${escapeHtml(row.username)}</b>`,
+        `• media: <code>${escapeHtml(row.mediaTypesOverride || 'default')}</code>`,
+        `• reposts: <code>${row.includeReposts === null ? 'default' : row.includeReposts ? 'on' : 'off'}</code>`,
+        `• quotes: <code>${row.includeQuotes === null ? 'default' : row.includeQuotes ? 'on' : 'off'}</code>`,
+        `• allow: <code>${escapeHtml(row.keywordAllow?.length ? row.keywordAllow.join(', ') : '-')}</code>`,
+        `• block: <code>${escapeHtml(row.keywordBlock?.length ? row.keywordBlock.join(', ') : '-')}</code>`,
+        '',
+        s.filterUsage,
+      ];
+      await replyText(env, chatId, lines.join('\n'), fetchImpl);
+      return { handled: true, command: 'filter' };
+    }
+    const val = args.slice(2).join(' ').trim();
+    if (sub === 'reset') {
+      await updateAccountFilters(db, row.accountKey, { reset: true });
+    } else if (sub === 'media') {
+      await updateAccountFilters(db, row.accountKey, {
+        mediaTypesOverride: !val || val === 'default' || val === 'all' ? null : val.toLowerCase(),
+      });
+    } else if (sub === 'reposts') {
+      await updateAccountFilters(db, row.accountKey, {
+        includeReposts: val === 'on' || val === 'true' ? true : val === 'off' || val === 'false' ? false : null,
+      });
+    } else if (sub === 'quotes') {
+      await updateAccountFilters(db, row.accountKey, {
+        includeQuotes: val === 'on' || val === 'true' ? true : val === 'off' || val === 'false' ? false : null,
+      });
+    } else if (sub === 'allow') {
+      await updateAccountFilters(db, row.accountKey, {
+        keywordAllow: !val || val === 'clear' || val === 'none' ? null : val,
+      });
+    } else if (sub === 'block') {
+      await updateAccountFilters(db, row.accountKey, {
+        keywordBlock: !val || val === 'clear' || val === 'none' ? null : val,
+      });
+    } else {
+      await replyText(env, chatId, s.filterUsage, fetchImpl);
+      return { handled: true, command: 'filter' };
+    }
+    await replyText(env, chatId, s.filterUpdated(escapeHtml(row.username)), fetchImpl);
+    return { handled: true, command: 'filter' };
+  }
+
+  if (cmd === 'grab') {
+    const link = extractXStatusLink(args.join(' '));
+    if (!link) {
+      await replyText(env, chatId, s.grabUsage, fetchImpl);
+      return { handled: true, command: 'grab' };
+    }
+    await replyText(env, chatId, s.grabbing, fetchImpl);
+    const task = (async () => {
+      const allowedTypes = new Set(['photo', 'video', 'gif']);
+      const includeQuoteMedia = String(env.INCLUDE_QUOTE_MEDIA || 'false').toLowerCase() === 'true';
+      const tweet = await fetchSingleTweetWithFallback(link.username, link.tweetId, db, env, {
+        allowedTypes,
+        includeQuoteMedia,
+        fetchImpl,
+      });
+      if (!tweet) {
+        await replyText(env, chatId, s.grabNotFound, fetchImpl);
+        return;
+      }
+      const sendAsDocument = await getEffectiveSendAsDocument(db, env);
+      const sensitiveMode = await getEffectiveSensitiveMode(db, env);
+      const includeAltText = String(env.INCLUDE_ALT_TEXT || 'false').toLowerCase() === 'true';
+      await deliverTweet(tweet, { [String(chatId)]: tweet.media }, env, {
+        fetchImpl,
+        sendAsDocument,
+        language: lang,
+        sensitiveMode,
+        includeAltText,
+        sendDelayMs: 0,
+      });
+      const activeChats = await listRecipientChats(db, env, { includeDisabled: false });
+      if (activeChats.length) {
+        const kb = activeChats.slice(0, 6).map((c) => [
+          {
+            text: `📤 ${truncateLabel(formatChatLabel(c), 24)}`,
+            callback_data: `gr:f:${tweet.tweetId}:${c.chatId}`,
+          },
+        ]);
+        await replyText(
+          env,
+          chatId,
+          `<i>${escapeHtml(tweet.provider || 'fxtwitter')}</i> · @${escapeHtml(tweet.authorUsername)}`,
+          fetchImpl,
+          { inline_keyboard: kb }
+        );
+      }
+    })();
+    if (ctx?.waitUntil) ctx.waitUntil(task);
+    else await task;
+    return { handled: true, command: 'grab' };
+  }
+
   if (cmd === 'addchat') {
     if (!args.length) {
       await replyText(env, chatId, s.addchatUsage, fetchImpl);
       return { handled: true, command: cmd };
     }
-    const rawChatId = String(args[0] || '').trim();
-    if (!/^-?\d+$/.test(rawChatId)) {
-      await replyText(env, chatId, s.invalidChatId(escapeHtml(rawChatId)), fetchImpl);
+    const maxRecipients = getMaxRecipients(env);
+    const parsedTarget = parseRecipientTarget(args[0]);
+    const threadArg = args[1] && /^\d+$/.test(args[1]) ? Number(args[1]) : parsedTarget.threadId;
+    const topicTitle = args.slice(args[1] && /^\d+$/.test(args[1]) ? 2 : 1).join(' ').trim() || null;
+    if (!parsedTarget.valid) {
+      await replyText(env, chatId, s.invalidChatId(escapeHtml(String(args[0] || '').trim())), fetchImpl);
       return { handled: true, command: cmd };
     }
+    const targetKey = formatRecipientTarget(parsedTarget.chatId, threadArg);
 
-    let meta = {};
+    let meta = { threadId: threadArg || null, topicTitle };
     try {
-      const info = await callTelegram(env.TELEGRAM_BOT_TOKEN, 'getChat', { chat_id: rawChatId }, fetchImpl);
+      const info = await callTelegram(env.TELEGRAM_BOT_TOKEN, 'getChat', { chat_id: parsedTarget.chatId }, fetchImpl);
       meta = {
+        ...meta,
         title: info?.result?.title || info?.result?.username || null,
         chatType: info?.result?.type || null,
       };
@@ -1261,13 +1590,13 @@ export async function handleTelegramUpdate(
       await replyText(
         env,
         chatId,
-        s.chatVerifyFailed(escapeHtml(rawChatId), escapeHtml(redactSecrets(err.message, env))),
+        s.chatVerifyFailed(escapeHtml(targetKey), escapeHtml(redactSecrets(err.message, env))),
         fetchImpl
       );
       return { handled: true, command: cmd };
     }
 
-    const res = await addRecipientChat(db, env, rawChatId, MAX_RECIPIENTS, meta);
+    const res = await addRecipientChat(db, env, targetKey, maxRecipients, meta);
     if (res.added) {
       const list = res.chats.map((id) => `<code>${escapeHtml(id)}</code>`).join(', ');
       const markup = {
@@ -1276,14 +1605,14 @@ export async function handleTelegramUpdate(
       await replyText(
         env,
         chatId,
-        s.addedChat(escapeHtml(res.chatId), res.chats.length, MAX_RECIPIENTS, list),
+        s.addedChat(escapeHtml(res.chatId), res.chats.length, maxRecipients, list),
         fetchImpl,
         markup
       );
     } else if (res.reason === 'exists') {
       await replyText(env, chatId, s.chatExists(escapeHtml(res.chatId)), fetchImpl);
     } else if (res.reason === 'limit') {
-      await replyText(env, chatId, s.chatLimit(MAX_RECIPIENTS), fetchImpl);
+      await replyText(env, chatId, s.chatLimit(maxRecipients), fetchImpl);
     } else {
       await replyText(env, chatId, s.invalidChatId(escapeHtml(args[0])), fetchImpl);
     }
@@ -1295,13 +1624,14 @@ export async function handleTelegramUpdate(
       await replyText(env, chatId, s.removechatUsage, fetchImpl);
       return { handled: true, command: cmd };
     }
+    const maxRecipients = getMaxRecipients(env);
     const res = await removeRecipientChat(db, env, args[0]);
     if (res.removed) {
       const listText = res.chats.map((id) => `<code>${escapeHtml(id)}</code>`).join(', ') || s.none;
       await replyText(
         env,
         chatId,
-        s.removedChat(escapeHtml(res.chatId), res.chats.length, MAX_RECIPIENTS, listText),
+        s.removedChat(escapeHtml(res.chatId), res.chats.length, maxRecipients, listText),
         fetchImpl
       );
     } else {
@@ -1316,13 +1646,13 @@ export async function handleTelegramUpdate(
       await replyText(env, chatId, s.dlqEmpty, fetchImpl);
       return { handled: true, command: cmd };
     }
-    const lines = [`<b>☠️ Dead-Letter Queue (${items.length})</b>`, ''];
+    const lines = [s.dlqHeader(items.length), ''];
     for (const item of items) {
       lines.push(
         `• <code>${escapeHtml(item.tweetId)}</code> (@${escapeHtml(item.accountKey)}) · <b>${escapeHtml(item.lastErrorCode || 'ERR')}</b> (${item.retryCount}x)`
       );
     }
-    lines.push('', '<i>Use /retry &lt;tweet_id|all&gt; to requeue.</i>');
+    lines.push('', s.dlqHint);
     await replyText(env, chatId, lines.join('\n'), fetchImpl);
     return { handled: true, command: cmd };
   }
@@ -1387,6 +1717,13 @@ export async function handleTelegramUpdate(
 
   if (cmd === 'check') {
     const singleUser = args[0] ? args[0].trim().replace(/^@+/, '') : null;
+    if (singleUser && pollAccountFn) {
+      const row = await resolveAccountRow(db, singleUser);
+      if (!row || !row.isMonitored) {
+        await replyText(env, chatId, s.checkNotMonitored(escapeHtml(singleUser)), fetchImpl);
+        return { handled: true, command: cmd, notMonitored: true };
+      }
+    }
     await replyText(
       env,
       chatId,
@@ -1399,15 +1736,47 @@ export async function handleTelegramUpdate(
         let results;
         let skipped = null;
         if (singleUser && pollAccountFn) {
+          const row = await resolveAccountRow(db, singleUser);
           const runId = `bot_check_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          const startedAt = new Date().toISOString();
+          const startMs = Date.now();
+          const logger = createLogger({ env, runId, db });
+          const budget = new SubrequestBudget(Number(env.MAX_SUBREQUESTS_PER_RUN) || 40);
           const locked = await acquirePollLock(db, 'poll', runId, 'bot', 90);
           if (!locked) {
             await replyText(env, chatId, s.checkAlreadyRunning, fetchImpl);
             return;
           }
           try {
-            const r = await pollAccountFn(singleUser, db, env, { fetchImpl });
+            const r = await pollAccountFn(row || singleUser, db, env, { fetchImpl, budget, logger });
             results = [r];
+            await recordPollRun(db, {
+              runId,
+              source: 'bot',
+              startedAt,
+              finishedAt: new Date().toISOString(),
+              durationMs: Date.now() - startMs,
+              accountsTotal: 1,
+              failedAccounts: [],
+              fetched: r.fetched || 0,
+              delivered: r.deliveredTweets || 0,
+              failed: r.failedTweets || 0,
+              deferred: r.deferred ? 1 : 0,
+              subrequestsUsed: budget.used,
+            });
+          } catch (err) {
+            await logger.recordError({
+              component: 'fx',
+              accountKey: row?.accountKey || singleUser,
+              errorCode: err?.errorCode || 'POLL_ERROR',
+              reason: err.message,
+            });
+            await recordAccountFailure(db, row?.accountKey || singleUser, {
+              errorCode: err?.errorCode || 'POLL_ERROR',
+              errorMessage: redactSecrets(err.message, env),
+              is404: err?.status === 404,
+            });
+            throw err;
           } finally {
             await releasePollLock(db, 'poll', runId);
           }
@@ -1481,39 +1850,62 @@ export async function handleTelegramUpdate(
       await replyText(env, chatId, s.backfillUsage, fetchImpl);
       return { handled: true, command: cmd };
     }
-    const targetRecipients = await getRecipientsForAccount(db, env, target);
+    const targetRow = await resolveAccountRow(db, target);
+    if (!targetRow || !targetRow.isMonitored) {
+      await replyText(env, chatId, s.checkNotMonitored(escapeHtml(target)), fetchImpl);
+      return { handled: true, command: cmd, notMonitored: true };
+    }
+    const targetRecipients = await getRecipientsForAccount(db, env, targetRow.accountKey);
     if (!targetRecipients.length) {
       const markup = { inline_keyboard: [[{ text: s.btnOpenRouting, callback_data: 'rt:ls' }]] };
-      await replyText(env, chatId, s.backfillNoRecipients(escapeHtml(target)), fetchImpl, markup);
+      await replyText(env, chatId, s.backfillNoRecipients(escapeHtml(targetRow.username)), fetchImpl, markup);
       return { handled: true, command: cmd, noRecipients: true };
     }
     const maxAllowed = Math.max(5, Number(env?.MAX_BACKFILL_COUNT) || 50);
     const rawCount = args[1] ? Number(args[1]) : 2;
     const count = Math.max(1, Math.min(maxAllowed, Number.isFinite(rawCount) ? Math.floor(rawCount) : 2));
 
-    await replyText(env, chatId, s.backfilling(escapeHtml(target), count), fetchImpl);
+    await replyText(env, chatId, s.backfilling(escapeHtml(targetRow.username), count), fetchImpl);
 
     const task = (async () => {
       if (count > 5) {
         const jobId = await createOrUpdateBackfillJob(db, {
-          username: target,
+          username: targetRow.username,
           requestedCount: count,
           deliveredCount: 0,
           cursor: null,
           status: 'running',
         });
-        await replyText(env, chatId, s.backfillQueued(escapeHtml(target), count, 0), fetchImpl);
+        await replyText(env, chatId, s.backfillQueued(escapeHtml(targetRow.username), count, 0), fetchImpl);
         return { jobId };
       }
 
       const runId = `bot_bf_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const startedAt = new Date().toISOString();
+      const startMs = Date.now();
+      const logger = createLogger({ env, runId, db });
+      const budget = new SubrequestBudget(Number(env.MAX_SUBREQUESTS_PER_RUN) || 40);
       const locked = await acquirePollLock(db, 'poll', runId, 'bot_backfill', 90);
       if (!locked) {
         await replyText(env, chatId, s.checkAlreadyRunning, fetchImpl);
         return;
       }
       try {
-        const r = await pollAccountFn(target, db, env, { backfill: count, fetchImpl });
+        const r = await pollAccountFn(targetRow, db, env, { backfill: count, fetchImpl, budget, logger });
+        await recordPollRun(db, {
+          runId,
+          source: 'bot_backfill',
+          startedAt,
+          finishedAt: new Date().toISOString(),
+          durationMs: Date.now() - startMs,
+          accountsTotal: 1,
+          failedAccounts: [],
+          fetched: r.fetched || 0,
+          delivered: r.deliveredTweets || 0,
+          failed: r.failedTweets || 0,
+          deferred: r.deferred ? 1 : 0,
+          subrequestsUsed: budget.used,
+        });
         await replyText(
           env,
           chatId,
@@ -1521,6 +1913,12 @@ export async function handleTelegramUpdate(
           fetchImpl
         );
       } catch (err) {
+        await logger.recordError({
+          component: 'backfill',
+          accountKey: targetRow.accountKey,
+          errorCode: err?.errorCode || 'BACKFILL_ERROR',
+          reason: err.message,
+        });
         await replyText(env, chatId, s.backfillFailed(escapeHtml(redactSecrets(err.message, env))), fetchImpl);
       } finally {
         await releasePollLock(db, 'poll', runId);

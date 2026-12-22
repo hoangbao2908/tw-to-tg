@@ -1,12 +1,12 @@
 import { handleTelegramUpdate, setupTelegramWebhook } from './bot.js';
-import {
-  fetchSingleStatus,
-  fetchUserMediaWithCursor,
-  getFxBaseUrls,
-  isNewerId,
-  tweetIdBigInt,
-} from './fx.js';
+import { isNewerId, tweetIdBigInt } from './fx.js';
 import { createLogger, sendAdminAlert } from './logger.js';
+import {
+  areAllTimelineProvidersOpen,
+  fetchSingleTweetWithFallback,
+  fetchTimelineWithFallback,
+  getAllProviderStates,
+} from './providers/index.js';
 import { ErrorCodes, SubrequestBudget } from './retry.js';
 import { authorizeHttpRequest, redactSecrets, verifyTelegramWebhook } from './security.js';
 import {
@@ -23,6 +23,7 @@ import {
   getEffectiveLanguage,
   getEffectiveRecipients,
   getEffectiveSendAsDocument,
+  getEffectiveSensitiveMode,
   getLastTweetId,
   getPendingMediaByChat,
   getPollableAccounts,
@@ -31,23 +32,62 @@ import {
   getTrackedMediaCount,
   hasAccount,
   initStorage,
+  isMediaSeen,
   listAccountsMap,
   listRecipientChats,
   markBaseline,
   markMedia,
   normUser,
-  pruneSentMedia,
   queryLogs,
   recordAccountFailure,
   recordAccountSuccess,
-  recordCircuitFailure,
-  recordCircuitSuccess,
   recordPollRun,
   releasePollLock,
+  resolveAccountRow,
   restoreBackup,
+  runPeriodicMaintenance,
+  touchAccountChecked,
   upsertRetryItem,
 } from './storage.js';
 import { deliverTweet } from './telegram.js';
+
+const MAX_RESTORE_BODY_BYTES = 10 * 1024 * 1024; // 10 MB
+
+function getMaxRecipients(env) {
+  const n = Number(env?.MAX_RECIPIENTS);
+  return Number.isFinite(n) && n >= 1 ? Math.min(25, Math.floor(n)) : 10;
+}
+
+function parseBoolEnv(raw, fallback = false) {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  return String(raw).trim().toLowerCase() === 'true';
+}
+
+function matchesKeywordFilters(tweet, accountObj) {
+  const text = String(tweet?.text || '').toLowerCase();
+  const block = Array.isArray(accountObj?.keywordBlock) ? accountObj.keywordBlock : [];
+  if (block.length && block.some((kw) => kw && text.includes(kw))) {
+    return false;
+  }
+  const allow = Array.isArray(accountObj?.keywordAllow) ? accountObj.keywordAllow : [];
+  if (allow.length && !allow.some((kw) => kw && text.includes(kw))) {
+    return false;
+  }
+  return true;
+}
+
+function filterTweetForAccount(tweet, accountObj, allowedTypes, includeReposts, includeQuotes) {
+  if (!tweet) return null;
+  if (tweet.isRepost && !includeReposts) return null;
+  if (!matchesKeywordFilters(tweet, accountObj)) return null;
+  const media = (tweet.media || []).filter((m) => {
+    if (!allowedTypes.has(m.type)) return false;
+    if (m.isQuoteMedia && !includeQuotes) return false;
+    return true;
+  });
+  if (!media.length) return null;
+  return { ...tweet, media };
+}
 
 function parseMediaTypes(raw) {
   const valid = new Set(['photo', 'video', 'gif']);
@@ -172,8 +212,8 @@ export async function processRetryQueue(
 
   const sendAsDocument = await getEffectiveSendAsDocument(db, env);
   const language = await getEffectiveLanguage(db, env);
+  const includeAltText = parseBoolEnv(env.INCLUDE_ALT_TEXT, false);
   const allowedTypes = parseMediaTypes(env.MEDIA_TYPES);
-  const baseUrls = getFxBaseUrls(env);
   const wrappedFetch = budget ? budget.wrapFetch(fetchImpl) : fetchImpl;
 
   let processed = 0;
@@ -190,9 +230,22 @@ export async function processRetryQueue(
       continue;
     }
 
-    const recipients = await getRecipientsForAccount(db, env, item.accountKey || tweet.username);
+    const accKey = item.accountKey || tweet.username;
+    const accountRow = await resolveAccountRow(db, accKey);
+    const sensitiveMode = await getEffectiveSensitiveMode(db, env, accountRow);
+    const recipients = await getRecipientsForAccount(db, env, accKey);
     const pendingByChat = await getPendingMediaByChat(db, tweet, recipients, { mode: 'backfill' });
     if (!Object.keys(pendingByChat).length) {
+      await deleteRetryItem(db, item.tweetId);
+      continue;
+    }
+
+    if (sensitiveMode === 'skip' && tweet.isSensitive) {
+      for (const cid of Object.keys(pendingByChat)) {
+        for (const m of pendingByChat[cid]) {
+          await markMedia(db, accKey, tweet.tweetId, m.mediaId, 'skipped_nsfw', cid);
+        }
+      }
       await deleteRetryItem(db, item.tweetId);
       continue;
     }
@@ -204,16 +257,18 @@ export async function processRetryQueue(
         fetchImpl: wrappedFetch,
         sendAsDocument,
         language,
+        sensitiveMode,
+        includeAltText,
         sendDelayMs,
         lastSendRef,
         refreshTweetFn: () =>
-          fetchSingleStatus(tweet.username || item.accountKey, tweet.tweetId, {
-            baseUrls,
+          fetchSingleTweetWithFallback(tweet.username || accKey, tweet.tweetId, db, env, {
             allowedTypes,
+            includeQuoteMedia: parseBoolEnv(env.INCLUDE_QUOTE_MEDIA, false),
             fetchImpl: wrappedFetch,
           }),
       });
-      await handleDeliveryOutcome(db, env, tweet.username || item.accountKey, tweet, res, {
+      await handleDeliveryOutcome(db, env, accKey, tweet, res, {
         dryRun: false,
         logger,
         fetchImpl,
@@ -265,15 +320,27 @@ export async function processBackfillJob(
     lastSendRef = { at: 0 },
   } = {}
 ) {
-  const allowedTypes = parseMediaTypes(env.MEDIA_TYPES);
-  const includeReposts = String(env.INCLUDE_REPOSTS || 'false').toLowerCase() === 'true';
+  const accountKey = job.account_key || normUser(job.username);
+  const accountRow = await resolveAccountRow(db, accountKey);
+  const allowedTypes = parseMediaTypes(accountRow?.mediaTypesOverride || env.MEDIA_TYPES);
+  const includeReposts =
+    accountRow?.includeReposts !== null && accountRow?.includeReposts !== undefined
+      ? accountRow.includeReposts
+      : parseBoolEnv(env.INCLUDE_REPOSTS, false);
+  const includeQuotes =
+    accountRow?.includeQuotes !== null && accountRow?.includeQuotes !== undefined
+      ? accountRow.includeQuotes
+      : parseBoolEnv(env.INCLUDE_QUOTE_MEDIA, false);
+  const includeAltText = parseBoolEnv(env.INCLUDE_ALT_TEXT, false);
   const sendAsDocument = await getEffectiveSendAsDocument(db, env);
   const language = await getEffectiveLanguage(db, env);
-  const recipients = await getRecipientsForAccount(db, env, job.account_key || job.username);
-  const baseUrls = getFxBaseUrls(env);
+  const sensitiveMode = await getEffectiveSensitiveMode(db, env, accountRow);
+  const recipients = await getRecipientsForAccount(db, env, accountKey);
   const wrappedFetch = budget ? budget.wrapFetch(fetchImpl) : fetchImpl;
 
-  const username = job.username;
+  const username = accountRow?.username && accountRow.username.toLowerCase() !== accountKey
+    ? accountRow.username
+    : job.username || accountRow?.username;
   const requested = Math.max(1, Number(job.requested_count ?? job.requestedCount) || 2);
   let deliveredCount = Math.max(0, Number(job.delivered_count ?? job.deliveredCount) || 0);
   let cursor = job.cursor || null;
@@ -320,26 +387,47 @@ export async function processBackfillJob(
     return { username, deliveredTweets: 0, fetched: 0, status: 'done', remaining: 0 };
   }
 
-  const pageRes = await fetchUserMediaWithCursor(username, {
-    baseUrls,
-    includeReposts,
-    maxPages: 1,
-    startCursor: cursor,
-    allowedTypes,
-    fetchImpl: wrappedFetch,
-  });
+  const pageRes = await fetchTimelineWithFallback(
+    { accountKey, username, xUserId: accountRow?.xUserId || null },
+    db,
+    env,
+    {
+      includeReposts,
+      includeQuoteMedia: includeQuotes,
+      maxPages: 1,
+      startCursor: cursor,
+      allowedTypes,
+      fetchImpl: wrappedFetch,
+      dryRun,
+      seenCheckFn: (tid) => isMediaSeen(db, tid, '0'),
+    }
+  );
 
-  const picked = [];
-  for (const t of pageRes.tweets) {
+  // Backfill cursor fix (#2): count ALL pending tweets on this page before advancing nextCursor.
+  const allPending = [];
+  for (const rawTweet of pageRes.tweets) {
+    const t = filterTweetForAccount(rawTweet, accountRow, allowedTypes, includeReposts, includeQuotes);
+    if (!t) continue;
     const pendingByChat = await getPendingMediaByChat(db, t, recipients, {
       mode: 'backfill',
       includeBaseline,
     });
-    if (Object.keys(pendingByChat).length) {
-      picked.push([t, pendingByChat]);
+    if (!Object.keys(pendingByChat).length) continue;
+
+    if (sensitiveMode === 'skip' && t.isSensitive) {
+      if (!dryRun) {
+        for (const cid of Object.keys(pendingByChat)) {
+          for (const m of pendingByChat[cid]) {
+            await markMedia(db, accountKey, t.tweetId, m.mediaId, 'skipped_nsfw', cid);
+          }
+        }
+      }
+      continue;
     }
-    if (picked.length >= batchLimit) break;
+    allPending.push([t, pendingByChat]);
   }
+  const picked = allPending.slice(0, batchLimit);
+  const remainingPendingOnPage = Math.max(0, allPending.length - picked.length);
 
   let deliveredTweets = 0;
   let stoppedEarly = false;
@@ -355,16 +443,19 @@ export async function processBackfillJob(
       fetchImpl: wrappedFetch,
       sendAsDocument,
       language,
+      sensitiveMode,
+      includeAltText,
       sendDelayMs,
       lastSendRef,
       refreshTweetFn: () =>
-        fetchSingleStatus(username, tweet.tweetId, {
-          baseUrls,
+        fetchSingleTweetWithFallback(username, tweet.tweetId, db, env, {
           allowedTypes,
+          includeQuoteMedia: includeQuotes,
           fetchImpl: wrappedFetch,
+          dryRun,
         }),
     });
-    const outcome = await handleDeliveryOutcome(db, env, username, tweet, res, {
+    const outcome = await handleDeliveryOutcome(db, env, accountKey, tweet, res, {
       dryRun,
       logger,
       fetchImpl,
@@ -373,7 +464,7 @@ export async function processBackfillJob(
       deliveredTweets++;
       deliveredCount++;
       if (!dryRun && outcome.deliveredMediaCount > 0) {
-        await recordAccountSuccess(db, username, { incrementSent: outcome.deliveredMediaCount });
+        await recordAccountSuccess(db, accountKey, { incrementSent: outcome.deliveredMediaCount, canonicalUsername: username });
       }
     }
     if (res.authError) {
@@ -388,8 +479,10 @@ export async function processBackfillJob(
     }
   }
 
-  const nextCursor = stoppedEarly ? cursor : pageRes.nextCursor;
-  const done = deliveredCount >= requested || (!stoppedEarly && !pageRes.nextCursor);
+  // Only advance cursor to the next page when every pending item on the current page is done!
+  const nextCursor = !stoppedEarly && remainingPendingOnPage === 0 ? pageRes.nextCursor : cursor;
+  const done =
+    deliveredCount >= requested || (!stoppedEarly && remainingPendingOnPage === 0 && !pageRes.nextCursor);
   const nextStatus = done ? 'done' : 'running';
 
   if (!dryRun) {
@@ -412,13 +505,15 @@ export async function processBackfillJob(
     deliveredCount,
     requestedCount: requested,
     remaining: Math.max(0, requested - deliveredCount),
+    remainingPendingOnPage,
     status: nextStatus,
-    hasMore: Boolean(nextCursor) && !done,
+    hasMore: Boolean(nextCursor || remainingPendingOnPage > 0) && !done,
+    provider: pageRes.provider || 'fxtwitter',
   };
 }
 
 export async function pollAccount(
-  username,
+  accountOrUsername,
   db,
   env,
   {
@@ -431,47 +526,86 @@ export async function pollAccount(
     lastSendRef = { at: 0 },
   } = {}
 ) {
-  const allowedTypes = parseMediaTypes(env.MEDIA_TYPES);
-  const includeReposts = String(env.INCLUDE_REPOSTS || 'false').toLowerCase() === 'true';
+  const inputObj = typeof accountOrUsername === 'object' && accountOrUsername !== null ? accountOrUsername : null;
+  const lookupName = inputObj ? inputObj.accountKey || inputObj.username : accountOrUsername;
+  const accountRow = await resolveAccountRow(db, lookupName);
+  const accountKey = accountRow?.accountKey || normUser(inputObj?.accountKey || lookupName);
+  const username = accountRow?.username || inputObj?.username || String(lookupName || '').trim().replace(/^@+/, '');
+  const xUserId = accountRow?.xUserId || inputObj?.xUserId || null;
+
+  const allowedTypes = parseMediaTypes(accountRow?.mediaTypesOverride || env.MEDIA_TYPES);
+  const includeReposts =
+    accountRow?.includeReposts !== null && accountRow?.includeReposts !== undefined
+      ? accountRow.includeReposts
+      : parseBoolEnv(env.INCLUDE_REPOSTS, false);
+  const includeQuotes =
+    accountRow?.includeQuotes !== null && accountRow?.includeQuotes !== undefined
+      ? accountRow.includeQuotes
+      : parseBoolEnv(env.INCLUDE_QUOTE_MEDIA, false);
+  const includeAltText = parseBoolEnv(env.INCLUDE_ALT_TEXT, false);
   const sendAsDocument = await getEffectiveSendAsDocument(db, env);
   const language = await getEffectiveLanguage(db, env);
-  const recipients = await getRecipientsForAccount(db, env, username);
+  const sensitiveMode = await getEffectiveSensitiveMode(db, env, accountRow);
+  const recipients = await getRecipientsForAccount(db, env, accountKey);
   const noRecipients = recipients.length === 0;
   const maxPages = Math.max(1, Number(env.MAX_PAGES_PER_POLL) || 1);
   const maxTweets = Math.max(1, Number(env.MAX_TWEETS_PER_RUN) || 5);
-  const baseUrls = getFxBaseUrls(env);
   const wrappedFetch = budget ? budget.wrapFetch(fetchImpl) : fetchImpl;
 
-  const isNew = !(await hasAccount(db, username));
-  const lastId = await getLastTweetId(db, username);
+  const isNew = !(await hasAccount(db, accountKey));
+  const lastId = await getLastTweetId(db, accountKey);
 
-  const pageRes = await fetchUserMediaWithCursor(username, {
-    baseUrls,
-    includeReposts,
-    maxPages: backfill > 0 ? Math.max(maxPages, 2) : maxPages,
-    stopBeforeId: backfill > 0 || isNew ? null : lastId,
-    autoExpandPages: backfill === 0 && !isNew,
-    allowedTypes,
-    fetchImpl: wrappedFetch,
-  });
-  const tweets = pageRes.tweets;
-
-  if (!dryRun) {
-    await recordCircuitSuccess(db, 'fx');
-  }
-
-  if (!tweets.length) {
-    if (!dryRun && !isNew) {
-      await recordAccountSuccess(db, username, {});
+  // Early skip when account has 0 active recipients (#5): avoid wasting subrequests and NEVER advance last_tweet_id!
+  if (!isNew && backfill === 0 && noRecipients) {
+    if (!dryRun) {
+      await touchAccountChecked(db, accountKey);
     }
     return {
       username,
+      accountKey,
+      fetched: 0,
+      deliveredTweets: 0,
+      failedTweets: 0,
+      baseline: false,
+      deferred: false,
+      noRecipients: true,
+      skipped: 'no_recipients',
+    };
+  }
+
+  const pageRes = await fetchTimelineWithFallback(
+    { accountKey, username, xUserId },
+    db,
+    env,
+    {
+      includeReposts,
+      includeQuoteMedia: includeQuotes,
+      maxPages: backfill > 0 ? Math.max(maxPages, 2) : maxPages,
+      stopBeforeId: backfill > 0 || isNew ? null : lastId,
+      autoExpandPages: backfill === 0 && !isNew,
+      allowedTypes,
+      fetchImpl: wrappedFetch,
+      dryRun,
+      seenCheckFn: (tid) => isMediaSeen(db, tid, '0'),
+    }
+  );
+  const tweets = pageRes.tweets;
+  const providerUsed = pageRes.provider || 'fxtwitter';
+
+  if (!tweets.length) {
+    if (!dryRun && !isNew) {
+      await recordAccountSuccess(db, accountKey, {});
+    }
+    return {
+      username,
+      accountKey,
       fetched: 0,
       deliveredTweets: 0,
       failedTweets: 0,
       baseline: false,
       deferred: false,
       noRecipients,
+      provider: providerUsed,
     };
   }
 
@@ -485,9 +619,9 @@ export async function pollAccount(
   if (isNew && backfill === 0) {
     const mediaKeys = tweets.flatMap((t) => t.media.map((m) => [t.tweetId, m.mediaId]));
     if (!dryRun) {
-      await markBaseline(db, username, baselineBookmark, mediaKeys);
+      await markBaseline(db, accountKey, baselineBookmark, mediaKeys);
       if (authorMeta.xUserId || authorMeta.canonicalUsername) {
-        await recordAccountSuccess(db, username, {
+        await recordAccountSuccess(db, accountKey, {
           lastTweetId: baselineBookmark,
           xUserId: authorMeta.xUserId,
           canonicalUsername: authorMeta.canonicalUsername,
@@ -495,28 +629,43 @@ export async function pollAccount(
       }
     }
     return {
-      username,
+      username: authorMeta.canonicalUsername || username,
+      accountKey,
       fetched: tweets.length,
       deliveredTweets: 0,
       failedTweets: 0,
       baseline: true,
       deferred: false,
       noRecipients,
+      provider: providerUsed,
     };
   }
 
   if (backfill > 0) {
     if (isNew && !dryRun) {
-      await recordAccountSuccess(db, username, {
+      await recordAccountSuccess(db, accountKey, {
         lastTweetId: baselineBookmark,
         xUserId: authorMeta.xUserId,
         canonicalUsername: authorMeta.canonicalUsername,
       });
     }
     const picked = [];
-    for (const t of tweets) {
+    for (const rawTweet of tweets) {
+      const t = filterTweetForAccount(rawTweet, accountRow, allowedTypes, includeReposts, includeQuotes);
+      if (!t) continue;
       const pendingByChat = await getPendingMediaByChat(db, t, recipients, { mode: 'backfill' });
-      if (Object.keys(pendingByChat).length) picked.push([t, pendingByChat]);
+      if (!Object.keys(pendingByChat).length) continue;
+      if (sensitiveMode === 'skip' && t.isSensitive) {
+        if (!dryRun) {
+          for (const cid of Object.keys(pendingByChat)) {
+            for (const m of pendingByChat[cid]) {
+              await markMedia(db, accountKey, t.tweetId, m.mediaId, 'skipped_nsfw', cid);
+            }
+          }
+        }
+        continue;
+      }
+      picked.push([t, pendingByChat]);
       if (picked.length >= backfill) break;
     }
     picked.reverse();
@@ -530,16 +679,19 @@ export async function pollAccount(
         fetchImpl: wrappedFetch,
         sendAsDocument,
         language,
+        sensitiveMode,
+        includeAltText,
         sendDelayMs,
         lastSendRef,
         refreshTweetFn: () =>
-          fetchSingleStatus(username, tweet.tweetId, {
-            baseUrls,
+          fetchSingleTweetWithFallback(username, tweet.tweetId, db, env, {
             allowedTypes,
+            includeQuoteMedia: includeQuotes,
             fetchImpl: wrappedFetch,
+            dryRun,
           }),
       });
-      const outcome = await handleDeliveryOutcome(db, env, username, tweet, res, {
+      const outcome = await handleDeliveryOutcome(db, env, accountKey, tweet, res, {
         dryRun,
         logger,
         fetchImpl,
@@ -547,7 +699,7 @@ export async function pollAccount(
       if (Object.keys(res.delivered).length) {
         deliveredTweets++;
         if (!dryRun && outcome.deliveredMediaCount > 0) {
-          await recordAccountSuccess(db, username, { incrementSent: outcome.deliveredMediaCount });
+          await recordAccountSuccess(db, accountKey, { incrementSent: outcome.deliveredMediaCount });
         }
       }
       if (res.failed.length) failedTweets++;
@@ -555,20 +707,34 @@ export async function pollAccount(
     }
     return {
       username,
+      accountKey,
       fetched: tweets.length,
       deliveredTweets,
       failedTweets,
       baseline: false,
       deferred: false,
       noRecipients,
+      provider: providerUsed,
     };
   }
 
   const candidates = [];
-  for (const t of tweets) {
+  for (const rawTweet of tweets) {
+    const t = filterTweetForAccount(rawTweet, accountRow, allowedTypes, includeReposts, includeQuotes);
+    if (!t) continue;
     const pendingByChat = await getPendingMediaByChat(db, t, recipients, { mode: 'poll' });
     if (!Object.keys(pendingByChat).length) continue;
     if (t.isRepost || isNewerId(t.tweetId, lastId)) {
+      if (sensitiveMode === 'skip' && t.isSensitive) {
+        if (!dryRun) {
+          for (const cid of Object.keys(pendingByChat)) {
+            for (const m of pendingByChat[cid]) {
+              await markMedia(db, accountKey, t.tweetId, m.mediaId, 'skipped_nsfw', cid);
+            }
+          }
+        }
+        continue;
+      }
       candidates.push([t, pendingByChat]);
     }
   }
@@ -594,13 +760,16 @@ export async function pollAccount(
         fetchImpl: wrappedFetch,
         sendAsDocument,
         language,
+        sensitiveMode,
+        includeAltText,
         sendDelayMs,
         lastSendRef,
         refreshTweetFn: () =>
-          fetchSingleStatus(username, tweet.tweetId, {
-            baseUrls,
+          fetchSingleTweetWithFallback(username, tweet.tweetId, db, env, {
             allowedTypes,
+            includeQuoteMedia: includeQuotes,
             fetchImpl: wrappedFetch,
+            dryRun,
           }),
       });
     } catch (err) {
@@ -611,7 +780,7 @@ export async function pollAccount(
       throw err;
     }
 
-    const outcome = await handleDeliveryOutcome(db, env, username, tweet, res, {
+    const outcome = await handleDeliveryOutcome(db, env, accountKey, tweet, res, {
       dryRun,
       logger,
       fetchImpl,
@@ -619,7 +788,7 @@ export async function pollAccount(
     if (Object.keys(res.delivered).length) {
       deliveredTweets++;
       if (!dryRun && outcome.deliveredMediaCount > 0) {
-        await recordAccountSuccess(db, username, { incrementSent: outcome.deliveredMediaCount });
+        await recordAccountSuccess(db, accountKey, { incrementSent: outcome.deliveredMediaCount, canonicalUsername: username });
       }
     }
     if (res.failed.length) {
@@ -635,7 +804,6 @@ export async function pollAccount(
       deferred = true;
       break;
     }
-    // Failed tweets are safely persisted in retry_queue/dead_letter so we do NOT head-of-line block newer posts.
     if (!tweet.isRepost) {
       highestCompleted = newerId(highestCompleted, tweet.tweetId);
     }
@@ -643,7 +811,7 @@ export async function pollAccount(
 
   const nextBookmark = deferred ? highestCompleted : newerId(highestCompleted, newestNonRepost);
   if (!dryRun) {
-    await recordAccountSuccess(db, username, {
+    await recordAccountSuccess(db, accountKey, {
       lastTweetId: nextBookmark,
       xUserId: authorMeta.xUserId,
       canonicalUsername: authorMeta.canonicalUsername,
@@ -651,7 +819,8 @@ export async function pollAccount(
   }
 
   return {
-    username,
+    username: authorMeta.canonicalUsername || username,
+    accountKey,
     fetched: tweets.length,
     deliveredTweets,
     failedTweets,
@@ -659,6 +828,7 @@ export async function pollAccount(
     deferred,
     noRecipients,
     rateLimited,
+    provider: providerUsed,
     authError: authError ? redactSecrets(authError.message, env) : null,
   };
 }
@@ -710,12 +880,12 @@ export async function runPoll(
   };
 
   try {
-    const circuit = await getCircuitState(db, 'fx');
-    if (circuit.state === 'open') {
-      logger.log('WARN', 'circuit', `FxTwitter circuit open until ${circuit.openUntil}`, {
+    const providerHealth = await areAllTimelineProvidersOpen(db, env);
+    if (providerHealth.allOpen) {
+      logger.log('WARN', 'circuit', `All timeline providers open until ${providerHealth.openUntil}`, {
         errorCode: ErrorCodes.CIRCUIT_OPEN,
       });
-      return { skipped: 'circuit_open', runId, openUntil: circuit.openUntil, results: [] };
+      return { skipped: 'circuit_open', runId, openUntil: providerHealth.openUntil, results: [] };
     }
 
     // 1) Process due retry_queue items first
@@ -734,20 +904,22 @@ export async function runPoll(
       }
     }
 
-    // 2) Poll active accounts
+    // 2) Poll active accounts in LRU Round-Robin order (#4)
     const accounts = await getPollableAccounts(db, env);
     summary.accountsTotal = accounts.length;
     const results = [];
 
-    for (const username of accounts) {
+    for (const acc of accounts) {
+      const accKey = typeof acc === 'object' ? acc.accountKey : normUser(acc);
+      const accName = typeof acc === 'object' ? acc.username : String(acc);
       if (!budget.canSpend(3)) {
         summary.deferred++;
-        results.push({ username, deferred: true, reason: ErrorCodes.SUBREQUEST_BUDGET_EXCEEDED });
+        results.push({ username: accName, accountKey: accKey, deferred: true, reason: ErrorCodes.SUBREQUEST_BUDGET_EXCEEDED });
         break;
       }
 
       try {
-        const r = await pollAccount(username, db, env, {
+        const r = await pollAccount(acc, db, env, {
           dryRun,
           backfill,
           fetchImpl,
@@ -765,30 +937,18 @@ export async function runPoll(
       } catch (err) {
         const errorCode = err?.errorCode || 'POLL_ERROR';
         const safeMsg = redactSecrets(err.message || err, env).slice(0, 300);
-        summary.failedAccounts.push(normUser(username));
-        results.push({ username, error: safeMsg, errorCode });
+        summary.failedAccounts.push(accKey);
+        results.push({ username: accName, accountKey: accKey, error: safeMsg, errorCode });
 
         if (!err?.isBudgetExceeded && !dryRun) {
           await logger.recordError({
             component: 'fx',
-            accountKey: username,
+            accountKey: accKey,
             errorCode,
             reason: safeMsg,
           });
 
-          if (
-            errorCode === ErrorCodes.FX_5XX ||
-            errorCode === ErrorCodes.FX_429_RATE_LIMIT ||
-            errorCode === ErrorCodes.FX_TIMEOUT ||
-            errorCode === ErrorCodes.FX_NETWORK
-          ) {
-            await recordCircuitFailure(db, 'fx', {
-              threshold: Math.max(2, Number(env.CIRCUIT_THRESHOLD) || 3),
-              cooldownSeconds: Math.max(60, Number(env.CIRCUIT_COOLDOWN_SECONDS) || 600),
-            });
-          }
-
-          const failState = await recordAccountFailure(db, username, {
+          const failState = await recordAccountFailure(db, accKey, {
             errorCode,
             errorMessage: safeMsg,
             is404: errorCode === ErrorCodes.FX_404_NOT_FOUND || err?.status === 404,
@@ -798,8 +958,8 @@ export async function runPoll(
 
           if (failState.transitionedToBlocked) {
             await sendAdminAlert(db, env, {
-              alertKey: `account_blocked:${normUser(username)}`,
-              title: `Account @${username} requires attention (${failState.status})`,
+              alertKey: `account_blocked:${accKey}`,
+              title: `Account @${accName} requires attention (${failState.status})`,
               detail: `Error: ${errorCode}\nConsecutive errors: ${failState.consecutiveErrors} (404s: ${failState.consecutive404})\nNext retry: ${failState.nextPollAt || 'paused'}\nReason: ${safeMsg}`,
               fetchImpl,
             });
@@ -843,7 +1003,7 @@ export async function runPoll(
     }
 
     if (!dryRun) {
-      await pruneSentMedia(db);
+      await runPeriodicMaintenance(db, { intervalMinutes: 120 });
     }
 
     return { skipped: null, runId, results, backfillResults, subrequestsUsed: budget.used };
@@ -867,9 +1027,13 @@ export async function runPoll(
 export default {
   async scheduled(_event, env, ctx) {
     ctx.waitUntil(
-      runPoll(env, { source: 'cron' }).then((outcome) => {
-        console.log('Cron poll completed:', redactSecrets(JSON.stringify(outcome), env));
-      })
+      runPoll(env, { source: 'cron' })
+        .then((outcome) => {
+          console.log('Cron poll completed:', redactSecrets(JSON.stringify(outcome), env));
+        })
+        .catch((err) => {
+          console.error('Cron poll failed:', redactSecrets(err?.message || err, env));
+        })
     );
   },
 
@@ -918,17 +1082,23 @@ export default {
 
     if (url.pathname === '/status') {
       const db = await initStorage(env);
+      const providers = await getAllProviderStates(db, env);
       return Response.json({
         ok: true,
         storage: 'd1',
         targetAccounts: await getEffectiveAccounts(db, env),
         recipientChats: await getEffectiveRecipients(db, env),
         recipientDetails: await listRecipientChats(db, env, { includeDisabled: true }),
+        maxRecipients: getMaxRecipients(env),
         sendAsDocument: await getEffectiveSendAsDocument(db, env),
+        sensitiveMode: await getEffectiveSensitiveMode(db, env),
+        includeQuoteMedia: parseBoolEnv(env.INCLUDE_QUOTE_MEDIA, false),
+        includeAltText: parseBoolEnv(env.INCLUDE_ALT_TEXT, false),
         language: await getEffectiveLanguage(db, env),
         accounts: await listAccountsMap(db),
         trackedMediaCount: await getTrackedMediaCount(db),
         circuitBreaker: await getCircuitState(db, 'fx'),
+        providers,
         retryQueueCount: await getRetryQueueCount(db),
         deadLetterCount: await getDeadLetterCount(db),
         activeBackfillJobs: (await getActiveBackfillJobs(db, 10)).length,
@@ -947,7 +1117,8 @@ export default {
 
     if (url.pathname === '/export') {
       const db = await initStorage(env);
-      const backup = await exportBackup(db, env);
+      const full = url.searchParams.get('full') === '1';
+      const backup = await exportBackup(db, env, { full });
       return new Response(JSON.stringify(backup, null, 2), {
         status: 200,
         headers: {
@@ -961,19 +1132,50 @@ export default {
       if (request.method !== 'POST') {
         return Response.json({ ok: false, error: 'Method Not Allowed. Use POST.' }, { status: 405 });
       }
+      const declaredLen = Number(request.headers.get('Content-Length') || 0);
+      if (declaredLen > MAX_RESTORE_BODY_BYTES) {
+        return Response.json({ ok: false, error: 'Backup payload exceeds 10 MB limit' }, { status: 413 });
+      }
+      let rawText;
+      try {
+        rawText = await request.text();
+      } catch {
+        return Response.json({ ok: false, error: 'Unable to read request body' }, { status: 400 });
+      }
+      if (new TextEncoder().encode(rawText).byteLength > MAX_RESTORE_BODY_BYTES) {
+        return Response.json({ ok: false, error: 'Backup payload exceeds 10 MB limit' }, { status: 413 });
+      }
       let payload;
       try {
-        payload = await request.json();
+        payload = JSON.parse(rawText);
       } catch {
         return Response.json({ ok: false, error: 'Invalid JSON body' }, { status: 400 });
       }
       const dryRun = url.searchParams.get('dry_run') === '1';
+      const db = await initStorage(env);
+      if (dryRun) {
+        try {
+          const result = await restoreBackup(db, payload, { dryRun: true });
+          return Response.json(result);
+        } catch (err) {
+          return Response.json({ ok: false, error: redactSecrets(err.message, env) }, { status: 400 });
+        }
+      }
+      const runId = makeRunId('restore');
+      const locked = await acquirePollLock(db, 'poll', runId, 'restore', 90);
+      if (!locked) {
+        return Response.json(
+          { ok: false, error: 'Another poll or restore operation is currently running' },
+          { status: 409 }
+        );
+      }
       try {
-        const db = await initStorage(env);
-        const result = await restoreBackup(db, payload, { dryRun });
+        const result = await restoreBackup(db, payload, { dryRun: false });
         return Response.json(result);
       } catch (err) {
         return Response.json({ ok: false, error: redactSecrets(err.message, env) }, { status: 400 });
+      } finally {
+        await releasePollLock(db, 'poll', runId);
       }
     }
 

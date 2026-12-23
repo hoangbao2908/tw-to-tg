@@ -6,10 +6,11 @@
 
 ## Highlights
 
-`tw-to-tg` (`v0.8.0`) is built to make archiving X (Twitter) media into Telegram effortless, reliable, secure, and free to run 24/7:
+`tw-to-tg` (`v0.9.0`) is built to make archiving X (Twitter) media into Telegram effortless, reliable, secure, and free to run 24/7:
 
 - **Zero-Auth & Zero-Cookie:** No paid X API keys, no burner accounts, and no session cookies at risk of suspension.
-- **Full Media Support & Hardening:** Archives **original-quality photos (`?name=orig`), mixed photo+video albums (`sendMediaGroup` with per-item fallback), MP4 videos, and GIFs (`sendAnimation`)** — plus optional **`/doc on`** (`SEND_AS_DOCUMENT=true`) to keep uncompressed original files with real extension detection and magic-bytes validation.
+- **Full Media Support & Hardening:** Archives **original-quality photos (`?name=orig`), mixed photo+video albums (`sendMediaGroup` with per-item fallback), MP4 videos up to 40 MB via zero-buffer Streaming Multipart (`FixedLengthStream`, configurable up to 45 MB), and GIFs (`sendAnimation`)** — plus signed **`⬇️ Download MP4` / `⬇️ Download HD` (`GET /dl`)** buttons for oversized videos, and optional **`/doc on`** (`SEND_AS_DOCUMENT=true`) for uncompressed photos.
+- **Adjustable Polling & CF Free Tier Calculator:** Control Global or per-account Fixed intervals right from Telegram (**`/poll`**, `/poll set`, `/poll @user fixed|global`, `/poll budget`, `/poll stats`) with **auto-staggering**, **Zero-Write Idle Tick Fast Path**, and live Free Tier quota estimation.
 - **Resilient Fetching & Multi-Provider Zero-Auth Fallbacks:** Splits fetching into **Pipeline A (Timeline Discovery: `FxTwitter` → optional `FXEMBED_MIRROR_URLS` → built-in `X Syndication Timeline` → optional `RSS_FALLBACK_URL_TEMPLATES`)** and **Pipeline B (Single-Tweet Hydration: `FxTwitter` → built-in `api.vxtwitter.com` → built-in `cdn.syndication.twimg.com`)**, with **per-provider Circuit Breakers**, Exponential Backoff + Jitter, `Cache-Control: no-cache`, and `id:{x_user_id}` rename recovery.
 - **On-Demand & Smart Filtering:** Archive individual posts with **`/grab <url>`** (or paste an X link in private chat), control NSFW spoiler/skip via **`/sensitive [@user] [off|on|skip|inherit]`**, route into **Telegram Forum Topics (`message_thread_id`)**, and configure per-account filters via **`/filter`**.
 - **100% Standalone 24/7 Serverless (Cloudflare Workers + D1):** Runs free on **Cloudflare Workers + Cloudflare D1** (`5M reads/day`, `100k writes/day`), with atomic poll locks and JSON backup/restore.
@@ -99,10 +100,16 @@ npx wrangler d1 create tw-to-tg-db
 1. The `wrangler d1 create` command prints a `database_id` (a UUID like `93706d02-...`).
 2. Open `cloudflare_worker/wrangler.toml` (git-ignored) and paste that `database_id` under `[[d1_databases]]` (`binding = "STATE_DB"`).
 
-### Step 2: Apply D1 database migrations
+### Step 2: Apply D1 database schema
+
+Choose **one** method (do **not** mix both on the same database):
 
 ```powershell
+# Method A (Recommended for CLI & upgrades): apply versioned migrations in order
 npx wrangler d1 migrations apply STATE_DB --remote
+
+# Method B (Fresh install with a single file, or paste schema.sql into Cloudflare D1 Console)
+npx wrangler d1 execute STATE_DB --remote --file=schema.sql
 ```
 
 ### Step 3: Set required Cloudflare Secrets
@@ -162,6 +169,14 @@ Invoke-RestMethod "https://<your-worker>.<subdomain>.workers.dev/status" -Header
 | `MAX_RECIPIENTS` | `"10"` | Maximum recipient chats/topics (1–25) |
 | `INCLUDE_QUOTE_MEDIA` | `"false"` | Also extract media attached to quoted tweets |
 | `INCLUDE_ALT_TEXT` | `"false"` | Include concise image `ALT` text inside captions |
+| `CRON_TICK_MINUTES` | `"5"` | Matches `crons = ["*/5 * * * *"]` (set `"1"` if using `*/1 * * * *`) |
+| `GLOBAL_POLL_INTERVAL_SEC` | `"300"` | Default Global polling interval (60–86400s, adjustable via `/poll set`) |
+| `VIDEO_UPLOAD_MODE` | `"best"` | Video strategy: `best` (stream up to 40 MB), `eco` (prefer <= 19 MB URL first), or `off` |
+| `MAX_VIDEO_UPLOAD_MB` | `"40"` | Streaming upload cap (20–45 MB; `api.telegram.org` hard cap is 50 MB) |
+| `MAX_LARGE_VIDEO_UPLOADS_PER_RUN` | `"1"` | Max 19–45 MB videos streamed per cron run (1–2; extra videos defer safely) |
+| `DOWNLOAD_LINK_TTL_DAYS` | `"7"` | Signed `/dl` download link lifetime (1–30 days) |
+| `WORKER_PUBLIC_URL` | `""` | Optional override; auto-saved when running `POST /setup-webhook` |
+| `TELEGRAM_API_BASE_URL` | `""` | Optional self-hosted Telegram Bot API server base URL (empty = `api.telegram.org`) |
 
 ---
 
@@ -181,6 +196,8 @@ Open a **direct private chat with your bot** (only User IDs listed in `ADMIN_USE
 | `/addchat <chat_id> [thread_id] [topic_name]` | Verify bot access via `getChat` and add a recipient chat, channel, or Forum Topic |
 | `/removechat <chat_id>` | Remove a recipient chat, channel, or topic target |
 | `/grab <x_status_url>` | Archive a single X post immediately (or paste an X status URL in private chat) |
+| `/poll [set <iv>\|@user fixed <iv>\|@user global\|budget\|stats]` | Configure Global/Fixed polling intervals, simulate CF Free Tier budget, and inspect poll stats |
+| `/video [mode best\|eco\|off\|max 20-45]` | Configure 3-tier video streaming upload & inspect `/dl` download button status |
 | `/sensitive [@user] [off\|on\|skip\|inherit]` | Toggle NSFW spoiler blur / skip globally or per account (default: `off`) |
 | `/filter @user [media\|reposts\|quotes\|allow\|block\|reset]` | Configure per-account media & keyword filters |
 | `/providers` | Inspect health/circuit breaker state of all zero-auth fallback providers |
@@ -207,6 +224,7 @@ All protected endpoints use **fail-closed authentication**: if `TRIGGER_KEY` is 
 | Method & Path | Auth | Purpose |
 |---|---|---|
 | `GET /health` | Public | Health check (`{"ok": true}`) |
+| `GET /dl?t=...&sig=...` | Signed HMAC | Zero-RAM streaming MP4 download proxy (`Content-Disposition: attachment`, `Range` support, strict `video.twimg.com` allowlist) |
 | `GET /status` | Header | D1 state, accounts, recipients, circuit breaker state, retry/DLQ/backfill counts |
 | `GET /logs?type=errors\|runs&account=&code=&limit=20` | Header | Query structured poll runs or error history |
 | `GET /export` | Header | Download D1 state backup JSON (`version: 2`) |
@@ -224,7 +242,8 @@ All protected endpoints use **fail-closed authentication**: if `TRIGGER_KEY` is 
 | Photo `width + height > 10000` or aspect ratio > `20:1` | Preview uses `?name=large`; original `?name=orig` is still sent when `/doc on` (`SEND_AS_DOCUMENT=true`) is enabled. |
 | Telegram rejects photo URL (`> 5 MB` URL-fetch limit) | Automatically downloads binary, checks magic bytes (JPEG/PNG/WEBP/GIF), uploads via `FormData` (`sendPhoto` <= 10 MB → `sendDocument` <= 45 MB → link card). |
 | Mixed album (`sendMediaGroup`) fails | Retries with `?name=large`, then falls back to sending each item individually so healthy media are never lost. |
-| Video `> 19 MB` | Sends thumbnail (or clean text card if thumbnail is missing) + inline **`▶️ Play full video`** button linking straight to the source MP4 (`video.twimg.com`). |
+| Video `19–40 MB` (up to `45 MB`) | Streamed directly to Telegram via zero-buffer `FixedLengthStream` multipart upload (~1–2 MB RAM, <2 ms CPU) with thumbnail & `supports_streaming: true`. Recipients 2..N reuse `file_id`. |
+| Video `> 40 MB` (or `> 100 MB`) | In `best` mode, lazy-probes for a lower variant `<= 40 MB` and attaches **`⬇️ Download HD`**; if all variants exceed the limit, sends a Link Card with **`▶️ Play full video`** + **`⬇️ Download MP4`** (signed `/dl` streaming proxy supporting `Range`). |
 | Media URL expired (`403`/`404`/`410`) | Automatically refreshes the tweet once via `/{user}/status/{tweetId}` and retries delivery. |
 | Telegram HTTP `429` | If `retry_after <= 10s`, waits with jitter and retries; if `> 10s`, stops early and schedules retry in `retry_queue` without timing out the Worker. |
 | Telegram HTTP `403` / `chat not found` | Automatically marks only that recipient chat `disabled` so other chats continue receiving normally. |

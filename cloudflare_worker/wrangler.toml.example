@@ -37,6 +37,17 @@ SENSITIVE_MODE = "off"
 MAX_RECIPIENTS = "10"
 INCLUDE_QUOTE_MEDIA = "false"
 INCLUDE_ALT_TEXT = "false"
+# Polling scheduler (v0.9.0)
+CRON_TICK_MINUTES = "5"
+GLOBAL_POLL_INTERVAL_SEC = "300"
+# Video streaming upload & signed /dl download proxy (v0.9.0)
+VIDEO_UPLOAD_MODE = "best"
+MAX_VIDEO_UPLOAD_MB = "40"
+MAX_LARGE_VIDEO_UPLOADS_PER_RUN = "1"
+DOWNLOAD_LINK_TTL_DAYS = "7"
+WORKER_PUBLIC_URL = ""
+# Optional: self-hosted Telegram Bot API server base URL (empty = api.telegram.org)
+TELEGRAM_API_BASE_URL = ""
 FXTWITTER_BASE_URL = "https://api.fxtwitter.com"
 # Optional: FxTwitter-v2-compatible mirror(s) (NOT api.vxtwitter.com!)
 FXEMBED_MIRROR_URLS = ""

@@ -3,8 +3,9 @@
 Standalone **24/7 free Cloudflare Worker** (ES modules + **Cloudflare D1** + interactive Telegram Bot commands) that monitors X (Twitter) accounts and archives original-quality photos, mixed photo+video albums, MP4 videos, and GIFs to a Telegram Private Channel — **no X API, no login, no cookies**.
 
 ## Highlights
-- Archives **photos (`?name=orig`), mixed albums (`sendMediaGroup` with per-item fallback), MP4 videos, and GIFs**, plus optional uncompressed `SEND_AS_DOCUMENT` (`/doc on`) with extension & magic-bytes validation.
-- Resilient delivery: **per-chat idempotency**, **retry queue + Dead-Letter Queue (DLQ)**, **Subrequest Budget Guard (`40/50`)**, **Exponential Backoff + Jitter**, **Circuit Breaker**, and **multi-upstream failover (`FXTWITTER_BASE_URLS`)**.
+- Archives **photos (`?name=orig`), mixed albums (`sendMediaGroup` with per-item fallback), MP4 videos up to 40 MB via Streaming Multipart (`FixedLengthStream`, configurable up to 45 MB), and GIFs**, plus signed **`⬇️ Download MP4` / `⬇️ Download HD` (`GET /dl`)** buttons for oversized videos and optional uncompressed `SEND_AS_DOCUMENT` (`/doc on`).
+- Adjustable **Polling Scheduler** (`/poll`, Global + Fixed isolated modes, auto-staggering, Zero-Write Idle Tick Fast Path, and CF Free Tier Resource Calculator).
+- Resilient delivery: **per-chat idempotency**, **retry queue + Dead-Letter Queue (DLQ)**, **Subrequest Budget Guard (`40/50`)**, **Exponential Backoff + Jitter**, **per-provider Circuit Breakers**, and multi-provider zero-auth fallback (`FxTwitter` → mirrors → `VxTwitter` / `X Syndication` → optional RSS).
 - Persists state in **Cloudflare D1 Free Tier** (`STATE_DB`, 11 tables) with atomic poll locking and JSON backup/restore.
 - Hardened **fail-closed security**: `TRIGGER_KEY` & `ADMIN_USER_ID` required, `POST` + header-only auth (`?key=` disabled), constant-time comparison, SHA-256 webhook secret, and automatic secret redaction in logs/errors.
 - Account lifecycle & observability: tracks `x_user_id`, detects username renames, states (`active`/`paused`/`error`/`suspended`), resumable backfill (`/backfill @user [1-50]`), structured JSON logs (`/logs`, `GET /logs`), and **Admin Alert Digest** (3 critical events, 6h cooldown).
@@ -25,9 +26,13 @@ npx wrangler d1 create tw-to-tg-db
 ```
 
 1. Open [wrangler.toml](wrangler.toml) (git-ignored) and paste the returned `database_id` under `[[d1_databases]]` (`binding = "STATE_DB"`).
-2. Apply the D1 schema migration:
+2. Initialize the D1 schema (pick **one** method; do **not** mix both on the same database):
    ```powershell
+   # Method A (CLI & upgrades): apply migrations in order
    npx wrangler d1 migrations apply STATE_DB --remote
+
+   # Method B (Fresh install with 1 file, or paste schema.sql into Cloudflare D1 Console)
+   npx wrangler d1 execute STATE_DB --remote --file=schema.sql
    ```
 
 ### 2. Set Required Secrets
@@ -56,12 +61,18 @@ Invoke-RestMethod "https://<your-worker>.<subdomain>.workers.dev/status" -Header
 Send commands directly in a **private chat** with your bot (restricted to `ADMIN_USER_ID`):
 
 - `/list` — show monitored accounts (`🟢` active, `⏸` paused, `⚠️` error, `🚫` suspended), sent counts, channel routing counts, last tweet ID, errors, `/doc`, and `/language`
-- `/route` (aliases: `/channels`, `/filter`, `/listchat`) — open the **Inline Keyboard** menu to choose which X accounts each recipient chat receives (`All` / `Custom` / `Muted`)
+- `/route` (aliases: `/channels`, `/listchat`) — open the **Inline Keyboard** menu to choose which X accounts each recipient chat receives (`All` / `Custom` / `Muted`)
+- `/filter @user [media|reposts|quotes|allow|block|reset]` — configure per-account media & keyword filters
+- `/poll [set <iv>|@user fixed <iv>|@user global|budget|stats]` — adjust Global/Fixed polling intervals, simulate CF Free Tier budget, and view poll stats
+- `/video [mode best|eco|off|max 20-45]` — configure streaming video upload (up to 45 MB) & inspect `/dl` download button status
+- `/grab <x_status_url>` — archive a single X post immediately (or paste an X status URL in private chat)
+- `/sensitive [@user] [off|on|skip|inherit]` — toggle NSFW spoiler blur / skip (default: `off`)
+- `/providers` — show health/circuit breaker state of all zero-auth fallback providers
 - `/add @user1 [user2] [--force]` — validate via FxTwitter (`x_user_id` dedup) and add account(s) to D1
 - `/remove @user1 [user2]` — stop monitoring account(s)
 - `/pause @user` / `/resume @user` — pause or resume polling an account
-- `/account @user` — inspect X User ID, aliases, error counts, subscribed channels, and next retry schedule
-- `/addchat <chat_id>` — verify bot access via `getChat` and add a recipient chat or channel (max 5)
+- `/account @user` — inspect X User ID, aliases, poll mode, error counts, subscribed channels, and next schedule
+- `/addchat <chat_id> [thread_id] [topic_name]` — verify bot access via `getChat` and add a recipient chat, channel, or Forum Topic (max `MAX_RECIPIENTS`, default `10`)
 - `/removechat <chat_id>` — remove a recipient chat or channel
 - `/check [user]` — trigger an immediate poll (protected by D1 poll lock)
 - `/backfill @user [1-50]` — backfill `N` media posts (`N > 5` runs as resumable job across cron runs; also `/backfill status`, `resume`, `cancel`)
@@ -81,6 +92,7 @@ Send commands directly in a **private chat** with your bot (restricted to `ADMIN
 All protected endpoints require `X-Trigger-Key: <TRIGGER_KEY>` or `Authorization: Bearer <TRIGGER_KEY>`. Passing `?key=` in the URL is disabled and returns `400 Bad Request`.
 
 - `GET /health`
+- `GET /dl?t=...&sig=...` (signed HMAC zero-RAM streaming MP4 download proxy with `Range` support)
 - `GET /status`
 - `GET /logs?type=errors|runs&account=&code=&limit=20`
 - `GET /export` — download JSON backup (`version: 2`)

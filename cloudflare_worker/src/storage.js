@@ -1,3 +1,9 @@
+import {
+  DEFAULT_POLL_INTERVAL_SEC,
+  clampPollIntervalSec,
+  computeStaggeredSchedule,
+} from './scheduler.js';
+
 const KV_STATE_KEY = 'state:v1';
 const MAX_SENT_ENTRIES = 50000;
 const EXPORT_DEFAULT_SENT_ENTRIES = 5000;
@@ -34,8 +40,14 @@ export const SCHEMA_STATEMENTS = [
     include_reposts INTEGER,
     include_quotes INTEGER,
     keyword_allow_json TEXT,
-    keyword_block_json TEXT
+    keyword_block_json TEXT,
+    poll_mode TEXT NOT NULL DEFAULT 'global',
+    poll_interval_sec INTEGER,
+    next_scheduled_poll_at TEXT,
+    last_new_tweet_at TEXT
   )`,
+  `CREATE INDEX IF NOT EXISTS idx_accounts_next_sched
+    ON accounts (is_monitored, status, next_scheduled_poll_at)`,
   `CREATE TABLE IF NOT EXISTS recipient_chats (
     chat_id TEXT PRIMARY KEY,
     title TEXT,
@@ -273,6 +285,13 @@ function formatAccountRow(row) {
     includeQuotes: row.include_quotes === null || row.include_quotes === undefined ? null : Number(row.include_quotes) === 1,
     keywordAllow: row.keyword_allow_json ? parseKeywordList(row.keyword_allow_json) : null,
     keywordBlock: row.keyword_block_json ? parseKeywordList(row.keyword_block_json) : null,
+    pollMode: row.poll_mode === 'fixed' ? 'fixed' : row.poll_mode === 'adaptive' ? 'adaptive' : 'global',
+    pollIntervalSec:
+      row.poll_interval_sec !== null && row.poll_interval_sec !== undefined
+        ? Number(row.poll_interval_sec) || null
+        : null,
+    nextScheduledPollAt: row.next_scheduled_poll_at || null,
+    lastNewTweetAt: row.last_new_tweet_at || null,
   };
 }
 
@@ -327,6 +346,10 @@ async function ensureAdditiveColumns(db) {
     ['include_quotes', 'INTEGER'],
     ['keyword_allow_json', 'TEXT'],
     ['keyword_block_json', 'TEXT'],
+    ['poll_mode', "TEXT NOT NULL DEFAULT 'global'"],
+    ['poll_interval_sec', 'INTEGER'],
+    ['next_scheduled_poll_at', 'TEXT'],
+    ['last_new_tweet_at', 'TEXT'],
   ];
   const chatCols = [
     ['thread_id', 'INTEGER'],
@@ -348,6 +371,12 @@ async function ensureAdditiveColumns(db) {
       await db.prepare(`ALTER TABLE recipient_chats ADD COLUMN ${col} ${type}`).run();
     }
   }
+
+  await db
+    .prepare(
+      'CREATE INDEX IF NOT EXISTS idx_accounts_next_sched ON accounts (is_monitored, status, next_scheduled_poll_at)'
+    )
+    .run();
 }
 
 export async function ensureSchema(db) {
@@ -603,21 +632,29 @@ export async function getEffectiveAccounts(db, env) {
   return (res?.results || []).map((r) => r.username);
 }
 
-export async function getPollableAccounts(db, env) {
+export async function getPollableAccounts(db, env, { ignoreSchedule = false } = {}) {
   await seedAccountsIfNeeded(db, env);
   const nowStr = nowIso();
-  const res = await db
-    .prepare(
-      `SELECT account_key, username, x_user_id, sensitive_mode, media_types_override,
-              include_reposts, include_quotes, keyword_allow_json, keyword_block_json
+  const sql = ignoreSchedule
+    ? `SELECT account_key, username, x_user_id, sensitive_mode, media_types_override,
+              include_reposts, include_quotes, keyword_allow_json, keyword_block_json,
+              poll_mode, poll_interval_sec, next_scheduled_poll_at, last_new_tweet_at
        FROM accounts
        WHERE is_monitored = 1
          AND status != 'paused'
          AND (next_poll_at IS NULL OR next_poll_at <= ?)
        ORDER BY COALESCE(last_checked_at, '') ASC, added_at ASC, account_key ASC`
-    )
-    .bind(nowStr)
-    .all();
+    : `SELECT account_key, username, x_user_id, sensitive_mode, media_types_override,
+              include_reposts, include_quotes, keyword_allow_json, keyword_block_json,
+              poll_mode, poll_interval_sec, next_scheduled_poll_at, last_new_tweet_at
+       FROM accounts
+       WHERE is_monitored = 1
+         AND status != 'paused'
+         AND (next_poll_at IS NULL OR next_poll_at <= ?)
+         AND (next_scheduled_poll_at IS NULL OR next_scheduled_poll_at <= ?)
+       ORDER BY COALESCE(last_checked_at, '') ASC, added_at ASC, account_key ASC`;
+  const stmt = ignoreSchedule ? db.prepare(sql).bind(nowStr) : db.prepare(sql).bind(nowStr, nowStr);
+  const res = await stmt.all();
   return (res?.results || []).map((r) => ({
     accountKey: normUser(r.account_key),
     username: r.username,
@@ -628,11 +665,68 @@ export async function getPollableAccounts(db, env) {
     includeQuotes: r.include_quotes === null || r.include_quotes === undefined ? null : Number(r.include_quotes) === 1,
     keywordAllow: r.keyword_allow_json ? parseKeywordList(r.keyword_allow_json) : null,
     keywordBlock: r.keyword_block_json ? parseKeywordList(r.keyword_block_json) : null,
+    pollMode: r.poll_mode === 'fixed' ? 'fixed' : r.poll_mode === 'adaptive' ? 'adaptive' : 'global',
+    pollIntervalSec:
+      r.poll_interval_sec !== null && r.poll_interval_sec !== undefined ? Number(r.poll_interval_sec) || null : null,
+    nextScheduledPollAt: r.next_scheduled_poll_at || null,
+    lastNewTweetAt: r.last_new_tweet_at || null,
   }));
 }
 
-export async function touchAccountChecked(db, accountKeyOrUsername) {
+export async function hasPendingCronWork(db) {
+  const seeded = await getSetting(db, 'accounts_seeded');
+  if (seeded !== 'true') {
+    return { idle: false, reason: 'not_seeded' };
+  }
+  const nowStr = nowIso();
+  const [dueAccount, dueRetry, activeBackfill] = await Promise.all([
+    db
+      .prepare(
+        `SELECT 1 AS hit FROM accounts
+         WHERE is_monitored = 1
+           AND status != 'paused'
+           AND (next_poll_at IS NULL OR next_poll_at <= ?)
+           AND (next_scheduled_poll_at IS NULL OR next_scheduled_poll_at <= ?)
+         LIMIT 1`
+      )
+      .bind(nowStr, nowStr)
+      .first(),
+    db
+      .prepare(
+        `SELECT 1 AS hit FROM retry_queue
+         WHERE next_retry_at IS NULL OR next_retry_at <= ?
+         LIMIT 1`
+      )
+      .bind(nowStr)
+      .first(),
+    db
+      .prepare(
+        `SELECT 1 AS hit FROM backfill_jobs
+         WHERE status IN ('queued', 'running')
+         LIMIT 1`
+      )
+      .first(),
+  ]);
+  if (dueAccount || dueRetry || activeBackfill) {
+    return {
+      idle: false,
+      dueAccount: Boolean(dueAccount),
+      dueRetry: Boolean(dueRetry),
+      activeBackfill: Boolean(activeBackfill),
+    };
+  }
+  return { idle: true };
+}
+
+export async function touchAccountChecked(db, accountKeyOrUsername, { nextScheduledPollAt = undefined } = {}) {
   const key = await resolveAccountKey(db, accountKeyOrUsername);
+  if (nextScheduledPollAt !== undefined) {
+    await db
+      .prepare('UPDATE accounts SET last_checked_at = ?, next_scheduled_poll_at = ? WHERE account_key = ?')
+      .bind(nowIso(), nextScheduledPollAt, key)
+      .run();
+    return;
+  }
   await db
     .prepare('UPDATE accounts SET last_checked_at = ? WHERE account_key = ?')
     .bind(nowIso(), key)
@@ -690,7 +784,8 @@ export async function addTargetAccount(db, env, username, meta = {}) {
         `UPDATE accounts
          SET username = ?, is_monitored = 1, status = 'active',
              x_user_id = COALESCE(?, x_user_id),
-             next_poll_at = NULL, consecutive_errors = 0, consecutive_404 = 0
+             next_poll_at = NULL, next_scheduled_poll_at = NULL,
+             consecutive_errors = 0, consecutive_404 = 0
          WHERE account_key = ?`
       )
       .bind(clean, xUserId, key)
@@ -777,6 +872,7 @@ export async function setAccountStatus(
   const newErrors = resetErrors ? 0 : Number(row.consecutive_errors) || 0;
   const new404 = resetErrors ? 0 : Number(row.consecutive_404) || 0;
   const newNextPoll = nextPollAt === undefined ? (resetErrors ? null : row.next_poll_at) : nextPollAt;
+  const newNextSched = resetErrors ? null : row.next_scheduled_poll_at || null;
   const newErr = lastError === undefined ? (resetErrors ? null : row.last_error) : lastError;
   const newErrCode = lastErrorCode === undefined ? (resetErrors ? null : row.last_error_code) : lastErrorCode;
 
@@ -784,10 +880,10 @@ export async function setAccountStatus(
     .prepare(
       `UPDATE accounts
        SET status = ?, consecutive_errors = ?, consecutive_404 = ?,
-           next_poll_at = ?, last_error = ?, last_error_code = ?
+           next_poll_at = ?, next_scheduled_poll_at = ?, last_error = ?, last_error_code = ?
        WHERE account_key = ?`
     )
-    .bind(status, newErrors, new404, newNextPoll, newErr, newErrCode, key)
+    .bind(status, newErrors, new404, newNextPoll, newNextSched, newErr, newErrCode, key)
     .run();
   return { updated: true, username: row.username, status, accountKey: key };
 }
@@ -795,7 +891,14 @@ export async function setAccountStatus(
 export async function recordAccountSuccess(
   db,
   accountKeyOrUsername,
-  { lastTweetId = null, xUserId = null, canonicalUsername = null, incrementSent = 0 } = {}
+  {
+    lastTweetId = null,
+    xUserId = null,
+    canonicalUsername = null,
+    incrementSent = 0,
+    nextScheduledPollAt = undefined,
+    lastNewTweetAt = undefined,
+  } = {}
 ) {
   const key = await resolveAccountKey(db, accountKeyOrUsername);
   const ts = nowIso();
@@ -819,13 +922,18 @@ export async function recordAccountSuccess(
     }
   }
 
+  const nextSchedVal =
+    nextScheduledPollAt === undefined ? existing?.next_scheduled_poll_at || null : nextScheduledPollAt;
+  const lastNewVal = lastNewTweetAt === undefined ? existing?.last_new_tweet_at || null : lastNewTweetAt;
+
   await db
     .prepare(
       `INSERT INTO accounts (
         account_key, username, x_user_id, aliases_json, status, is_monitored,
         last_tweet_id, last_checked_at, last_success_at, consecutive_errors,
-        consecutive_404, next_poll_at, last_error_code, last_error, sent_count, added_at
-      ) VALUES (?, ?, ?, ?, 'active', 1, ?, ?, ?, 0, 0, NULL, NULL, NULL, ?, ?)
+        consecutive_404, next_poll_at, next_scheduled_poll_at, last_new_tweet_at,
+        last_error_code, last_error, sent_count, added_at
+      ) VALUES (?, ?, ?, ?, 'active', 1, ?, ?, ?, 0, 0, NULL, ?, ?, NULL, NULL, ?, ?)
       ON CONFLICT(account_key) DO UPDATE SET
         username = excluded.username,
         x_user_id = COALESCE(excluded.x_user_id, accounts.x_user_id),
@@ -837,6 +945,8 @@ export async function recordAccountSuccess(
         consecutive_errors = 0,
         consecutive_404 = 0,
         next_poll_at = NULL,
+        next_scheduled_poll_at = excluded.next_scheduled_poll_at,
+        last_new_tweet_at = COALESCE(excluded.last_new_tweet_at, accounts.last_new_tweet_at),
         last_error_code = NULL,
         last_error = NULL,
         sent_count = accounts.sent_count + ?`
@@ -849,6 +959,8 @@ export async function recordAccountSuccess(
       lastTweetId !== null && lastTweetId !== undefined ? String(lastTweetId) : null,
       ts,
       ts,
+      nextSchedVal,
+      lastNewVal,
       inc,
       ts,
       inc
@@ -906,7 +1018,18 @@ export async function recordAccountFailure(
         last_error_code = excluded.last_error_code,
         last_error = excluded.last_error`
     )
-    .bind(key, cleanUsername(username), status, ts, consecutiveErrors, consecutive404, nextPollAt, errorCode, safeMsg, ts)
+    .bind(
+      key,
+      cleanUsername(existing?.username || accountKeyOrUsername),
+      status,
+      ts,
+      consecutiveErrors,
+      consecutive404,
+      nextPollAt,
+      errorCode,
+      safeMsg,
+      ts
+    )
     .run();
 
   const transitionedToBlocked =
@@ -938,6 +1061,197 @@ export async function setLanguage(db, lang) {
   if (!normalized) return null;
   await setSetting(db, 'language', normalized);
   return normalized;
+}
+
+// --- Polling Schedule, Video Upload Config & Worker Public URL (v0.9.0) ---
+
+export async function getGlobalPollIntervalSec(db, env) {
+  if (db) {
+    const raw = await getSetting(db, 'global_poll_interval_sec');
+    if (raw !== null && raw !== undefined && raw !== '') {
+      return clampPollIntervalSec(raw, DEFAULT_POLL_INTERVAL_SEC);
+    }
+  }
+  return clampPollIntervalSec(env?.GLOBAL_POLL_INTERVAL_SEC, DEFAULT_POLL_INTERVAL_SEC);
+}
+
+export async function setGlobalPollIntervalSec(db, seconds) {
+  const clamped = clampPollIntervalSec(seconds, DEFAULT_POLL_INTERVAL_SEC);
+  await setSetting(db, 'global_poll_interval_sec', String(clamped));
+  return clamped;
+}
+
+export async function setAccountPollMode(db, accountKeyOrUsername, { mode = 'global', intervalSec = null } = {}) {
+  const row = await resolveAccountRow(db, accountKeyOrUsername);
+  if (!row) return { updated: false };
+  const cleanMode = mode === 'fixed' ? 'fixed' : 'global';
+  const cleanInterval =
+    cleanMode === 'fixed' ? clampPollIntervalSec(intervalSec, DEFAULT_POLL_INTERVAL_SEC) : null;
+  await db
+    .prepare(
+      `UPDATE accounts
+       SET poll_mode = ?, poll_interval_sec = ?, next_scheduled_poll_at = NULL
+       WHERE account_key = ?`
+    )
+    .bind(cleanMode, cleanInterval, row.accountKey)
+    .run();
+  return {
+    updated: true,
+    accountKey: row.accountKey,
+    username: row.username,
+    pollMode: cleanMode,
+    pollIntervalSec: cleanInterval,
+  };
+}
+
+export async function applyGlobalPollInterval(db, intervalSec, nowMs = Date.now()) {
+  const clamped = await setGlobalPollIntervalSec(db, intervalSec);
+  const res = await db
+    .prepare(
+      `SELECT account_key, poll_mode
+       FROM accounts
+       WHERE is_monitored = 1
+       ORDER BY added_at ASC, account_key ASC`
+    )
+    .all();
+  const rows = res?.results || [];
+  const globalKeys = rows.filter((r) => (r.poll_mode || 'global') === 'global').map((r) => r.account_key);
+  const fixedCount = rows.filter((r) => r.poll_mode === 'fixed').length;
+
+  const staggered = computeStaggeredSchedule(globalKeys, clamped, nowMs);
+  if (staggered.length) {
+    const stmts = staggered.map((item) =>
+      db
+        .prepare(
+          `UPDATE accounts
+           SET next_scheduled_poll_at = ?
+           WHERE account_key = ? AND poll_mode = 'global'`
+        )
+        .bind(item.nextScheduledPollAt, item.accountKey)
+    );
+    await runBatchChunked(db, stmts);
+  }
+  return { intervalSec: clamped, globalCount: globalKeys.length, fixedCount, staggered };
+}
+
+export async function listMonitoredAccountsForPolling(db, env) {
+  await seedAccountsIfNeeded(db, env);
+  const res = await db
+    .prepare(
+      `SELECT account_key, username, status, is_monitored, poll_mode, poll_interval_sec,
+              next_scheduled_poll_at, last_checked_at, last_new_tweet_at, sent_count
+       FROM accounts
+       WHERE is_monitored = 1
+       ORDER BY added_at ASC, account_key ASC`
+    )
+    .all();
+  return (res?.results || []).map((r) => ({
+    accountKey: normUser(r.account_key),
+    username: r.username,
+    status: r.status || 'active',
+    isMonitored: Number(r.is_monitored) === 1,
+    pollMode: r.poll_mode === 'fixed' ? 'fixed' : r.poll_mode === 'adaptive' ? 'adaptive' : 'global',
+    pollIntervalSec:
+      r.poll_interval_sec !== null && r.poll_interval_sec !== undefined ? Number(r.poll_interval_sec) || null : null,
+    nextScheduledPollAt: r.next_scheduled_poll_at || null,
+    lastCheckedAt: r.last_checked_at || null,
+    lastNewTweetAt: r.last_new_tweet_at || null,
+    sentCount: Number(r.sent_count) || 0,
+  }));
+}
+
+export async function getPollRunStats(db, hours = 24) {
+  const cutoffIso = new Date(Date.now() - Math.max(1, Number(hours) || 24) * 3600 * 1000).toISOString();
+  const row = await db
+    .prepare(
+      `SELECT
+         COUNT(*) AS runs_count,
+         COALESCE(SUM(accounts_total), 0) AS total_accounts_polled,
+         COALESCE(SUM(fetched), 0) AS total_fetched,
+         COALESCE(SUM(delivered), 0) AS total_delivered,
+         COALESCE(SUM(failed), 0) AS total_failed,
+         COALESCE(SUM(deferred), 0) AS total_deferred,
+         COALESCE(SUM(subrequests_used), 0) AS total_subrequests,
+         COALESCE(AVG(subrequests_used), 0) AS avg_subrequests,
+         COALESCE(AVG(duration_ms), 0) AS avg_duration_ms
+       FROM poll_runs
+       WHERE started_at >= ?`
+    )
+    .bind(cutoffIso)
+    .first();
+  const runsCount = Number(row?.runs_count || 0);
+  const totalAccountsPolled = Number(row?.total_accounts_polled || 0);
+  const totalSubrequests = Number(row?.total_subrequests || 0);
+  return {
+    hours: Math.max(1, Number(hours) || 24),
+    runsCount,
+    totalAccountsPolled,
+    totalFetched: Number(row?.total_fetched || 0),
+    totalDelivered: Number(row?.total_delivered || 0),
+    totalFailed: Number(row?.total_failed || 0),
+    totalDeferred: Number(row?.total_deferred || 0),
+    totalSubrequests,
+    avgSubrequests: Number(Number(row?.avg_subrequests || 0).toFixed(2)),
+    avgDurationMs: Math.round(Number(row?.avg_duration_ms || 0)),
+    avgSubreqPerAccount:
+      runsCount >= 10 && totalAccountsPolled > 0
+        ? Math.max(1, Number((totalSubrequests / totalAccountsPolled).toFixed(2)))
+        : 2.0,
+  };
+}
+
+export function normalizeVideoUploadMode(raw) {
+  const val = String(raw ?? '').trim().toLowerCase();
+  if (val === 'best' || val === 'eco' || val === 'off') return val;
+  return null;
+}
+
+export async function getEffectiveVideoConfig(db, env) {
+  const dbMode = db ? normalizeVideoUploadMode(await getSetting(db, 'video_upload_mode')) : null;
+  const envMode = normalizeVideoUploadMode(env?.VIDEO_UPLOAD_MODE);
+  const mode = dbMode || envMode || 'best';
+
+  const dbMaxRaw = db ? await getSetting(db, 'video_max_upload_mb') : null;
+  const maxRaw = dbMaxRaw !== null && dbMaxRaw !== undefined && dbMaxRaw !== '' ? Number(dbMaxRaw) : Number(env?.MAX_VIDEO_UPLOAD_MB);
+  const maxUploadMb = Number.isFinite(maxRaw) && maxRaw >= 20 ? Math.min(45, Math.floor(maxRaw)) : 40;
+
+  const perRunRaw = Number(env?.MAX_LARGE_VIDEO_UPLOADS_PER_RUN);
+  const maxLargeUploadsPerRun =
+    Number.isFinite(perRunRaw) && perRunRaw >= 1 ? Math.min(2, Math.floor(perRunRaw)) : 1;
+
+  return { mode, maxUploadMb, maxLargeUploadsPerRun };
+}
+
+export async function setVideoUploadMode(db, mode) {
+  const normalized = normalizeVideoUploadMode(mode);
+  if (!normalized) return null;
+  await setSetting(db, 'video_upload_mode', normalized);
+  return normalized;
+}
+
+export async function setVideoMaxUploadMb(db, mb) {
+  const n = Number(mb);
+  if (!Number.isFinite(n) || n < 20 || n > 45) return null;
+  const clean = Math.floor(n);
+  await setSetting(db, 'video_max_upload_mb', String(clean));
+  return clean;
+}
+
+export async function getEffectiveWorkerPublicUrl(db, env) {
+  const fromEnv = String(env?.WORKER_PUBLIC_URL || '').trim().replace(/\/+$/, '');
+  if (fromEnv && /^https?:\/\//i.test(fromEnv)) return fromEnv;
+  if (db) {
+    const fromDb = String((await getSetting(db, 'worker_public_url')) || '').trim().replace(/\/+$/, '');
+    if (fromDb && /^https?:\/\//i.test(fromDb)) return fromDb;
+  }
+  return '';
+}
+
+export async function setWorkerPublicUrl(db, origin) {
+  const clean = String(origin || '').trim().replace(/\/+$/, '');
+  if (!clean || !/^https?:\/\//i.test(clean)) return null;
+  await setSetting(db, 'worker_public_url', clean);
+  return clean;
 }
 
 export async function getEffectiveSensitiveMode(db, env, accountRowOrKey = null) {
@@ -1327,6 +1641,11 @@ export async function listAccountsMap(db) {
       includeQuotes: r.include_quotes === null || r.include_quotes === undefined ? null : Number(r.include_quotes) === 1,
       keywordAllow: r.keyword_allow_json ? parseKeywordList(r.keyword_allow_json) : null,
       keywordBlock: r.keyword_block_json ? parseKeywordList(r.keyword_block_json) : null,
+      pollMode: r.poll_mode === 'fixed' ? 'fixed' : r.poll_mode === 'adaptive' ? 'adaptive' : 'global',
+      pollIntervalSec:
+        r.poll_interval_sec !== null && r.poll_interval_sec !== undefined ? Number(r.poll_interval_sec) || null : null,
+      nextScheduledPollAt: r.next_scheduled_poll_at || null,
+      lastNewTweetAt: r.last_new_tweet_at || null,
     };
   }
   return map;
@@ -2004,8 +2323,9 @@ export async function restoreBackup(db, payload, { dryRun = false } = {}) {
             last_tweet_id, last_checked_at, last_success_at, consecutive_errors,
             consecutive_404, next_poll_at, last_error_code, last_error, sent_count, added_at,
             sensitive_mode, media_types_override, include_reposts, include_quotes,
-            keyword_allow_json, keyword_block_json
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            keyword_allow_json, keyword_block_json,
+            poll_mode, poll_interval_sec, next_scheduled_poll_at, last_new_tweet_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .bind(
           normUser(row.account_key),
@@ -2029,7 +2349,11 @@ export async function restoreBackup(db, payload, { dryRun = false } = {}) {
           row.include_reposts === undefined ? null : row.include_reposts,
           row.include_quotes === undefined ? null : row.include_quotes,
           row.keyword_allow_json || null,
-          row.keyword_block_json || null
+          row.keyword_block_json || null,
+          row.poll_mode === 'fixed' ? 'fixed' : row.poll_mode === 'adaptive' ? 'adaptive' : 'global',
+          row.poll_interval_sec === undefined ? null : row.poll_interval_sec,
+          row.next_scheduled_poll_at || null,
+          row.last_new_tweet_at || null
         )
     );
   }

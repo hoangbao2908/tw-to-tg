@@ -1,5 +1,5 @@
 import { handleTelegramUpdate, setupTelegramWebhook } from './bot.js';
-import { isNewerId, tweetIdBigInt } from './fx.js';
+import { isNewerId, tweetIdBigInt, videoCandidates } from './fx.js';
 import { createLogger, sendAdminAlert } from './logger.js';
 import {
   areAllTimelineProvidersOpen,
@@ -7,8 +7,19 @@ import {
   fetchTimelineWithFallback,
   getAllProviderStates,
 } from './providers/index.js';
-import { ErrorCodes, SubrequestBudget } from './retry.js';
-import { authorizeHttpRequest, redactSecrets, verifyTelegramWebhook } from './security.js';
+import { ErrorCodes, SubrequestBudget, fetchWithTimeout } from './retry.js';
+import {
+  calculateResourceBudget,
+  computeNextScheduledPollAt,
+  getCronTickMinutes,
+} from './scheduler.js';
+import {
+  authorizeHttpRequest,
+  extractTwimgVideoPath,
+  redactSecrets,
+  verifyDownloadRequest,
+  verifyTelegramWebhook,
+} from './security.js';
 import {
   acquirePollLock,
   createOrUpdateBackfillJob,
@@ -24,16 +35,22 @@ import {
   getEffectiveRecipients,
   getEffectiveSendAsDocument,
   getEffectiveSensitiveMode,
+  getEffectiveVideoConfig,
+  getEffectiveWorkerPublicUrl,
+  getGlobalPollIntervalSec,
   getLastTweetId,
   getPendingMediaByChat,
+  getPollRunStats,
   getPollableAccounts,
   getRecipientsForAccount,
   getRetryQueueCount,
   getTrackedMediaCount,
   hasAccount,
+  hasPendingCronWork,
   initStorage,
   isMediaSeen,
   listAccountsMap,
+  listMonitoredAccountsForPolling,
   listRecipientChats,
   markBaseline,
   markMedia,
@@ -205,13 +222,28 @@ async function handleDeliveryOutcome(
 export async function processRetryQueue(
   db,
   env,
-  { fetchImpl = fetch, budget = null, logger = null, sendDelayMs = undefined, lastSendRef = { at: 0 } } = {}
+  {
+    fetchImpl = fetch,
+    budget = null,
+    logger = null,
+    sendDelayMs = undefined,
+    lastSendRef = { at: 0 },
+    videoConfig = null,
+    runContext = null,
+    workerPublicUrl = '',
+  } = {}
 ) {
   const due = await getDueRetryItems(db, 5);
-  if (!due.length) return { processed: 0, succeeded: 0, failed: 0, rateLimited: false, authError: false };
+  if (!due.length) return { processed: 0, succeeded: 0, failed: 0, rateLimited: false, authError: false, deferred: false };
 
   const sendAsDocument = await getEffectiveSendAsDocument(db, env);
   const language = await getEffectiveLanguage(db, env);
+  const effVideoConfig = videoConfig || (await getEffectiveVideoConfig(db, env));
+  const effPublicUrl = workerPublicUrl || (await getEffectiveWorkerPublicUrl(db, env));
+  const effRunContext = runContext || {
+    largeVideoUploads: 0,
+    maxLargeVideoUploads: effVideoConfig.maxLargeUploadsPerRun,
+  };
   const includeAltText = parseBoolEnv(env.INCLUDE_ALT_TEXT, false);
   const allowedTypes = parseMediaTypes(env.MEDIA_TYPES);
   const wrappedFetch = budget ? budget.wrapFetch(fetchImpl) : fetchImpl;
@@ -221,6 +253,7 @@ export async function processRetryQueue(
   let failed = 0;
   let rateLimited = false;
   let authError = false;
+  let deferred = false;
 
   for (const item of due) {
     if (budget && !budget.canSpend(2)) break;
@@ -261,6 +294,10 @@ export async function processRetryQueue(
         includeAltText,
         sendDelayMs,
         lastSendRef,
+        videoConfig: effVideoConfig,
+        runContext: effRunContext,
+        workerPublicUrl: effPublicUrl,
+        budget,
         refreshTweetFn: () =>
           fetchSingleTweetWithFallback(tweet.username || accKey, tweet.tweetId, db, env, {
             allowedTypes,
@@ -268,6 +305,18 @@ export async function processRetryQueue(
             fetchImpl: wrappedFetch,
           }),
       });
+      if (res.deferred && !res.failed.length) {
+        deferred = true;
+        if (Object.keys(res.deliveredByChat || {}).length) {
+          await handleDeliveryOutcome(db, env, accKey, tweet, res, {
+            dryRun: false,
+            logger,
+            fetchImpl,
+            fromRetryQueue: false,
+          });
+        }
+        break;
+      }
       await handleDeliveryOutcome(db, env, accKey, tweet, res, {
         dryRun: false,
         logger,
@@ -302,7 +351,7 @@ export async function processRetryQueue(
     }
   }
 
-  return { processed, succeeded, failed, rateLimited, authError };
+  return { processed, succeeded, failed, rateLimited, authError, deferred };
 }
 
 export async function processBackfillJob(
@@ -318,6 +367,9 @@ export async function processBackfillJob(
     maxPerBatch = 5,
     includeBaseline = true,
     lastSendRef = { at: 0 },
+    videoConfig = null,
+    runContext = null,
+    workerPublicUrl = '',
   } = {}
 ) {
   const accountKey = job.account_key || normUser(job.username);
@@ -335,6 +387,12 @@ export async function processBackfillJob(
   const sendAsDocument = await getEffectiveSendAsDocument(db, env);
   const language = await getEffectiveLanguage(db, env);
   const sensitiveMode = await getEffectiveSensitiveMode(db, env, accountRow);
+  const effVideoConfig = videoConfig || (await getEffectiveVideoConfig(db, env));
+  const effPublicUrl = workerPublicUrl || (await getEffectiveWorkerPublicUrl(db, env));
+  const effRunContext = runContext || {
+    largeVideoUploads: 0,
+    maxLargeVideoUploads: effVideoConfig.maxLargeUploadsPerRun,
+  };
   const recipients = await getRecipientsForAccount(db, env, accountKey);
   const wrappedFetch = budget ? budget.wrapFetch(fetchImpl) : fetchImpl;
 
@@ -447,6 +505,10 @@ export async function processBackfillJob(
       includeAltText,
       sendDelayMs,
       lastSendRef,
+      videoConfig: effVideoConfig,
+      runContext: effRunContext,
+      workerPublicUrl: effPublicUrl,
+      budget,
       refreshTweetFn: () =>
         fetchSingleTweetWithFallback(username, tweet.tweetId, db, env, {
           allowedTypes,
@@ -460,6 +522,10 @@ export async function processBackfillJob(
       logger,
       fetchImpl,
     });
+    if (res.deferred) {
+      stoppedEarly = true;
+      break;
+    }
     if (Object.keys(res.delivered).length) {
       deliveredTweets++;
       deliveredCount++;
@@ -524,6 +590,10 @@ export async function pollAccount(
     logger = null,
     sendDelayMs = undefined,
     lastSendRef = { at: 0 },
+    videoConfig = null,
+    runContext = null,
+    workerPublicUrl = '',
+    globalIntervalSec = null,
   } = {}
 ) {
   const inputObj = typeof accountOrUsername === 'object' && accountOrUsername !== null ? accountOrUsername : null;
@@ -532,6 +602,13 @@ export async function pollAccount(
   const accountKey = accountRow?.accountKey || normUser(inputObj?.accountKey || lookupName);
   const username = accountRow?.username || inputObj?.username || String(lookupName || '').trim().replace(/^@+/, '');
   const xUserId = accountRow?.xUserId || inputObj?.xUserId || null;
+
+  const effGlobalInterval = globalIntervalSec ?? (await getGlobalPollIntervalSec(db, env));
+  const effPollMode = accountRow?.pollMode || inputObj?.pollMode || 'global';
+  const effFixedSec = accountRow?.pollIntervalSec || inputObj?.pollIntervalSec || null;
+  const effectiveIntervalSec =
+    effPollMode === 'fixed' && effFixedSec > 0 ? effFixedSec : effGlobalInterval;
+  const nextScheduledPollAt = computeNextScheduledPollAt(effectiveIntervalSec);
 
   const allowedTypes = parseMediaTypes(accountRow?.mediaTypesOverride || env.MEDIA_TYPES);
   const includeReposts =
@@ -546,6 +623,12 @@ export async function pollAccount(
   const sendAsDocument = await getEffectiveSendAsDocument(db, env);
   const language = await getEffectiveLanguage(db, env);
   const sensitiveMode = await getEffectiveSensitiveMode(db, env, accountRow);
+  const effVideoConfig = videoConfig || (await getEffectiveVideoConfig(db, env));
+  const effPublicUrl = workerPublicUrl || (await getEffectiveWorkerPublicUrl(db, env));
+  const effRunContext = runContext || {
+    largeVideoUploads: 0,
+    maxLargeVideoUploads: effVideoConfig.maxLargeUploadsPerRun,
+  };
   const recipients = await getRecipientsForAccount(db, env, accountKey);
   const noRecipients = recipients.length === 0;
   const maxPages = Math.max(1, Number(env.MAX_PAGES_PER_POLL) || 1);
@@ -555,10 +638,11 @@ export async function pollAccount(
   const isNew = !(await hasAccount(db, accountKey));
   const lastId = await getLastTweetId(db, accountKey);
 
-  // Early skip when account has 0 active recipients (#5): avoid wasting subrequests and NEVER advance last_tweet_id!
+  // Early skip when account has 0 active recipients (#5): avoid wasting subrequests, NEVER advance last_tweet_id,
+  // and STILL advance next_scheduled_poll_at so Zero-Write Idle Fast Path stays effective!
   if (!isNew && backfill === 0 && noRecipients) {
     if (!dryRun) {
-      await touchAccountChecked(db, accountKey);
+      await touchAccountChecked(db, accountKey, { nextScheduledPollAt });
     }
     return {
       username,
@@ -594,7 +678,7 @@ export async function pollAccount(
 
   if (!tweets.length) {
     if (!dryRun && !isNew) {
-      await recordAccountSuccess(db, accountKey, {});
+      await recordAccountSuccess(db, accountKey, { nextScheduledPollAt });
     }
     return {
       username,
@@ -620,13 +704,12 @@ export async function pollAccount(
     const mediaKeys = tweets.flatMap((t) => t.media.map((m) => [t.tweetId, m.mediaId]));
     if (!dryRun) {
       await markBaseline(db, accountKey, baselineBookmark, mediaKeys);
-      if (authorMeta.xUserId || authorMeta.canonicalUsername) {
-        await recordAccountSuccess(db, accountKey, {
-          lastTweetId: baselineBookmark,
-          xUserId: authorMeta.xUserId,
-          canonicalUsername: authorMeta.canonicalUsername,
-        });
-      }
+      await recordAccountSuccess(db, accountKey, {
+        lastTweetId: baselineBookmark,
+        xUserId: authorMeta.xUserId,
+        canonicalUsername: authorMeta.canonicalUsername,
+        nextScheduledPollAt,
+      });
     }
     return {
       username: authorMeta.canonicalUsername || username,
@@ -647,6 +730,7 @@ export async function pollAccount(
         lastTweetId: baselineBookmark,
         xUserId: authorMeta.xUserId,
         canonicalUsername: authorMeta.canonicalUsername,
+        nextScheduledPollAt,
       });
     }
     const picked = [];
@@ -672,8 +756,12 @@ export async function pollAccount(
 
     let deliveredTweets = 0;
     let failedTweets = 0;
+    let deferred = false;
     for (const [tweet, pendingByChat] of picked) {
-      if (budget && !budget.canSpend(2)) break;
+      if (budget && !budget.canSpend(2)) {
+        deferred = true;
+        break;
+      }
       const res = await deliverTweet(tweet, pendingByChat, env, {
         dryRun,
         fetchImpl: wrappedFetch,
@@ -683,6 +771,10 @@ export async function pollAccount(
         includeAltText,
         sendDelayMs,
         lastSendRef,
+        videoConfig: effVideoConfig,
+        runContext: effRunContext,
+        workerPublicUrl: effPublicUrl,
+        budget,
         refreshTweetFn: () =>
           fetchSingleTweetWithFallback(username, tweet.tweetId, db, env, {
             allowedTypes,
@@ -703,6 +795,10 @@ export async function pollAccount(
         }
       }
       if (res.failed.length) failedTweets++;
+      if (res.deferred) {
+        deferred = true;
+        break;
+      }
       if (res.authError || res.rateLimited) break;
     }
     return {
@@ -712,7 +808,7 @@ export async function pollAccount(
       deliveredTweets,
       failedTweets,
       baseline: false,
-      deferred: false,
+      deferred,
       noRecipients,
       provider: providerUsed,
     };
@@ -764,6 +860,10 @@ export async function pollAccount(
         includeAltText,
         sendDelayMs,
         lastSendRef,
+        videoConfig: effVideoConfig,
+        runContext: effRunContext,
+        workerPublicUrl: effPublicUrl,
+        budget,
         refreshTweetFn: () =>
           fetchSingleTweetWithFallback(username, tweet.tweetId, db, env, {
             allowedTypes,
@@ -785,14 +885,21 @@ export async function pollAccount(
       logger,
       fetchImpl,
     });
-    if (Object.keys(res.delivered).length) {
+    if (Object.keys(res.delivered).length && !res.deferred) {
       deliveredTweets++;
       if (!dryRun && outcome.deliveredMediaCount > 0) {
         await recordAccountSuccess(db, accountKey, { incrementSent: outcome.deliveredMediaCount, canonicalUsername: username });
       }
+    } else if (res.deferred && !dryRun && outcome.deliveredMediaCount > 0) {
+      await recordAccountSuccess(db, accountKey, { incrementSent: outcome.deliveredMediaCount, canonicalUsername: username });
     }
     if (res.failed.length) {
       failedTweets++;
+    }
+    if (res.deferred) {
+      // Do NOT advance highestCompleted past a deferred large-video tweet!
+      deferred = true;
+      break;
     }
     if (res.authError) {
       authError = res.authError;
@@ -815,6 +922,8 @@ export async function pollAccount(
       lastTweetId: nextBookmark,
       xUserId: authorMeta.xUserId,
       canonicalUsername: authorMeta.canonicalUsername,
+      nextScheduledPollAt: deferred ? null : nextScheduledPollAt,
+      lastNewTweetAt: deliveredTweets > 0 ? new Date().toISOString() : undefined,
     });
   }
 
@@ -835,7 +944,14 @@ export async function pollAccount(
 
 export async function runPoll(
   env,
-  { dryRun = false, backfill = 0, fetchImpl = fetch, source = 'cron', sendDelayMs = undefined } = {}
+  {
+    dryRun = false,
+    backfill = 0,
+    fetchImpl = fetch,
+    source = 'cron',
+    sendDelayMs = undefined,
+    ignoreSchedule = undefined,
+  } = {}
 ) {
   if (!dryRun && (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID)) {
     throw new Error('Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID');
@@ -854,14 +970,33 @@ export async function runPoll(
     throw err;
   }
 
+  const effIgnoreSchedule = ignoreSchedule !== undefined ? Boolean(ignoreSchedule) : source !== 'cron';
   const runId = makeRunId(source);
+
+  // Zero-Write Idle Tick Fast Path (v0.9.0): avoid poll_locks / poll_runs writes when nothing is due on cron
+  if (!dryRun && !effIgnoreSchedule && backfill === 0) {
+    const work = await hasPendingCronWork(db);
+    if (work.idle) {
+      return { skipped: 'idle', runId, results: [] };
+    }
+  }
+
   const startedAt = new Date().toISOString();
   const startMs = Date.now();
   const logger = createLogger({ env, runId, db });
   const budget = new SubrequestBudget(Number(env.MAX_SUBREQUESTS_PER_RUN) || 40);
   const lastSendRef = { at: 0 };
 
-  const locked = await acquirePollLock(db, 'poll', runId, source, 90);
+  const videoConfig = await getEffectiveVideoConfig(db, env);
+  const workerPublicUrl = await getEffectiveWorkerPublicUrl(db, env);
+  const globalIntervalSec = await getGlobalPollIntervalSec(db, env);
+  const runContext = {
+    largeVideoUploads: 0,
+    maxLargeVideoUploads: videoConfig.maxLargeUploadsPerRun,
+  };
+  const lockTtl = videoConfig.mode === 'off' ? 90 : Math.max(90, 60 + videoConfig.maxLargeUploadsPerRun * 70);
+
+  const locked = await acquirePollLock(db, 'poll', runId, source, lockTtl);
   if (!locked) {
     logger.log('INFO', 'poll', 'Skipped because another poll holds the lock');
     return { skipped: 'already_running', runId, results: [] };
@@ -896,6 +1031,9 @@ export async function runPoll(
         logger,
         sendDelayMs,
         lastSendRef,
+        videoConfig,
+        runContext,
+        workerPublicUrl,
       });
       summary.delivered += retryOut.succeeded;
       summary.failed += retryOut.failed;
@@ -904,8 +1042,8 @@ export async function runPoll(
       }
     }
 
-    // 2) Poll active accounts in LRU Round-Robin order (#4)
-    const accounts = await getPollableAccounts(db, env);
+    // 2) Poll active due accounts in LRU Round-Robin order (#4)
+    const accounts = await getPollableAccounts(db, env, { ignoreSchedule: effIgnoreSchedule });
     summary.accountsTotal = accounts.length;
     const results = [];
 
@@ -927,6 +1065,10 @@ export async function runPoll(
           logger,
           sendDelayMs,
           lastSendRef,
+          videoConfig,
+          runContext,
+          workerPublicUrl,
+          globalIntervalSec,
         });
         results.push(r);
         summary.fetched += r.fetched || 0;
@@ -987,6 +1129,9 @@ export async function runPoll(
             sendDelayMs,
             maxPerBatch: 3,
             lastSendRef,
+            videoConfig,
+            runContext,
+            workerPublicUrl,
           });
           backfillResults.push(bfRes);
           summary.delivered += bfRes.deliveredTweets || 0;
@@ -1024,6 +1169,78 @@ export async function runPoll(
   }
 }
 
+export async function handleDownloadRequest(request, env, { fetchImpl = fetch } = {}) {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return Response.json({ ok: false, error: 'Method Not Allowed' }, { status: 405 });
+  }
+  const verified = await verifyDownloadRequest(request, env);
+  if (!verified.ok) {
+    return Response.json({ ok: false, error: verified.error }, { status: verified.status });
+  }
+
+  const reqHeaders = { 'User-Agent': 'Mozilla/5.0 (compatible; TwitterHarvestWorker/2.0)' };
+  const rangeHeader = request.headers.get('Range');
+  if (rangeHeader) reqHeaders.Range = rangeHeader;
+
+  let upstream;
+  try {
+    upstream = await fetchWithTimeout(
+      verified.targetUrl,
+      { method: request.method, headers: reqHeaders },
+      { timeoutMs: 30000, fetchImpl }
+    );
+  } catch {
+    return Response.json({ ok: false, error: 'Upstream video fetch failed' }, { status: 502 });
+  }
+
+  // Auto-refresh expired video.twimg.com URL via Pipeline B (zero-auth)
+  if ((upstream.status === 403 || upstream.status === 404 || upstream.status === 410) && verified.tweetId && verified.username) {
+    await upstream.body?.cancel?.().catch(() => {});
+    try {
+      const db = env?.STATE_DB ? await initStorage(env) : null;
+      const freshTweet = await fetchSingleTweetWithFallback(verified.username, verified.tweetId, db, env, {
+        allowedTypes: new Set(['video', 'gif']),
+        fetchImpl,
+      });
+      const matched =
+        freshTweet?.media?.find((m) => verified.mediaId && m.mediaId === verified.mediaId) ||
+        freshTweet?.media?.find((m) => m.type === 'video' || m.type === 'gif');
+      const bestUrl = matched ? videoCandidates(matched)[0]?.url || matched.url : null;
+      if (bestUrl && extractTwimgVideoPath(bestUrl)) {
+        upstream = await fetchWithTimeout(
+          bestUrl,
+          { method: request.method, headers: reqHeaders },
+          { timeoutMs: 30000, fetchImpl }
+        );
+      }
+    } catch {
+      // fall through to 502 below
+    }
+  }
+
+  if (!upstream.ok && upstream.status !== 206) {
+    await upstream.body?.cancel?.().catch(() => {});
+    return Response.json({ ok: false, error: `Upstream video fetch failed (${upstream.status})` }, { status: 502 });
+  }
+
+  const resHeaders = new Headers({
+    'Content-Type': 'video/mp4',
+    'Content-Disposition': `attachment; filename="${verified.filename}"`,
+    'Accept-Ranges': 'bytes',
+    'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': 'private, max-age=300',
+  });
+  const cl = upstream.headers.get('content-length');
+  if (cl) resHeaders.set('Content-Length', cl);
+  const cr = upstream.headers.get('content-range');
+  if (cr) resHeaders.set('Content-Range', cr);
+
+  return new Response(request.method === 'HEAD' ? null : upstream.body, {
+    status: upstream.status,
+    headers: resHeaders,
+  });
+}
+
 export default {
   async scheduled(_event, env, ctx) {
     ctx.waitUntil(
@@ -1041,6 +1258,10 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === '/health') {
       return Response.json({ ok: true });
+    }
+
+    if (url.pathname === '/dl') {
+      return handleDownloadRequest(request, env);
     }
 
     if (url.pathname === '/webhook') {
@@ -1082,12 +1303,29 @@ export default {
 
     if (url.pathname === '/status') {
       const db = await initStorage(env);
-      const providers = await getAllProviderStates(db, env);
+      const [providers, globalIntervalSec, videoConfig, workerPublicUrl, pollAccounts, recipients, stats7d] =
+        await Promise.all([
+          getAllProviderStates(db, env),
+          getGlobalPollIntervalSec(db, env),
+          getEffectiveVideoConfig(db, env),
+          getEffectiveWorkerPublicUrl(db, env),
+          listMonitoredAccountsForPolling(db, env),
+          getEffectiveRecipients(db, env),
+          getPollRunStats(db, 168),
+        ]);
+      const cronTickMinutes = getCronTickMinutes(env);
+      const budget = calculateResourceBudget({
+        accounts: pollAccounts,
+        globalIntervalSec,
+        cronTickMinutes,
+        activeChats: recipients.length || 1,
+        avgSubreqPerAccount: stats7d.avgSubreqPerAccount,
+      });
       return Response.json({
         ok: true,
         storage: 'd1',
         targetAccounts: await getEffectiveAccounts(db, env),
-        recipientChats: await getEffectiveRecipients(db, env),
+        recipientChats: recipients,
         recipientDetails: await listRecipientChats(db, env, { includeDisabled: true }),
         maxRecipients: getMaxRecipients(env),
         sendAsDocument: await getEffectiveSendAsDocument(db, env),
@@ -1095,6 +1333,9 @@ export default {
         includeQuoteMedia: parseBoolEnv(env.INCLUDE_QUOTE_MEDIA, false),
         includeAltText: parseBoolEnv(env.INCLUDE_ALT_TEXT, false),
         language: await getEffectiveLanguage(db, env),
+        polling: { globalIntervalSec, cronTickMinutes, budget },
+        videoConfig,
+        workerPublicUrlConfigured: Boolean(workerPublicUrl),
         accounts: await listAccountsMap(db),
         trackedMediaCount: await getTrackedMediaCount(db),
         circuitBreaker: await getCircuitState(db, 'fx'),
@@ -1193,6 +1434,7 @@ export default {
       ok: true,
       endpoints: [
         'GET /health',
+        'GET /dl (Signed HMAC MP4 download proxy)',
         'GET /status (Header: X-Trigger-Key)',
         'GET /logs?type=errors|runs&account=&code=&limit=20 (Header: X-Trigger-Key)',
         'GET /export (Header: X-Trigger-Key)',

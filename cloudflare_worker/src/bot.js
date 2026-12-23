@@ -2,11 +2,18 @@ import { getFxBaseUrls, lookupProfileDetailed } from './fx.js';
 import { createLogger } from './logger.js';
 import { fetchSingleTweetWithFallback, getAllProviderStates } from './providers/index.js';
 import { SubrequestBudget } from './retry.js';
+import {
+  calculateResourceBudget,
+  formatInterval,
+  getCronTickMinutes,
+  parseIntervalSeconds,
+} from './scheduler.js';
 import { deriveWebhookSecret, redactSecrets } from './security.js';
 import {
   acquirePollLock,
   addRecipientChat,
   addTargetAccount,
+  applyGlobalPollInterval,
   createOrUpdateBackfillJob,
   exportBackup,
   formatRecipientTarget,
@@ -16,6 +23,10 @@ import {
   getEffectiveRecipients,
   getEffectiveSendAsDocument,
   getEffectiveSensitiveMode,
+  getEffectiveVideoConfig,
+  getEffectiveWorkerPublicUrl,
+  getGlobalPollIntervalSec,
+  getPollRunStats,
   getRecipientChat,
   getRecipientCountsByAccount,
   getRecipientsForAccount,
@@ -24,11 +35,13 @@ import {
   listAccountsMap,
   listBackfillJobs,
   listDeadLetter,
+  listMonitoredAccountsForPolling,
   listMonitoredAccountsWithMeta,
   listRecipientChats,
   normUser,
   normalizeLanguage,
   normalizeSensitiveMode,
+  normalizeVideoUploadMode,
   parseRecipientTarget,
   queryLogs,
   recordAccountFailure,
@@ -38,12 +51,16 @@ import {
   removeTargetAccount,
   requeueDeadLetter,
   resolveAccountRow,
+  setAccountPollMode,
   setAccountSensitiveMode,
   setAccountStatus,
   setChatAllowedAccounts,
   setGlobalSensitiveMode,
   setLanguage,
   setSendAsDocument,
+  setVideoMaxUploadMb,
+  setVideoUploadMode,
+  setWorkerPublicUrl,
   toggleChatAllowedAccount,
   updateAccountFilters,
   updateBackfillJobStatus,
@@ -84,6 +101,8 @@ const BOT_COMMANDS = [
   { command: 'check', description: 'Check for new media now: /check [user]' },
   { command: 'backfill', description: 'Backfill: /backfill user [1-50] | status | cancel' },
   { command: 'grab', description: 'Archive a single X post URL on demand' },
+  { command: 'poll', description: 'Polling interval & Free Tier budget: /poll [set|stats|budget]' },
+  { command: 'video', description: 'Video upload mode (<=45 MB): /video [mode|max]' },
   { command: 'sensitive', description: 'NSFW mode: /sensitive [@user] [off|on|skip|inherit]' },
   { command: 'filter', description: 'Per-account filters: /filter @user [opts]' },
   { command: 'providers', description: 'Show zero-auth fallback provider health' },
@@ -116,11 +135,13 @@ const BOT_STRINGS = {
       '/account <code>@user</code> — Inspect account details',
       '/listchat — List recipient chats &amp; channels',
       '/route — Select which X accounts each chat receives (inline menu)',
-      '/addchat <code>&lt;chat_id&gt;</code> — Add a recipient chat or channel (max 5)',
+      '/addchat <code>&lt;chat_id&gt;</code> — Add a recipient chat or channel (max {MAX})',
       '/removechat <code>&lt;chat_id&gt;</code> — Remove a recipient chat or channel',
       '/check <code>[user]</code> — Poll for new media right now',
       '/backfill <code>@user [1-50]</code> — Resumable backfill (also <code>status</code>, <code>resume</code>, <code>cancel</code>)',
       '/grab <code>&lt;x_url&gt;</code> — Archive a single X post URL on demand',
+      '/poll <code>[set &lt;iv&gt;|@user fixed &lt;iv&gt;|@user global|budget|stats]</code> — Polling &amp; CF budget',
+      '/video <code>[mode best|eco|off|max 20-45]</code> — Streaming video upload settings',
       '/sensitive <code>[@user] [off|on|skip|inherit]</code> — NSFW spoiler/skip mode (default: off)',
       '/filter <code>@user [media|reposts|quotes|allow|block|reset]</code> — Per-account filters',
       '/providers — Show zero-auth fallback provider health',
@@ -301,11 +322,13 @@ const BOT_STRINGS = {
       '/account <code>@user</code> — Xem chi tiết tài khoản',
       '/listchat — Xem danh sách chat/channel nhận ảnh',
       '/route — Chọn tài khoản X cho từng kênh bằng nút bấm',
-      '/addchat <code>&lt;chat_id&gt;</code> — Thêm chat/channel nhận ảnh (tối đa 5)',
+      '/addchat <code>&lt;chat_id&gt;</code> — Thêm chat/channel nhận ảnh (tối đa {MAX})',
       '/removechat <code>&lt;chat_id&gt;</code> — Xóa chat/channel nhận ảnh',
       '/check <code>[user]</code> — Quét bài mới ngay lập tức',
       '/backfill <code>@user [1-50]</code> — Kéo bù có resume (<code>status</code>, <code>resume</code>, <code>cancel</code>)',
       '/grab <code>&lt;x_url&gt;</code> — Lưu lẻ 1 bài X bất kỳ (hoặc dán thẳng link)',
+      '/poll <code>[set &lt;iv&gt;|@user fixed &lt;iv&gt;|@user global|budget|stats]</code> — Chỉnh lịch quét &amp; tài nguyên CF',
+      '/video <code>[mode best|eco|off|max 20-45]</code> — Cấu hình upload video streaming',
       '/sensitive <code>[@user] [off|on|skip|inherit]</code> — Làm mờ/bỏ qua bài nhạy cảm (mặc định: off)',
       '/filter <code>@user [media|reposts|quotes|allow|block|reset]</code> — Bộ lọc riêng theo tài khoản',
       '/providers — Xem sức khỏe các nguồn fallback zero-auth',
@@ -734,9 +757,98 @@ async function renderChannelConfigView(db, env, chatId, page, lang) {
   return { text: lines.join('\n'), replyMarkup: { inline_keyboard: keyboard } };
 }
 
-function formatHelp(lang) {
+function formatHelp(lang, maxRecipients = DEFAULT_MAX_RECIPIENTS) {
   const s = getBotStrings(lang);
-  return [s.helpTitle, '', ...s.helpLines].join('\n');
+  const lines = s.helpLines.map((line) => line.replace('{MAX}', String(maxRecipients)));
+  return [s.helpTitle, '', ...lines].join('\n');
+}
+
+const RISK_BADGE = {
+  SAFE: '🟢 SAFE',
+  MODERATE: '🟡 MODERATE',
+  HIGH: '🔴 HIGH RISK',
+};
+
+function buildPollKeyboard(currentSec) {
+  const presets = [300, 600, 900, 1800, 3600];
+  return {
+    inline_keyboard: [
+      presets.map((sec) => ({
+        text: sec === currentSec ? `• ${formatInterval(sec)} •` : formatInterval(sec),
+        callback_data: `pl:g:${sec}`,
+      })),
+    ],
+  };
+}
+
+async function renderPollView(db, env, lang, { simulateSec = null } = {}) {
+  const isVi = lang === 'vi';
+  const [globalIntervalSec, accounts, recipients, stats7d] = await Promise.all([
+    getGlobalPollIntervalSec(db, env),
+    listMonitoredAccountsForPolling(db, env),
+    getEffectiveRecipients(db, env),
+    getPollRunStats(db, 168),
+  ]);
+  const cronTickMinutes = getCronTickMinutes(env);
+  const budget = calculateResourceBudget({
+    accounts,
+    globalIntervalSec,
+    cronTickMinutes,
+    activeChats: recipients.length || 1,
+    avgSubreqPerAccount: stats7d.avgSubreqPerAccount,
+    simulateGlobalIntervalSec: simulateSec,
+  });
+
+  const isSim = simulateSec !== null && simulateSec !== undefined;
+  const header = isSim
+    ? isVi
+      ? `<b>🧮 Mô phỏng tài nguyên (Global = ${formatInterval(simulateSec)})</b>`
+      : `<b>🧮 Resource Simulation (Global = ${formatInterval(simulateSec)})</b>`
+    : isVi
+      ? `<b>⏱ Lập lịch Polling &amp; Tài nguyên CF Free Tier</b>`
+      : `<b>⏱ Polling Scheduler &amp; CF Free Tier Budget</b>`;
+
+  const lines = [
+    header,
+    `• Global interval: <b>${formatInterval(globalIntervalSec)}</b> · Cron tick: <b>${cronTickMinutes}m</b>`,
+    `• Accounts: <b>${budget.accountCount}</b> (global: ${budget.globalCount}, fixed: ${budget.fixedCount})`,
+    `• Risk: <b>${RISK_BADGE[budget.risk] || budget.risk}</b>`,
+    `• Polls/day: <b>${budget.pollsPerDay.toLocaleString('en-US')}</b> · Subreq/day: <b>~${budget.estSubreqPerDay.toLocaleString('en-US')}</b>`,
+    `• Burst/tick (staggered): <b>${budget.burstStaggered}/40</b> (no stagger: ${budget.burstNoStagger})`,
+    `• D1 reads/day: <b>~${budget.estD1ReadsPerDay.toLocaleString('en-US')}</b> (${budget.d1ReadsPct}%)`,
+    `• D1 writes/day: <b>~${budget.estD1WritesPerDay.toLocaleString('en-US')}</b> (${budget.d1WritesPct}%)`,
+  ];
+
+  if (budget.belowCronTickWarning) {
+    lines.push(
+      '',
+      isVi
+        ? `⚠️ <i>Global interval nhỏ hơn cron tick (${cronTickMinutes}m). Đổi <code>crons = ["*/1 * * * *"]</code> và <code>CRON_TICK_MINUTES = "1"</code> trong <code>wrangler.toml</code> nếu muốn quét nhanh hơn.</i>`
+        : `⚠️ <i>Global interval is below cron tick (${cronTickMinutes}m). Set <code>crons = ["*/1 * * * *"]</code> and <code>CRON_TICK_MINUTES = "1"</code> in <code>wrangler.toml</code> for faster ticks.</i>`
+    );
+  }
+
+  const fixedList = accounts.filter((a) => a.pollMode === 'fixed').slice(0, 6);
+  if (fixedList.length) {
+    lines.push(
+      '',
+      isVi ? '<b>📌 Tài khoản Fixed (không bị Global ghi đè):</b>' : '<b>📌 Fixed accounts (isolated from Global):</b>',
+      ...fixedList.map((a) => `• @${escapeHtml(a.username)}: <b>${formatInterval(a.pollIntervalSec || globalIntervalSec)}</b>`)
+    );
+  }
+
+  lines.push(
+    '',
+    isVi
+      ? '<i>Lệnh: /poll set 10m · /poll @user fixed 5m · /poll @user global · /poll budget 15m · /poll stats</i>'
+      : '<i>Usage: /poll set 10m · /poll @user fixed 5m · /poll @user global · /poll budget 15m · /poll stats</i>'
+  );
+
+  return {
+    text: lines.join('\n'),
+    replyMarkup: isSim ? null : buildPollKeyboard(globalIntervalSec),
+    budget,
+  };
 }
 
 async function formatAccountsList(db, env, lang) {
@@ -815,10 +927,23 @@ export async function setupTelegramWebhook(request, env, { fetchImpl = fetch } =
   await callTelegram(env.TELEGRAM_BOT_TOKEN, 'setWebhook', payload, fetchImpl);
   await callTelegram(env.TELEGRAM_BOT_TOKEN, 'setMyCommands', { commands: BOT_COMMANDS }, fetchImpl);
 
+  // Auto-save worker public origin so signed /dl buttons work without extra env config (v0.9.0)
+  let publicUrlSaved = false;
+  if (env?.STATE_DB && /^https?:\/\//i.test(origin)) {
+    try {
+      const db = await initStorage(env);
+      await setWorkerPublicUrl(db, origin);
+      publicUrlSaved = true;
+    } catch {
+      publicUrlSaved = false;
+    }
+  }
+
   return {
     webhookUrl,
     webhookSet: true,
     commandsSet: true,
+    publicUrlSaved,
     secretProtected: Boolean(secret),
     adminRestricted: parseAdminIds(env?.ADMIN_USER_ID).size > 0,
   };
@@ -1065,6 +1190,8 @@ export async function handleCallbackQuery(callbackQuery, env, { fetchImpl = fetc
     }
     const sendAsDocument = await getEffectiveSendAsDocument(db, env);
     const sensitiveMode = await getEffectiveSensitiveMode(db, env);
+    const videoConfig = await getEffectiveVideoConfig(db, env);
+    const workerPublicUrl = await getEffectiveWorkerPublicUrl(db, env);
     const includeAltText = String(env.INCLUDE_ALT_TEXT || 'false').toLowerCase() === 'true';
     await deliverTweet(tweet, { [targetChat.chatId]: tweet.media }, env, {
       fetchImpl,
@@ -1073,9 +1200,31 @@ export async function handleCallbackQuery(callbackQuery, env, { fetchImpl = fetc
       sensitiveMode,
       includeAltText,
       sendDelayMs: 0,
+      videoConfig,
+      runContext: { largeVideoUploads: 0, maxLargeVideoUploads: 5 },
+      workerPublicUrl,
     });
     await answerCallback(env, cbId, s.grabForwarded(formatChatLabel(targetChat)), false, fetchImpl);
     return { handled: true, action: 'gr:f', ok: true, tweetId, targetKey: targetChat.chatId };
+  }
+
+  if (parts[0] === 'pl' && parts[1] === 'g' && parts.length >= 3) {
+    const parsedSec = parseIntervalSeconds(parts[2]);
+    if (!parsedSec || !parsedSec.valid) {
+      await answerCallback(env, cbId, 'Invalid interval', true, fetchImpl);
+      return { handled: true, action: 'pl:g', updated: false };
+    }
+    const applied = await applyGlobalPollInterval(db, parsedSec.seconds);
+    const view = await renderPollView(db, env, lang);
+    const toast =
+      lang === 'vi'
+        ? `✅ Global: ${formatInterval(applied.intervalSec)} (${applied.globalCount} global, ${applied.fixedCount} fixed)`
+        : `✅ Global: ${formatInterval(applied.intervalSec)} (${applied.globalCount} global, ${applied.fixedCount} fixed)`;
+    await Promise.all([
+      editMessage(env, chatId, messageId, view.text, view.replyMarkup, fetchImpl),
+      answerCallback(env, cbId, toast, false, fetchImpl),
+    ]);
+    return { handled: true, action: 'pl:g', updated: true, ...applied };
   }
 
   if (parts[0] === 'ac' && parts[1] === 'add' && parts.length >= 3) {
@@ -1194,7 +1343,7 @@ export async function handleTelegramUpdate(
   const s = getBotStrings(lang);
 
   if (cmd === 'start' || cmd === 'help') {
-    await replyText(env, chatId, formatHelp(lang), fetchImpl);
+    await replyText(env, chatId, formatHelp(lang, getMaxRecipients(env)), fetchImpl);
     return { handled: true, command: cmd };
   }
 
@@ -1334,7 +1483,11 @@ export async function handleTelegramUpdate(
       s.accLastTweet(escapeHtml(row.last_tweet_id || '-')),
       s.accErrors(Number(row.consecutive_errors) || 0, Number(row.consecutive_404) || 0),
       s.accSensitive(sensitiveTag),
+      `• Poll: <b>${row.pollMode === 'fixed' ? `FIXED (${formatInterval(row.pollIntervalSec || 300)})` : 'GLOBAL'}</b>`,
     ];
+    if (row.nextScheduledPollAt) {
+      lines.push(`• Next scheduled: <code>${escapeHtml(row.nextScheduledPollAt)}</code>`);
+    }
     if (row.last_error_code || row.last_error) {
       lines.push(`• Last error: <code>${escapeHtml(row.last_error_code || '')}</code> ${escapeHtml(redactSecrets(row.last_error || '', env))}`);
     }
@@ -1385,10 +1538,184 @@ export async function handleTelegramUpdate(
     return { handled: true, command: cmd };
   }
 
-  if (cmd === 'route' || cmd === 'channels' || cmd === 'filter' || cmd === 'listchat' || cmd === 'listchats' || cmd === 'chats') {
+  if (cmd === 'route' || cmd === 'channels' || cmd === 'listchat' || cmd === 'listchats' || cmd === 'chats') {
     const view = await renderChannelListView(db, env, lang, { hydrate: true, fetchImpl });
     await replyText(env, chatId, view.text, fetchImpl, view.replyMarkup);
     return { handled: true, command: cmd };
+  }
+
+  if (cmd === 'poll') {
+    const sub = String(args[0] || '').trim().toLowerCase();
+    const isVi = lang === 'vi';
+
+    if (!sub) {
+      const view = await renderPollView(db, env, lang);
+      await replyText(env, chatId, view.text, fetchImpl, view.replyMarkup);
+      return { handled: true, command: 'poll' };
+    }
+
+    if (sub === 'set') {
+      const parsedIv = parseIntervalSeconds(args[1]);
+      if (!parsedIv || !parsedIv.valid) {
+        const msg = isVi
+          ? '❌ Chu kỳ không hợp lệ. Dùng <code>60s..86400s</code> (vd: <code>/poll set 5m</code>, <code>15m</code>, <code>1h</code>).'
+          : '❌ Invalid interval. Use <code>60s..86400s</code> (e.g., <code>/poll set 5m</code>, <code>15m</code>, <code>1h</code>).';
+        await replyText(env, chatId, msg, fetchImpl);
+        return { handled: true, command: 'poll', updated: false };
+      }
+      const applied = await applyGlobalPollInterval(db, parsedIv.seconds);
+      const view = await renderPollView(db, env, lang);
+      const prefix = isVi
+        ? `✅ Đã đặt Global interval = <b>${formatInterval(applied.intervalSec)}</b> (rải đều ${applied.globalCount} tài khoản global; giữ nguyên ${applied.fixedCount} tài khoản fixed).\n\n`
+        : `✅ Global interval set to <b>${formatInterval(applied.intervalSec)}</b> (staggered ${applied.globalCount} global account(s); kept ${applied.fixedCount} fixed account(s) unchanged).\n\n`;
+      await replyText(env, chatId, prefix + view.text, fetchImpl, view.replyMarkup);
+      return { handled: true, command: 'poll', updated: true, ...applied };
+    }
+
+    if (sub === 'budget' || sub === 'sim' || sub === 'calc') {
+      let simSec = null;
+      if (args[1]) {
+        const parsedIv = parseIntervalSeconds(args[1]);
+        if (!parsedIv || !parsedIv.valid) {
+          await replyText(
+            env,
+            chatId,
+            isVi ? '❌ Chu kỳ mô phỏng không hợp lệ (vd: <code>/poll budget 10m</code>).' : '❌ Invalid simulation interval (e.g., <code>/poll budget 10m</code>).',
+            fetchImpl
+          );
+          return { handled: true, command: 'poll_budget' };
+        }
+        simSec = parsedIv.seconds;
+      }
+      const view = await renderPollView(db, env, lang, { simulateSec: simSec });
+      await replyText(env, chatId, view.text, fetchImpl, view.replyMarkup);
+      return { handled: true, command: 'poll_budget' };
+    }
+
+    if (sub === 'stats') {
+      const [s24, s7d, accounts] = await Promise.all([
+        getPollRunStats(db, 24),
+        getPollRunStats(db, 168),
+        listMonitoredAccountsForPolling(db, env),
+      ]);
+      const globalN = accounts.filter((a) => a.pollMode === 'global').length;
+      const fixedN = accounts.filter((a) => a.pollMode === 'fixed').length;
+      const lines = [
+        isVi ? '<b>📊 Thống kê Polling</b>' : '<b>📊 Polling Stats</b>',
+        `• Accounts: <b>${accounts.length}</b> (global: ${globalN}, fixed: ${fixedN})`,
+        '',
+        `<b>24h</b>: runs=${s24.runsCount} · fetched=${s24.totalFetched} · delivered=${s24.totalDelivered} · failed=${s24.totalFailed} · deferred=${s24.totalDeferred}`,
+        `• avg subreq/run: <b>${s24.avgSubrequests}</b> · avg time: <b>${s24.avgDurationMs}ms</b>`,
+        '',
+        `<b>7d</b>: runs=${s7d.runsCount} · fetched=${s7d.totalFetched} · delivered=${s7d.totalDelivered} · failed=${s7d.totalFailed} · deferred=${s7d.totalDeferred}`,
+        `• avg subreq/run: <b>${s7d.avgSubrequests}</b> · avg subreq/acc: <b>${s7d.avgSubreqPerAccount}</b>`,
+      ];
+      await replyText(env, chatId, lines.join('\n'), fetchImpl);
+      return { handled: true, command: 'poll_stats' };
+    }
+
+    // Per-account mode: /poll @user fixed <interval> | /poll @user global
+    const target = sub.replace(/^@+/, '');
+    const modeArg = String(args[1] || '').trim().toLowerCase();
+    if (modeArg === 'global' || modeArg === 'fixed') {
+      let intervalSec = null;
+      if (modeArg === 'fixed') {
+        const parsedIv = parseIntervalSeconds(args[2]);
+        if (!parsedIv || !parsedIv.valid) {
+          await replyText(
+            env,
+            chatId,
+            isVi ? 'Cách dùng: <code>/poll @user fixed 5m</code> (60s..86400s)' : 'Usage: <code>/poll @user fixed 5m</code> (60s..86400s)',
+            fetchImpl
+          );
+          return { handled: true, command: 'poll', updated: false };
+        }
+        intervalSec = parsedIv.seconds;
+      }
+      const res = await setAccountPollMode(db, target, { mode: modeArg, intervalSec });
+      if (!res.updated) {
+        await replyText(env, chatId, s.accountNotFound(escapeHtml(target)), fetchImpl);
+        return { handled: true, command: 'poll', updated: false };
+      }
+      const confirm =
+        modeArg === 'fixed'
+          ? isVi
+            ? `✅ Đã đặt <b>@${escapeHtml(res.username)}</b> sang chế độ <b>FIXED (${formatInterval(res.pollIntervalSec)})</b> — không bị ảnh hưởng khi đổi Global.`
+            : `✅ Set <b>@${escapeHtml(res.username)}</b> to <b>FIXED (${formatInterval(res.pollIntervalSec)})</b> — isolated from Global changes.`
+          : isVi
+            ? `✅ Đã chuyển <b>@${escapeHtml(res.username)}</b> về chế độ <b>GLOBAL</b>.`
+            : `✅ Switched <b>@${escapeHtml(res.username)}</b> back to <b>GLOBAL</b> mode.`;
+      await replyText(env, chatId, confirm, fetchImpl);
+      return { handled: true, command: 'poll', updated: true, ...res };
+    }
+
+    await replyText(
+      env,
+      chatId,
+      isVi
+        ? 'Cách dùng:\n• <code>/poll</code>\n• <code>/poll set 10m</code>\n• <code>/poll @user fixed 5m</code>\n• <code>/poll @user global</code>\n• <code>/poll budget [15m]</code>\n• <code>/poll stats</code>'
+        : 'Usage:\n• <code>/poll</code>\n• <code>/poll set 10m</code>\n• <code>/poll @user fixed 5m</code>\n• <code>/poll @user global</code>\n• <code>/poll budget [15m]</code>\n• <code>/poll stats</code>',
+      fetchImpl
+    );
+    return { handled: true, command: 'poll' };
+  }
+
+  if (cmd === 'video') {
+    const isVi = lang === 'vi';
+    const sub = String(args[0] || '').trim().toLowerCase();
+    const renderStatus = async (prefix = '') => {
+      const cfg = await getEffectiveVideoConfig(db, env);
+      const pubUrl = await getEffectiveWorkerPublicUrl(db, env);
+      const dlTag = pubUrl && env?.TRIGGER_KEY ? 'ON' : 'OFF (run /setup-webhook)';
+      const lines = [
+        prefix + (isVi ? '<b>🎬 Cấu hình Video Upload (v0.9.0)</b>' : '<b>🎬 Video Upload Settings (v0.9.0)</b>'),
+        `• Mode: <b>${cfg.mode.toUpperCase()}</b> (best / eco / off)`,
+        `• Max streaming upload: <b>${cfg.maxUploadMb} MB</b> (20..45 MB)`,
+        `• Large uploads/cron: <b>${cfg.maxLargeUploadsPerRun}</b>`,
+        `• Download button (<code>/dl</code>): <b>${dlTag}</b>`,
+        '',
+        isVi
+          ? '<i>Cách dùng: /video mode best|eco|off · /video max 20-45</i>'
+          : '<i>Usage: /video mode best|eco|off · /video max 20-45</i>',
+      ];
+      return lines.join('\n');
+    };
+
+    if (!sub) {
+      await replyText(env, chatId, await renderStatus(), fetchImpl);
+      return { handled: true, command: 'video' };
+    }
+    if (sub === 'mode') {
+      const chosen = normalizeVideoUploadMode(args[1]);
+      if (!chosen) {
+        await replyText(env, chatId, 'Usage: <code>/video mode best|eco|off</code>', fetchImpl);
+        return { handled: true, command: 'video', updated: false };
+      }
+      await setVideoUploadMode(db, chosen);
+      await replyText(
+        env,
+        chatId,
+        await renderStatus(`✅ Mode → <b>${chosen.toUpperCase()}</b>\n\n`),
+        fetchImpl
+      );
+      return { handled: true, command: 'video', updated: true, mode: chosen };
+    }
+    if (sub === 'max') {
+      const saved = await setVideoMaxUploadMb(db, args[1]);
+      if (!saved) {
+        await replyText(env, chatId, 'Usage: <code>/video max 20-45</code>', fetchImpl);
+        return { handled: true, command: 'video', updated: false };
+      }
+      await replyText(
+        env,
+        chatId,
+        await renderStatus(`✅ Max upload → <b>${saved} MB</b>\n\n`),
+        fetchImpl
+      );
+      return { handled: true, command: 'video', updated: true, maxUploadMb: saved };
+    }
+    await replyText(env, chatId, await renderStatus(), fetchImpl);
+    return { handled: true, command: 'video' };
   }
 
   if (cmd === 'sensitive' || cmd === 'spoiler') {
@@ -1532,6 +1859,8 @@ export async function handleTelegramUpdate(
       }
       const sendAsDocument = await getEffectiveSendAsDocument(db, env);
       const sensitiveMode = await getEffectiveSensitiveMode(db, env);
+      const videoConfig = await getEffectiveVideoConfig(db, env);
+      const workerPublicUrl = await getEffectiveWorkerPublicUrl(db, env);
       const includeAltText = String(env.INCLUDE_ALT_TEXT || 'false').toLowerCase() === 'true';
       await deliverTweet(tweet, { [String(chatId)]: tweet.media }, env, {
         fetchImpl,
@@ -1540,6 +1869,9 @@ export async function handleTelegramUpdate(
         sensitiveMode,
         includeAltText,
         sendDelayMs: 0,
+        videoConfig,
+        runContext: { largeVideoUploads: 0, maxLargeVideoUploads: 5 },
+        workerPublicUrl,
       });
       const activeChats = await listRecipientChats(db, env, { includeDisabled: false });
       if (activeChats.length) {

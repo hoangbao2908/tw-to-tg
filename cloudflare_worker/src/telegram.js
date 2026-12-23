@@ -1,13 +1,34 @@
 import { normalizePhotoUrl, probeMedia, videoCandidates } from './fx.js';
 import { ErrorCodes, computeBackoffMs, fetchWithTimeout, sleep } from './retry.js';
-import { redactSecrets } from './security.js';
+import { redactSecrets, signDownloadUrl } from './security.js';
 import { parseRecipientTarget } from './storage.js';
 
+const USER_AGENT = 'Mozilla/5.0 (compatible; TwitterHarvestWorker/2.0)';
+const DEFAULT_TG_API_BASE = 'https://api.telegram.org';
 const MAX_CAPTION_LEN = 1024;
 const MAX_URL_VIDEO_BYTES = 19 * 1024 * 1024; // Telegram URL-fetch limit is ~20 MB
 const MAX_PHOTO_UPLOAD_BYTES = 10 * 1024 * 1024; // Telegram sendPhoto upload limit
 const MAX_DOCUMENT_BYTES = 45 * 1024 * 1024;
+const MAX_THUMBNAIL_BYTES = 200 * 1024; // Telegram thumbnail limit is 200 KB
 const MAX_INLINE_RETRY_AFTER_SEC = 10;
+const STREAM_UPLOAD_TIMEOUT_MS = 60000;
+const textEncoder = new TextEncoder();
+
+export function getTelegramApiBaseUrl(env) {
+  const raw = String(env?.TELEGRAM_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (!raw) return DEFAULT_TG_API_BASE;
+  try {
+    const parsed = new URL(raw);
+    const isLocalHttp =
+      parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+    if (parsed.protocol === 'https:' || isLocalHttp) {
+      return parsed.origin + parsed.pathname.replace(/\/+$/, '');
+    }
+  } catch {
+    // fall through to default
+  }
+  return DEFAULT_TG_API_BASE;
+}
 
 const MIME_BY_EXT = {
   jpg: 'image/jpeg',
@@ -95,6 +116,8 @@ const STRINGS = {
     viewOriginal: 'View on X',
     viewShort: 'View post',
     playFullVideo: '▶️ Play full video',
+    downloadMp4: '⬇️ Download MP4',
+    downloadHd: (size) => (size ? `⬇️ Download HD (${size})` : '⬇️ Download HD'),
     openOnX: '🔗 Open on X',
     openPhoto: '🖼️ Open original photo',
     originalDoc: '📎 Original uncompressed file',
@@ -108,6 +131,8 @@ const STRINGS = {
     viewOriginal: 'Xem bài gốc trên X',
     viewShort: 'Xem bài gốc',
     playFullVideo: '▶️ Xem video đầy đủ',
+    downloadMp4: '⬇️ Tải MP4',
+    downloadHd: (size) => (size ? `⬇️ Tải bản HD (${size})` : '⬇️ Tải bản HD'),
     openOnX: '🔗 Mở trên X',
     openPhoto: '🖼️ Mở ảnh gốc',
     originalDoc: '📎 File gốc không nén',
@@ -224,9 +249,10 @@ export async function callTelegram(
   body,
   fetchImpl = fetch,
   isFormData = false,
-  { maxAttempts = 3, baseDelayMs = 400, timeoutMs = 25000 } = {}
+  { maxAttempts = 3, baseDelayMs = 400, timeoutMs = 25000, apiBaseUrl = DEFAULT_TG_API_BASE } = {}
 ) {
-  const url = `https://api.telegram.org/bot${botToken}/${method}`;
+  const base = String(apiBaseUrl || DEFAULT_TG_API_BASE).replace(/\/+$/, '');
+  const url = `${base}/bot${botToken}/${method}`;
   let lastError = null;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -330,7 +356,7 @@ async function sendOversizedLinkCard(
   fetchImpl,
   language = 'en',
   buttonLabelOverride = null,
-  { useSpoiler = false, includeAltText = false } = {}
+  { useSpoiler = false, includeAltText = false, downloadUrl = null, apiBaseUrl = DEFAULT_TG_API_BASE } = {}
 ) {
   const s = getStrings(language);
   const facts = [formatSize(sizeBytes), media.duration ? `${Math.round(media.duration)}s` : ''].filter(Boolean);
@@ -339,7 +365,16 @@ async function sendOversizedLinkCard(
   const keyboard = [];
   if (playUrl) {
     const label = buttonLabelOverride || `${s.playFullVideo}${sizeBytes ? ` (${formatSize(sizeBytes)})` : ''}`;
-    keyboard.push([{ text: label, url: playUrl }]);
+    if (downloadUrl) {
+      keyboard.push([
+        { text: label, url: playUrl },
+        { text: s.downloadMp4, url: downloadUrl },
+      ]);
+    } else {
+      keyboard.push([{ text: label, url: playUrl }]);
+    }
+  } else if (downloadUrl) {
+    keyboard.push([{ text: s.downloadMp4, url: downloadUrl }]);
   }
   keyboard.push([{ text: s.openOnX, url: tweet.url }]);
 
@@ -355,7 +390,7 @@ async function sendOversizedLinkCard(
         target,
         useSpoiler
       );
-      return await callTelegram(botToken, 'sendPhoto', payload, fetchImpl);
+      return await callTelegram(botToken, 'sendPhoto', payload, fetchImpl, false, { apiBaseUrl });
     } catch (err) {
       if (isCriticalOrStopError(err)) throw err;
       // fall through to sendMessage without thumbnail
@@ -372,7 +407,7 @@ async function sendOversizedLinkCard(
     target,
     false
   );
-  return callTelegram(botToken, 'sendMessage', msgPayload, fetchImpl);
+  return callTelegram(botToken, 'sendMessage', msgPayload, fetchImpl, false, { apiBaseUrl });
 }
 
 async function downloadAndValidate(url, mediaType, maxBytes, fetchImpl) {
@@ -423,7 +458,8 @@ async function sendOrigPhotoDocument(
   media,
   fetchImpl,
   language = 'en',
-  fileIdCache = null
+  fileIdCache = null,
+  apiBaseUrl = DEFAULT_TG_API_BASE
 ) {
   const s = getStrings(language);
   const cacheKey = `doc:${media.mediaId}`;
@@ -437,7 +473,7 @@ async function sendOrigPhotoDocument(
       target,
       false
     );
-    await callTelegram(botToken, 'sendDocument', payload, fetchImpl);
+    await callTelegram(botToken, 'sendDocument', payload, fetchImpl, false, { apiBaseUrl });
     return;
   }
 
@@ -447,7 +483,7 @@ async function sendOrigPhotoDocument(
   applyTargetAndSpoiler(form, target, false, true);
   form.append('caption', `${s.originalDoc} — @${tweet.username}`);
   form.append('document', dl.blob, `${tweet.username}_${tweet.tweetId}_${media.mediaId}.${dl.ext}`);
-  const resp = await callTelegram(botToken, 'sendDocument', form, fetchImpl, true);
+  const resp = await callTelegram(botToken, 'sendDocument', form, fetchImpl, true, { apiBaseUrl });
   const fid = extractFileId(resp, 'doc');
   if (fid && fileIdCache) fileIdCache.set(cacheKey, fid);
 }
@@ -460,7 +496,7 @@ async function sendSinglePhotoWithFallback(
   caption,
   fetchImpl,
   lang,
-  { sendAsDoc = false, useSpoiler = false, includeAltText = false, fileIdCache = null } = {}
+  { sendAsDoc = false, useSpoiler = false, includeAltText = false, fileIdCache = null, apiBaseUrl = DEFAULT_TG_API_BASE } = {}
 ) {
   const s = getStrings(lang);
   const origUrl = normalizePhotoUrl(photo.url, 'orig');
@@ -482,7 +518,7 @@ async function sendSinglePhotoWithFallback(
   // 0) Reuse Telegram file_id across recipients (#8)
   if (cachedId) {
     try {
-      await callTelegram(botToken, 'sendPhoto', { ...basePayload, photo: cachedId }, fetchImpl);
+      await callTelegram(botToken, 'sendPhoto', { ...basePayload, photo: cachedId }, fetchImpl, false, { apiBaseUrl });
       return 'sent';
     } catch (err) {
       if (isCriticalOrStopError(err)) throw err;
@@ -491,7 +527,7 @@ async function sendSinglePhotoWithFallback(
 
   // 1) Try primary URL
   try {
-    const resp = await callTelegram(botToken, 'sendPhoto', { ...basePayload, photo: primaryUrl }, fetchImpl);
+    const resp = await callTelegram(botToken, 'sendPhoto', { ...basePayload, photo: primaryUrl }, fetchImpl, false, { apiBaseUrl });
     const fid = extractFileId(resp, 'photo');
     if (fid && fileIdCache) fileIdCache.set(cacheKey, fid);
     return 'sent';
@@ -502,7 +538,7 @@ async function sendSinglePhotoWithFallback(
   // 2) Try large URL if primary was orig
   if (primaryUrl !== largeUrl) {
     try {
-      const resp = await callTelegram(botToken, 'sendPhoto', { ...basePayload, photo: largeUrl }, fetchImpl);
+      const resp = await callTelegram(botToken, 'sendPhoto', { ...basePayload, photo: largeUrl }, fetchImpl, false, { apiBaseUrl });
       const fid = extractFileId(resp, 'photo');
       if (fid && fileIdCache) fileIdCache.set(cacheKey, fid);
       return 'sent';
@@ -522,7 +558,7 @@ async function sendSinglePhotoWithFallback(
         form.append('parse_mode', 'HTML');
       }
       form.append('photo', dl.blob, `${tweet.username}_${tweet.tweetId}_${photo.mediaId}.${dl.ext}`);
-      const resp = await callTelegram(botToken, 'sendPhoto', form, fetchImpl, true);
+      const resp = await callTelegram(botToken, 'sendPhoto', form, fetchImpl, true, { apiBaseUrl });
       const fid = extractFileId(resp, 'photo');
       if (fid && fileIdCache) fileIdCache.set(cacheKey, fid);
       return 'sent';
@@ -544,7 +580,7 @@ async function sendSinglePhotoWithFallback(
         form.append('parse_mode', 'HTML');
       }
       form.append('document', dl.blob, `${tweet.username}_${tweet.tweetId}_${photo.mediaId}.${dl.ext}`);
-      const resp = await callTelegram(botToken, 'sendDocument', form, fetchImpl, true);
+      const resp = await callTelegram(botToken, 'sendDocument', form, fetchImpl, true, { apiBaseUrl });
       const fid = extractFileId(resp, 'doc');
       if (fid && fileIdCache) fileIdCache.set(`doc:${photo.mediaId}`, fid);
       return 'sent';
@@ -568,9 +604,326 @@ async function sendSinglePhotoWithFallback(
     fetchImpl,
     lang,
     s.openPhoto,
-    { useSpoiler, includeAltText }
+    { useSpoiler, includeAltText, apiBaseUrl }
   );
   return 'link';
+}
+
+async function fetchOptionalThumbnailBytes(thumbnailUrl, fetchImpl) {
+  if (!thumbnailUrl) return null;
+  try {
+    const thumbUrl = normalizePhotoUrl(thumbnailUrl, 'thumb');
+    const res = await fetchWithTimeout(
+      thumbUrl,
+      { headers: { 'User-Agent': USER_AGENT } },
+      { timeoutMs: 8000, fetchImpl }
+    );
+    if (!res.ok) return null;
+    const cl = Number(res.headers.get('content-length') || 0);
+    if (cl > MAX_THUMBNAIL_BYTES) return null;
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.byteLength === 0 || bytes.byteLength > MAX_THUMBNAIL_BYTES) return null;
+    if (!validateMagicBytes(bytes, 'photo')) return null;
+    return bytes;
+  } catch (err) {
+    if (err?.isBudgetExceeded) throw err;
+    return null;
+  }
+}
+
+function concatUint8Arrays(chunks) {
+  let total = 0;
+  for (const c of chunks) total += c.byteLength;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out;
+}
+
+async function readMagicPrefix(reader, minBytes = 12, maxPrefixBytes = 64 * 1024) {
+  const chunks = [];
+  let total = 0;
+  while (total < minBytes) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value || value.byteLength === 0) continue;
+    const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+    chunks.push(chunk);
+    total += chunk.byteLength;
+    if (total > maxPrefixBytes) break;
+  }
+  return concatUint8Arrays(chunks);
+}
+
+function buildTextFieldBytes(boundary, name, value) {
+  return textEncoder.encode(
+    `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${String(value)}\r\n`
+  );
+}
+
+export async function sendSingleVideoStream(
+  botToken,
+  target,
+  tweet,
+  video,
+  videoUrl,
+  maxUploadBytes,
+  caption,
+  fetchImpl,
+  {
+    useSpoiler = false,
+    replyMarkup = null,
+    apiBaseUrl = DEFAULT_TG_API_BASE,
+    includeThumbnail = true,
+  } = {}
+) {
+  // Step 1: GET upstream MP4 and validate headers BEFORE opening Telegram POST
+  const upstreamRes = await fetchWithTimeout(
+    videoUrl,
+    { headers: { 'User-Agent': USER_AGENT } },
+    { timeoutMs: 25000, fetchImpl }
+  );
+  if (upstreamRes.status === 403 || upstreamRes.status === 404 || upstreamRes.status === 410) {
+    await upstreamRes.body?.cancel?.().catch(() => {});
+    const err = new Error(`Video URL expired (${upstreamRes.status})`);
+    err.errorCode = ErrorCodes.MEDIA_EXPIRED;
+    err.expired = true;
+    throw err;
+  }
+  if (!upstreamRes.ok) {
+    await upstreamRes.body?.cancel?.().catch(() => {});
+    const err = new Error(`Video GET failed (${upstreamRes.status})`);
+    err.errorCode = ErrorCodes.MEDIA_INVALID_TYPE;
+    throw err;
+  }
+  const contentType = String(upstreamRes.headers.get('content-type') || '').toLowerCase();
+  if (contentType.includes('text/html') || contentType.includes('application/json')) {
+    await upstreamRes.body?.cancel?.().catch(() => {});
+    const err = new Error(`Unexpected content-type for video: ${contentType}`);
+    err.errorCode = ErrorCodes.MEDIA_BAD_MAGIC_BYTES;
+    throw err;
+  }
+  const contentLengthHeader = upstreamRes.headers.get('content-length');
+  const videoContentLength = Number(contentLengthHeader);
+  if (
+    !contentLengthHeader ||
+    !Number.isSafeInteger(videoContentLength) ||
+    videoContentLength <= 0
+  ) {
+    await upstreamRes.body?.cancel?.().catch(() => {});
+    const err = new Error('Video response missing valid Content-Length header');
+    err.errorCode = ErrorCodes.MEDIA_INVALID_TYPE;
+    throw err;
+  }
+  if (videoContentLength > maxUploadBytes) {
+    await upstreamRes.body?.cancel?.().catch(() => {});
+    const err = new Error(`Video exceeds max upload limit (${videoContentLength} > ${maxUploadBytes})`);
+    err.errorCode = ErrorCodes.MEDIA_TOO_LARGE;
+    throw err;
+  }
+  if (!upstreamRes.body || typeof upstreamRes.body.getReader !== 'function') {
+    const err = new Error('Video response body is not streamable');
+    err.errorCode = ErrorCodes.MEDIA_INVALID_TYPE;
+    throw err;
+  }
+
+  // Step 2: Check first 12 bytes for MP4 'ftyp' magic signature BEFORE calling Telegram
+  const reader = upstreamRes.body.getReader();
+  let firstBytes;
+  try {
+    firstBytes = await readMagicPrefix(reader, 12);
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    throw err;
+  }
+  if (!validateMagicBytes(firstBytes, 'video')) {
+    await reader.cancel().catch(() => {});
+    const err = new Error('Invalid magic bytes for video stream');
+    err.errorCode = ErrorCodes.MEDIA_BAD_MAGIC_BYTES;
+    throw err;
+  }
+
+  // Step 3: Optional thumbnail (<= 200 KB JPEG)
+  let thumbBytes = null;
+  if (includeThumbnail && video.thumbnailUrl) {
+    thumbBytes = await fetchOptionalThumbnailBytes(video.thumbnailUrl, fetchImpl);
+  }
+
+  // Step 4: Build multipart boundaries & calculate exact totalBytes
+  const uuid =
+    typeof crypto?.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '')
+      : `${Date.now().toString(16)}${Math.random().toString(16).slice(2)}`;
+  const boundary = `----twtotg${uuid}`;
+
+  const preambleParts = [
+    buildTextFieldBytes(boundary, 'chat_id', target.chatId),
+    buildTextFieldBytes(boundary, 'supports_streaming', 'true'),
+  ];
+  if (target.threadId) {
+    preambleParts.push(buildTextFieldBytes(boundary, 'message_thread_id', target.threadId));
+  }
+  if (useSpoiler) {
+    preambleParts.push(buildTextFieldBytes(boundary, 'has_spoiler', 'true'));
+  }
+  if (caption) {
+    preambleParts.push(buildTextFieldBytes(boundary, 'caption', caption));
+    preambleParts.push(buildTextFieldBytes(boundary, 'parse_mode', 'HTML'));
+  }
+  if (video.width > 0) {
+    preambleParts.push(buildTextFieldBytes(boundary, 'width', video.width));
+  }
+  if (video.height > 0) {
+    preambleParts.push(buildTextFieldBytes(boundary, 'height', video.height));
+  }
+  if (video.duration > 0) {
+    preambleParts.push(buildTextFieldBytes(boundary, 'duration', Math.round(video.duration)));
+  }
+  if (replyMarkup) {
+    preambleParts.push(buildTextFieldBytes(boundary, 'reply_markup', JSON.stringify(replyMarkup)));
+  }
+  const preambleBytes = concatUint8Arrays(preambleParts);
+
+  const thumbPartBytes = thumbBytes
+    ? concatUint8Arrays([
+        textEncoder.encode(
+          `--${boundary}\r\nContent-Disposition: form-data; name="thumbnail"; filename="thumb.jpg"\r\nContent-Type: image/jpeg\r\n\r\n`
+        ),
+        thumbBytes,
+        textEncoder.encode('\r\n'),
+      ])
+    : new Uint8Array(0);
+
+  const safeFilename = `${String(tweet.username || 'x').replace(/[^A-Za-z0-9_]/g, '')}_${tweet.tweetId}_${video.mediaId}.mp4`;
+  const videoHeaderBytes = textEncoder.encode(
+    `--${boundary}\r\nContent-Disposition: form-data; name="video"; filename="${safeFilename}"\r\nContent-Type: video/mp4\r\n\r\n`
+  );
+  const epilogueBytes = textEncoder.encode(`\r\n--${boundary}--\r\n`);
+  const totalBytes =
+    preambleBytes.byteLength +
+    thumbPartBytes.byteLength +
+    videoHeaderBytes.byteLength +
+    videoContentLength +
+    epilogueBytes.byteLength;
+
+  const base = String(apiBaseUrl || DEFAULT_TG_API_BASE).replace(/\/+$/, '');
+  const tgUrl = `${base}/bot${botToken}/sendVideo`;
+
+  // Step 5 & 6: Stream multipart body WITHOUT buffering full video; maxAttempts = 1 (single-use stream)
+  let tgRes;
+  if (typeof FixedLengthStream === 'function') {
+    const { readable, writable } = new FixedLengthStream(totalBytes);
+    const writer = writable.getWriter();
+
+    const pumpPromise = (async () => {
+      let sentVideoBytes = 0;
+      try {
+        await writer.write(preambleBytes);
+        if (thumbPartBytes.byteLength > 0) await writer.write(thumbPartBytes);
+        await writer.write(videoHeaderBytes);
+        if (firstBytes.byteLength > 0) {
+          sentVideoBytes += firstBytes.byteLength;
+          await writer.write(firstBytes);
+        }
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+          sentVideoBytes += chunk.byteLength;
+          await writer.write(chunk);
+        }
+        if (sentVideoBytes !== videoContentLength) {
+          throw new Error(`Video stream length mismatch (${sentVideoBytes} != ${videoContentLength})`);
+        }
+        await writer.write(epilogueBytes);
+        await writer.close();
+      } catch (err) {
+        await reader.cancel().catch(() => {});
+        await writer.abort(err).catch(() => {});
+        throw err;
+      }
+    })();
+
+    const tgPromise = fetchWithTimeout(
+      tgUrl,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': `multipart/form-data; boundary=${boundary}`,
+        },
+        body: readable,
+      },
+      { timeoutMs: STREAM_UPLOAD_TIMEOUT_MS, fetchImpl }
+    ).catch(async (err) => {
+      await reader.cancel().catch(() => {});
+      await writer.abort(err).catch(() => {});
+      throw err;
+    });
+
+    [tgRes] = await Promise.all([tgPromise, pumpPromise]);
+  } else {
+    // Node.js 22+ fallback for local tests
+    const readable = new ReadableStream({
+      async start(controller) {
+        let sentVideoBytes = 0;
+        try {
+          controller.enqueue(preambleBytes);
+          if (thumbPartBytes.byteLength > 0) controller.enqueue(thumbPartBytes);
+          controller.enqueue(videoHeaderBytes);
+          if (firstBytes.byteLength > 0) {
+            sentVideoBytes += firstBytes.byteLength;
+            controller.enqueue(firstBytes);
+          }
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value || value.byteLength === 0) continue;
+            const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+            sentVideoBytes += chunk.byteLength;
+            controller.enqueue(chunk);
+          }
+          if (sentVideoBytes !== videoContentLength) {
+            throw new Error(`Video stream length mismatch (${sentVideoBytes} != ${videoContentLength})`);
+          }
+          controller.enqueue(epilogueBytes);
+          controller.close();
+        } catch (err) {
+          await reader.cancel().catch(() => {});
+          controller.error(err);
+        }
+      },
+      async cancel() {
+        await reader.cancel().catch(() => {});
+      },
+    });
+
+    tgRes = await fetchWithTimeout(
+      tgUrl,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': `multipart/form-data; boundary=${boundary}`,
+          'Content-Length': String(totalBytes),
+        },
+        body: readable,
+        duplex: 'half',
+      },
+      { timeoutMs: STREAM_UPLOAD_TIMEOUT_MS, fetchImpl }
+    );
+  }
+
+  const payload = await tgRes.json().catch(() => ({}));
+  if (tgRes.ok && payload?.ok) return payload;
+  const err = classifyTelegramError(tgRes.status, payload?.description || tgRes.statusText, 'sendVideo');
+  err.message = redactSecrets(err.message, { TELEGRAM_BOT_TOKEN: botToken });
+  if (tgRes.status === 429) {
+    err.retryAfter = Number(payload?.parameters?.retry_after || 3);
+  }
+  throw err;
 }
 
 async function sendSingleVideoWithFallback(
@@ -584,11 +937,22 @@ async function sendSingleVideoWithFallback(
   caption,
   fetchImpl,
   lang,
-  { useSpoiler = false, includeAltText = false, fileIdCache = null } = {}
+  {
+    useSpoiler = false,
+    includeAltText = false,
+    fileIdCache = null,
+    hdDownloadUrl = null,
+    hdOriginalSize = 0,
+    downloadUrl = null,
+    apiBaseUrl = DEFAULT_TG_API_BASE,
+  } = {}
 ) {
   const s = getStrings(lang);
   const cacheKey = `video:${video.mediaId}`;
   const cachedId = fileIdCache?.get(cacheKey);
+  const hdMarkup = hdDownloadUrl
+    ? { inline_keyboard: [[{ text: s.downloadHd(formatSize(hdOriginalSize)), url: hdDownloadUrl }]] }
+    : null;
 
   if (cachedId) {
     try {
@@ -598,11 +962,12 @@ async function sendSingleVideoWithFallback(
           caption,
           parse_mode: 'HTML',
           supports_streaming: true,
+          ...(hdMarkup ? { reply_markup: hdMarkup } : {}),
         },
         target,
         useSpoiler
       );
-      await callTelegram(botToken, 'sendVideo', payload, fetchImpl);
+      await callTelegram(botToken, 'sendVideo', payload, fetchImpl, false, { apiBaseUrl });
       return 'sent';
     } catch (err) {
       if (isCriticalOrStopError(err)) throw err;
@@ -617,6 +982,7 @@ async function sendSingleVideoWithFallback(
           caption,
           parse_mode: 'HTML',
           supports_streaming: true,
+          ...(hdMarkup ? { reply_markup: hdMarkup } : {}),
         },
         target,
         useSpoiler
@@ -626,7 +992,7 @@ async function sendSingleVideoWithFallback(
       if (video.duration > 0) payload.duration = Math.round(video.duration);
       if (video.thumbnailUrl) payload.thumbnail = normalizePhotoUrl(video.thumbnailUrl, 'thumb');
 
-      const resp = await callTelegram(botToken, 'sendVideo', payload, fetchImpl);
+      const resp = await callTelegram(botToken, 'sendVideo', payload, fetchImpl, false, { apiBaseUrl });
       const fid = extractFileId(resp, 'video');
       if (fid && fileIdCache) fileIdCache.set(cacheKey, fid);
       return 'sent';
@@ -646,7 +1012,7 @@ async function sendSingleVideoWithFallback(
     fetchImpl,
     lang,
     null,
-    { useSpoiler, includeAltText }
+    { useSpoiler, includeAltText, downloadUrl, apiBaseUrl }
   );
   return 'link';
 }
@@ -665,12 +1031,37 @@ async function deliverTweetToChat(
     useSpoiler = false,
     includeAltText = false,
     fileIdCache = null,
+    videoConfig = { mode: 'best', maxUploadMb: 40, maxLargeUploadsPerRun: 1 },
+    runContext = null,
+    workerPublicUrl = '',
+    env = {},
+    budget = null,
+    apiBaseUrl = DEFAULT_TG_API_BASE,
   }
 ) {
   const target = parseRecipientTarget(targetKey);
   const delivered = {};
   const failed = [];
+  const deferredMediaIds = [];
   const s = getStrings(lang);
+
+  const vMode = videoConfig?.mode === 'eco' || videoConfig?.mode === 'off' ? videoConfig.mode : 'best';
+  const maxUploadMb = Math.min(45, Math.max(20, Number(videoConfig?.maxUploadMb) || 40));
+  const maxUploadBytes = vMode === 'off' ? MAX_URL_VIDEO_BYTES : maxUploadMb * 1024 * 1024;
+  const dlTtlDays = Math.max(1, Math.min(30, Number(env?.DOWNLOAD_LINK_TTL_DAYS) || 7));
+
+  const buildDlUrl = async (videoItem, rawVideoUrl) => {
+    if (!workerPublicUrl || !rawVideoUrl) return null;
+    return signDownloadUrl({
+      workerPublicUrl,
+      videoUrl: rawVideoUrl,
+      tweetId: tweet.tweetId,
+      username: tweet.authorUsername || tweet.username,
+      mediaId: videoItem.mediaId,
+      ttlDays: dlTtlDays,
+      env,
+    });
+  };
 
   const spoilerDocNote = useSpoiler && sendAsDoc && pendingMedia.some((m) => m.type === 'photo')
     ? s.spoilerDocSkipped
@@ -691,37 +1082,142 @@ async function deliverTweetToChat(
   const videos = pendingMedia.filter((m) => m.type === 'video');
   const gifs = pendingMedia.filter((m) => m.type === 'gif');
 
-  // Probe videos upfront (up to 5 MP4 variants, plus zero-length fallback #9)
+  // 3-Tier Lazy Probe for videos (v0.9.0)
   const readyVideos = [];
+  const streamVideos = [];
   const oversizedVideos = [];
   for (const v of videos) {
     const candidates = videoCandidates(v);
     const playUrl = candidates[0]?.url || v.url;
+    const cachedVideoId = fileIdCache?.get(`video:${v.mediaId}`);
+
+    if (cachedVideoId) {
+      readyVideos.push({
+        media: v,
+        chosenUrl: null,
+        playUrl,
+        maxSeenSize: 0,
+        hdOriginalUrl: null,
+        hdOriginalSize: 0,
+        probedCandidates: [],
+      });
+      continue;
+    }
+
     let chosenUrl = null;
+    let chosenSize = 0;
+    let chosenIsStream = false;
     let zeroLengthUrl = null;
     let maxSeenSize = 0;
+    let highestSkippedSize = 0;
     let expired = false;
+    let skippedHigher = false;
+    let nextProbeIdx = 0;
 
-    for (const cand of candidates.slice(0, 5)) {
-      const info = await probeMedia(cand.url, fetchImpl);
-      if (info.expired) {
-        expired = true;
-        break;
+    if (vMode === 'best') {
+      // Lazy probe: stop at the FIRST (highest-bitrate) variant <= maxUploadBytes
+      for (let idx = 0; idx < Math.min(candidates.length, 5); idx++) {
+        nextProbeIdx = idx + 1;
+        const cand = candidates[idx];
+        const info = await probeMedia(cand.url, fetchImpl);
+        if (info.expired) {
+          expired = true;
+          break;
+        }
+        if (info.contentLength > 0) {
+          maxSeenSize = Math.max(maxSeenSize, info.contentLength);
+          if (info.contentLength <= maxUploadBytes) {
+            chosenUrl = cand.url;
+            chosenSize = info.contentLength;
+            chosenIsStream = info.contentLength > MAX_URL_VIDEO_BYTES;
+            break;
+          }
+          if (idx === 0) {
+            skippedHigher = true;
+            highestSkippedSize = info.contentLength;
+          }
+        } else if (info.ok && !zeroLengthUrl) {
+          zeroLengthUrl = cand.url;
+        }
       }
-      if (info.contentLength > 0 && info.contentLength <= MAX_URL_VIDEO_BYTES) {
-        chosenUrl = cand.url;
-        break;
+    } else if (vMode === 'eco') {
+      // Prefer <= 19 MB URL variant first; fall back to streaming 19..maxUploadBytes
+      let streamCandidate = null;
+      for (let idx = 0; idx < Math.min(candidates.length, 5); idx++) {
+        nextProbeIdx = idx + 1;
+        const cand = candidates[idx];
+        const info = await probeMedia(cand.url, fetchImpl);
+        if (info.expired) {
+          expired = true;
+          break;
+        }
+        if (info.contentLength > 0) {
+          maxSeenSize = Math.max(maxSeenSize, info.contentLength);
+          if (info.contentLength <= MAX_URL_VIDEO_BYTES) {
+            chosenUrl = cand.url;
+            chosenSize = info.contentLength;
+            chosenIsStream = false;
+            if (idx > 0 && highestSkippedSize > 0) skippedHigher = true;
+            break;
+          }
+          if (info.contentLength <= maxUploadBytes && !streamCandidate) {
+            streamCandidate = { url: cand.url, size: info.contentLength, skipped: idx > 0 && highestSkippedSize > 0 };
+          }
+          if (idx === 0) highestSkippedSize = info.contentLength;
+        } else if (info.ok && !zeroLengthUrl) {
+          zeroLengthUrl = cand.url;
+        }
       }
-      if (info.ok && info.contentLength === 0 && !zeroLengthUrl) {
-        zeroLengthUrl = cand.url;
+      if (!chosenUrl && !zeroLengthUrl && streamCandidate) {
+        chosenUrl = streamCandidate.url;
+        chosenSize = streamCandidate.size;
+        chosenIsStream = true;
+        skippedHigher = streamCandidate.skipped;
       }
-      maxSeenSize = Math.max(maxSeenSize, info.contentLength || 0);
+    } else {
+      // mode === 'off': URL-only <= 19 MB (v0.8.0 behavior)
+      for (let idx = 0; idx < Math.min(candidates.length, 5); idx++) {
+        nextProbeIdx = idx + 1;
+        const cand = candidates[idx];
+        const info = await probeMedia(cand.url, fetchImpl);
+        if (info.expired) {
+          expired = true;
+          break;
+        }
+        if (info.contentLength > 0 && info.contentLength <= MAX_URL_VIDEO_BYTES) {
+          chosenUrl = cand.url;
+          chosenSize = info.contentLength;
+          break;
+        }
+        if (info.ok && info.contentLength === 0 && !zeroLengthUrl) {
+          zeroLengthUrl = cand.url;
+        }
+        maxSeenSize = Math.max(maxSeenSize, info.contentLength || 0);
+      }
     }
 
     if (expired) {
       failed.push({ mediaId: v.mediaId, errorCode: ErrorCodes.MEDIA_EXPIRED, error: 'Video URL expired' });
+    } else if (chosenIsStream && chosenUrl) {
+      streamVideos.push({
+        media: v,
+        chosenUrl,
+        chosenSize,
+        playUrl,
+        maxSeenSize,
+        hdOriginalUrl: skippedHigher ? playUrl : null,
+        hdOriginalSize: skippedHigher ? highestSkippedSize : 0,
+        remainingCandidates: candidates.slice(nextProbeIdx),
+      });
     } else if (chosenUrl || zeroLengthUrl) {
-      readyVideos.push({ media: v, chosenUrl: chosenUrl || zeroLengthUrl, playUrl, maxSeenSize });
+      readyVideos.push({
+        media: v,
+        chosenUrl: chosenUrl || zeroLengthUrl,
+        playUrl,
+        maxSeenSize,
+        hdOriginalUrl: skippedHigher ? playUrl : null,
+        hdOriginalSize: skippedHigher ? highestSkippedSize : 0,
+      });
     } else {
       oversizedVideos.push({ media: v, playUrl, maxSeenSize });
     }
@@ -748,9 +1244,11 @@ async function deliverTweetToChat(
           caption,
           fetchImpl,
           lang,
-          { sendAsDoc, useSpoiler, includeAltText, fileIdCache }
+          { sendAsDoc, useSpoiler, includeAltText, fileIdCache, apiBaseUrl }
         );
       } else {
+        const hdDownloadUrl = item.hdOriginalUrl ? await buildDlUrl(item.media, item.hdOriginalUrl) : null;
+        const downloadUrl = await buildDlUrl(item.media, item.playUrl);
         delivered[item.media.mediaId] = await sendSingleVideoWithFallback(
           botToken,
           target,
@@ -762,7 +1260,15 @@ async function deliverTweetToChat(
           caption,
           fetchImpl,
           lang,
-          { useSpoiler, includeAltText, fileIdCache }
+          {
+            useSpoiler,
+            includeAltText,
+            fileIdCache,
+            hdDownloadUrl,
+            hdOriginalSize: item.hdOriginalSize,
+            downloadUrl,
+            apiBaseUrl,
+          }
         );
       }
       markSentTime();
@@ -816,7 +1322,7 @@ async function deliverTweetToChat(
       try {
         await pace();
         const grpPayload = applyTargetAndSpoiler({ media: buildPayload(false, true) }, target, false);
-        const resp = await callTelegram(botToken, 'sendMediaGroup', grpPayload, fetchImpl);
+        const resp = await callTelegram(botToken, 'sendMediaGroup', grpPayload, fetchImpl, false, { apiBaseUrl });
         cacheGroupFileIds(resp);
         markSentTime();
         for (const item of chunk) delivered[item.media.mediaId] = 'sent';
@@ -828,7 +1334,7 @@ async function deliverTweetToChat(
         try {
           await pace();
           const grpPayload = applyTargetAndSpoiler({ media: buildPayload(true, false) }, target, false);
-          const resp = await callTelegram(botToken, 'sendMediaGroup', grpPayload, fetchImpl);
+          const resp = await callTelegram(botToken, 'sendMediaGroup', grpPayload, fetchImpl, false, { apiBaseUrl });
           cacheGroupFileIds(resp);
           markSentTime();
           for (const item of chunk) delivered[item.media.mediaId] = 'sent';
@@ -854,9 +1360,11 @@ async function deliverTweetToChat(
                   itemCaption,
                   fetchImpl,
                   lang,
-                  { sendAsDoc, useSpoiler, includeAltText, fileIdCache }
+                  { sendAsDoc, useSpoiler, includeAltText, fileIdCache, apiBaseUrl }
                 );
               } else {
+                const hdDownloadUrl = item.hdOriginalUrl ? await buildDlUrl(item.media, item.hdOriginalUrl) : null;
+                const downloadUrl = await buildDlUrl(item.media, item.playUrl);
                 delivered[item.media.mediaId] = await sendSingleVideoWithFallback(
                   botToken,
                   target,
@@ -868,7 +1376,15 @@ async function deliverTweetToChat(
                   itemCaption,
                   fetchImpl,
                   lang,
-                  { useSpoiler, includeAltText, fileIdCache }
+                  {
+                    useSpoiler,
+                    includeAltText,
+                    fileIdCache,
+                    hdDownloadUrl,
+                    hdOriginalSize: item.hdOriginalSize,
+                    downloadUrl,
+                    apiBaseUrl,
+                  }
                 );
               }
               markSentTime();
@@ -887,13 +1403,139 @@ async function deliverTweetToChat(
     }
   }
 
+  // 1b) Tier 2 Streaming Multipart videos (19..40/45 MB)
+  for (const sv of streamVideos) {
+    const caption = mainCaptionSent
+      ? `🎬 @${escapeHtml(tweet.username)} · <a href="${escapeHtml(tweet.url)}">${s.viewShort}</a>`
+      : buildCaption(tweet, '', new Set(['video']), lang, { includeAltText });
+    const cacheKey = `video:${sv.media.mediaId}`;
+    const cachedId = fileIdCache?.get(cacheKey);
+    const hdDownloadUrl = sv.hdOriginalUrl ? await buildDlUrl(sv.media, sv.hdOriginalUrl) : null;
+    const hdMarkup = hdDownloadUrl
+      ? { inline_keyboard: [[{ text: s.downloadHd(formatSize(sv.hdOriginalSize)), url: hdDownloadUrl }]] }
+      : null;
+
+    // Fast reuse if already uploaded to an earlier recipient chat
+    if (cachedId) {
+      try {
+        await pace();
+        const payload = applyTargetAndSpoiler(
+          {
+            video: cachedId,
+            caption,
+            parse_mode: 'HTML',
+            supports_streaming: true,
+            ...(hdMarkup ? { reply_markup: hdMarkup } : {}),
+          },
+          target,
+          useSpoiler
+        );
+        await callTelegram(botToken, 'sendVideo', payload, fetchImpl, false, { apiBaseUrl });
+        markSentTime();
+        delivered[sv.media.mediaId] = 'sent';
+        mainCaptionSent = true;
+        continue;
+      } catch (err) {
+        if (isCriticalOrStopError(err)) throw err;
+      }
+    }
+
+    // Defer cleanly (WITHOUT failing or incrementing retry_count/DLQ) if run cap or budget reached
+    const capReached =
+      runContext &&
+      Number.isFinite(runContext.maxLargeVideoUploads) &&
+      runContext.largeVideoUploads >= runContext.maxLargeVideoUploads;
+    const lowBudget = budget && !budget.canSpend(3);
+    if (capReached || lowBudget) {
+      deferredMediaIds.push(sv.media.mediaId);
+      continue;
+    }
+
+    if (runContext) runContext.largeVideoUploads++;
+    try {
+      await pace();
+      const resp = await sendSingleVideoStream(
+        botToken,
+        target,
+        tweet,
+        sv.media,
+        sv.chosenUrl,
+        maxUploadBytes,
+        caption,
+        fetchImpl,
+        {
+          useSpoiler,
+          replyMarkup: hdMarkup,
+          apiBaseUrl,
+          includeThumbnail: !budget || budget.canSpend(2),
+        }
+      );
+      const fid = extractFileId(resp, 'video');
+      if (fid && fileIdCache) fileIdCache.set(cacheKey, fid);
+      markSentTime();
+      delivered[sv.media.mediaId] = 'sent';
+      mainCaptionSent = true;
+      continue;
+    } catch (err) {
+      if (isCriticalOrStopError(err)) throw err;
+      if (err?.errorCode === ErrorCodes.MEDIA_EXPIRED) {
+        failed.push({ mediaId: sv.media.mediaId, errorCode: ErrorCodes.MEDIA_EXPIRED, error: 'Video URL expired' });
+        continue;
+      }
+      // Fallback: probe remaining smaller variants for <= 19 MB URL send
+      let smallUrl = null;
+      for (const cand of (sv.remainingCandidates || []).slice(0, 3)) {
+        if (budget && !budget.canSpend(2)) break;
+        const info = await probeMedia(cand.url, fetchImpl);
+        if (info.contentLength > 0 && info.contentLength <= MAX_URL_VIDEO_BYTES) {
+          smallUrl = cand.url;
+          break;
+        }
+      }
+      const downloadUrl = await buildDlUrl(sv.media, sv.playUrl);
+      try {
+        await pace();
+        delivered[sv.media.mediaId] = await sendSingleVideoWithFallback(
+          botToken,
+          target,
+          tweet,
+          sv.media,
+          smallUrl,
+          sv.playUrl,
+          sv.maxSeenSize,
+          caption,
+          fetchImpl,
+          lang,
+          {
+            useSpoiler,
+            includeAltText,
+            fileIdCache,
+            hdDownloadUrl: smallUrl ? hdDownloadUrl : null,
+            hdOriginalSize: sv.hdOriginalSize,
+            downloadUrl,
+            apiBaseUrl,
+          }
+        );
+        markSentTime();
+        mainCaptionSent = true;
+      } catch (fbErr) {
+        if (isCriticalOrStopError(fbErr)) throw fbErr;
+        failed.push({
+          mediaId: sv.media.mediaId,
+          errorCode: fbErr?.errorCode || ErrorCodes.TG_400_BAD_MEDIA,
+          error: redactSecrets(fbErr.message, { TELEGRAM_BOT_TOKEN: botToken }),
+        });
+      }
+    }
+  }
+
   // Optional uncompressed original photo documents (SKIP when spoiler mode is ON for sensitive tweets!)
   if (sendAsDoc && !useSpoiler && photos.length) {
     for (const p of photos) {
       if (!delivered[p.mediaId]) continue;
       try {
         await pace();
-        await sendOrigPhotoDocument(botToken, target, tweet, p, fetchImpl, lang, fileIdCache);
+        await sendOrigPhotoDocument(botToken, target, tweet, p, fetchImpl, lang, fileIdCache, apiBaseUrl);
         markSentTime();
       } catch (err) {
         if (isCriticalOrStopError(err)) throw err;
@@ -905,9 +1547,10 @@ async function deliverTweetToChat(
     }
   }
 
-  // 2) Oversized videos -> link card
+  // 2) Oversized videos -> link card with Play + Download MP4 buttons
   for (const ov of oversizedVideos) {
     try {
+      const downloadUrl = await buildDlUrl(ov.media, ov.playUrl);
       await pace();
       await sendOversizedLinkCard(
         botToken,
@@ -920,7 +1563,7 @@ async function deliverTweetToChat(
         fetchImpl,
         lang,
         null,
-        { useSpoiler, includeAltText }
+        { useSpoiler, includeAltText, downloadUrl, apiBaseUrl }
       );
       markSentTime();
       delivered[ov.media.mediaId] = 'link';
@@ -958,7 +1601,7 @@ async function deliverTweetToChat(
         if (g.thumbnailUrl) payload.thumbnail = normalizePhotoUrl(g.thumbnailUrl, 'thumb');
       }
 
-      const resp = await callTelegram(botToken, 'sendAnimation', payload, fetchImpl);
+      const resp = await callTelegram(botToken, 'sendAnimation', payload, fetchImpl, false, { apiBaseUrl });
       const fid = extractFileId(resp, 'gif');
       if (fid && fileIdCache) fileIdCache.set(gifCacheKey, fid);
       markSentTime();
@@ -978,7 +1621,7 @@ async function deliverTweetToChat(
       form.append('parse_mode', 'HTML');
       form.append('animation', dl.blob, `${tweet.username}_${tweet.tweetId}_${g.mediaId}.mp4`);
       await pace();
-      const resp = await callTelegram(botToken, 'sendAnimation', form, fetchImpl, true);
+      const resp = await callTelegram(botToken, 'sendAnimation', form, fetchImpl, true, { apiBaseUrl });
       const fid = extractFileId(resp, 'gif');
       if (fid && fileIdCache) fileIdCache.set(gifCacheKey, fid);
       markSentTime();
@@ -994,6 +1637,7 @@ async function deliverTweetToChat(
     }
 
     try {
+      const downloadUrl = await buildDlUrl(g, playUrl);
       await pace();
       await sendOversizedLinkCard(
         botToken,
@@ -1006,7 +1650,7 @@ async function deliverTweetToChat(
         fetchImpl,
         lang,
         null,
-        { useSpoiler, includeAltText }
+        { useSpoiler, includeAltText, downloadUrl, apiBaseUrl }
       );
       markSentTime();
       delivered[g.mediaId] = 'link';
@@ -1021,7 +1665,7 @@ async function deliverTweetToChat(
     }
   }
 
-  return { delivered, failed };
+  return { delivered, failed, deferred: deferredMediaIds.length > 0, deferredMediaIds };
 }
 
 export async function deliverTweet(
@@ -1040,6 +1684,10 @@ export async function deliverTweet(
     includeAltText = false,
     lastSendRef = { at: 0 },
     fileIdCache = new Map(),
+    videoConfig = { mode: 'best', maxUploadMb: 40, maxLargeUploadsPerRun: 1 },
+    runContext = null,
+    workerPublicUrl = '',
+    budget = null,
   } = {}
 ) {
   const delivered = {};
@@ -1047,8 +1695,10 @@ export async function deliverTweet(
   const deliveredByChat = {};
   const failedByChat = {};
   const disabledChats = [];
+  const deferredSet = new Set();
   let rateLimited = null;
   let authError = null;
+  const apiBaseUrl = getTelegramApiBaseUrl(env);
 
   const isMap = pendingByChatOrList && !Array.isArray(pendingByChatOrList) && typeof pendingByChatOrList === 'object';
   const targetChats = isMap
@@ -1069,7 +1719,17 @@ export async function deliverTweet(
         deliveredByChat[cid][m.mediaId] = 'sent';
       }
     }
-    return { delivered, failed, deliveredByChat, failedByChat, disabledChats, rateLimited, authError };
+    return {
+      delivered,
+      failed,
+      deliveredByChat,
+      failedByChat,
+      disabledChats,
+      rateLimited,
+      authError,
+      deferred: false,
+      deferredMediaIds: [],
+    };
   }
 
   const botToken = env.TELEGRAM_BOT_TOKEN;
@@ -1108,6 +1768,12 @@ export async function deliverTweet(
         useSpoiler,
         includeAltText,
         fileIdCache,
+        videoConfig,
+        runContext,
+        workerPublicUrl,
+        env,
+        budget,
+        apiBaseUrl,
       });
 
       // Refresh expired media URL once via Pipeline B and retry expired items
@@ -1128,8 +1794,15 @@ export async function deliverTweet(
               useSpoiler,
               includeAltText,
               fileIdCache,
+              videoConfig,
+              runContext,
+              workerPublicUrl,
+              env,
+              budget,
+              apiBaseUrl,
             });
             Object.assign(res.delivered, retryRes.delivered);
+            for (const dId of retryRes.deferredMediaIds || []) res.deferredMediaIds.push(dId);
             const stillRemaining = res.failed.filter((f) => !expiredIds.includes(f.mediaId));
             res.failed = [...stillRemaining, ...retryRes.failed];
           }
@@ -1192,10 +1865,24 @@ export async function deliverTweet(
       failedByChat[chatId] = res.failed;
       for (const f of res.failed) failedSet.add(f.mediaId);
     }
+    for (const dId of res.deferredMediaIds || []) {
+      deferredSet.add(dId);
+    }
   }
 
   for (const mid of failedSet) {
     failed.push(mid);
   }
-  return { delivered, failed, deliveredByChat, failedByChat, disabledChats, rateLimited, authError };
+  const deferredMediaIds = Array.from(deferredSet);
+  return {
+    delivered,
+    failed,
+    deliveredByChat,
+    failedByChat,
+    disabledChats,
+    rateLimited,
+    authError,
+    deferred: deferredMediaIds.length > 0,
+    deferredMediaIds,
+  };
 }

@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+
+const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
+const WORKER_ROOT = path.resolve(TEST_DIR, '..');
 
 import {
   deriveWebhookSecret,
@@ -14,27 +20,50 @@ import { fetchSingleTweetWithFallback, fetchTimelineWithFallback, getAllProvider
 import { parseRssTweetIds, fetchRssTimeline } from '../src/providers/rss.js';
 import { computeSyndicationToken, extractSyndicationTimelineTweets, parseSyndicationTweet } from '../src/providers/syndication.js';
 import { parseVxTwitterStatus } from '../src/providers/vxtwitter.js';
-import worker, { pollAccount, processBackfillJob, runPoll } from '../src/index.js';
+import worker, { handleDownloadRequest, pollAccount, processBackfillJob, runPoll } from '../src/index.js';
 import { sendAdminAlert } from '../src/logger.js';
 import { ErrorCodes, SubrequestBudget, computeBackoffMs, parseRetryAfterSeconds } from '../src/retry.js';
-import { redactSecrets } from '../src/security.js';
+import {
+  calculateResourceBudget,
+  computeStaggeredSchedule,
+  formatInterval,
+  parseIntervalSeconds,
+} from '../src/scheduler.js';
+import {
+  redactSecrets,
+  signDownloadUrl,
+  validateAndBuildTwimgVideoUrl,
+  verifyDownloadRequest,
+} from '../src/security.js';
 import {
   acquirePollLock,
   addRecipientChat,
+  applyGlobalPollInterval,
+  exportBackup,
   getEffectiveAccounts,
   getEffectiveSensitiveMode,
+  getEffectiveVideoConfig,
+  getEffectiveWorkerPublicUrl,
+  getGlobalPollIntervalSec,
   getPollableAccounts,
   getProviderCircuitState,
   getRecipientChat,
+  hasPendingCronWork,
   initStorage,
   listDeadLetter,
   listRecipientChats,
   parseRecipientTarget,
+  recordAccountFailure,
   recordAccountSuccess,
   recordProviderCircuitFailure,
   releasePollLock,
   removeTargetAccount,
+  restoreBackup,
+  setAccountPollMode,
   setChatAllowedAccounts,
+  setVideoMaxUploadMb,
+  setVideoUploadMode,
+  setWorkerPublicUrl,
   toggleChatAllowedAccount,
   updateRecipientChatMeta,
   upsertRetryItem,
@@ -376,10 +405,10 @@ test('per-chat partial failure retries only the failed chat without duplicating 
   };
 
   // Phase 1: baseline
-  await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0 });
+  await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0, ignoreSchedule: true });
   // Phase 2: chat -100111 succeeds, 222222 fails -> queued in retry_queue
   phase = 2;
-  const r2 = await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0 });
+  const r2 = await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0, ignoreSchedule: true });
   assert.deepEqual(delivered, ['2:-100111']);
   assert.equal(r2.results[0].failedTweets, 1);
 
@@ -388,7 +417,7 @@ test('per-chat partial failure retries only the failed chat without duplicating 
 
   // Phase 3: retry succeeds -> ONLY 222222 receives tweet 101, NOT -100111!
   phase = 3;
-  await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0 });
+  await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0, ignoreSchedule: true });
   assert.deepEqual(delivered, ['2:-100111', '3:222222']);
 });
 
@@ -427,9 +456,9 @@ test('Telegram 403 disables only the blocked chat while other chats keep receivi
     return new Response('not found', { status: 404 });
   };
 
-  await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0 });
+  await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0, ignoreSchedule: true });
   phase = 2;
-  await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0 });
+  await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0, ignoreSchedule: true });
   assert.deepEqual(received, ['222222']);
 });
 
@@ -564,9 +593,9 @@ test('account lifecycle: /add rejects 404 (allows --force), detects rename, /pau
   await handleTelegramUpdate(msg('/remove @GhostUser'), env, { fetchImpl: mockFetch });
 
   // Baseline records x_user_id = 555, then rename to NewHandle updates aliases
-  await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0 });
+  await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0, ignoreSchedule: true });
   handle = 'NewHandle';
-  await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0 });
+  await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0, ignoreSchedule: true });
 
   await handleTelegramUpdate(msg('/account @OldHandle'), env, { fetchImpl: mockFetch });
   assert.ok(replies.at(-1).includes('NewHandle'));
@@ -616,9 +645,9 @@ test('FormData upload fallback and mixed album individual fallback work on Teleg
     return new Response('not found', { status: 404 });
   };
 
-  await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0 });
+  await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0, ignoreSchedule: true });
   phase = 2;
-  const r2 = await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0 });
+  const r2 = await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0, ignoreSchedule: true });
   assert.equal(r2.results[0].deliveredTweets, 1);
   assert.ok(uploadedPhotoFilename?.endsWith('.png'));
 });
@@ -783,10 +812,10 @@ test('per-chat routing isolates All (NULL), Custom ([nasa]), and Muted ([]) acro
   };
 
   // Phase 1: baseline
-  await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0 });
+  await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0, ignoreSchedule: true });
   // Phase 2: new posts -> -100111 gets both, -100222 gets only NASA, -100333 gets none
   phase = 2;
-  await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0 });
+  await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0, ignoreSchedule: true });
   assert.deepEqual(
     sent.sort(),
     ['-100111:n101.jpg?name=orig', '-100111:s201.jpg?name=orig', '-100222:n101.jpg?name=orig'].sort()
@@ -810,7 +839,7 @@ test('per-chat routing isolates All (NULL), Custom ([nasa]), and Muted ([]) acro
   await db.prepare("UPDATE retry_queue SET next_retry_at = '2020-01-01T00:00:00Z'").run();
   await setChatAllowedAccounts(db, env, '-100111', []);
   sent.length = 0;
-  await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0 });
+  await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0, ignoreSchedule: true });
   assert.deepEqual(sent, []);
 
   // Backfill job pauses cleanly when 0 active recipients subscribe to account
@@ -1569,4 +1598,585 @@ test('v0.8.0 features: /sensitive off|on|skip & override, spoiler skips sendDocu
   assert.ok(tgCalls.some((c) => c.method === 'sendPhoto'));
   const accAfterGrab = await db.prepare("SELECT last_tweet_id FROM accounts WHERE account_key = 'artacc'").first();
   assert.equal(accAfterGrab.last_tweet_id, '999');
+});
+
+test('v0.9.0 schema parity: consolidated schema.sql matches sequential migrations 0001 -> 0002 -> 0003', () => {
+  const dbA = new DatabaseSync(':memory:');
+  const dbB = new DatabaseSync(':memory:');
+
+  const schemaSql = fs.readFileSync(path.join(WORKER_ROOT, 'schema.sql'), 'utf8');
+  dbA.exec(schemaSql);
+
+  for (const mig of ['0001_init.sql', '0002_topics_and_filters.sql', '0003_polling_scheduler.sql']) {
+    dbB.exec(fs.readFileSync(path.join(WORKER_ROOT, 'migrations', mig), 'utf8'));
+  }
+
+  const tablesA = dbA.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map((r) => r.name);
+  const tablesB = dbB.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map((r) => r.name);
+  assert.deepEqual(tablesA, tablesB);
+
+  for (const t of tablesA) {
+    const colsA = dbA.prepare(`PRAGMA table_info(${t})`).all().map((c) => ({
+      name: c.name,
+      type: c.type,
+      notnull: c.notnull,
+      dflt_value: c.dflt_value,
+      pk: c.pk,
+    })).sort((a, b) => a.name.localeCompare(b.name));
+    const colsB = dbB.prepare(`PRAGMA table_info(${t})`).all().map((c) => ({
+      name: c.name,
+      type: c.type,
+      notnull: c.notnull,
+      dflt_value: c.dflt_value,
+      pk: c.pk,
+    })).sort((a, b) => a.name.localeCompare(b.name));
+    assert.deepEqual(colsA, colsB, `Column mismatch on table ${t}`);
+  }
+
+  const idxA = dbA.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map((r) => r.name);
+  const idxB = dbB.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map((r) => r.name);
+  assert.deepEqual(idxA, idxB);
+});
+
+test('v0.9.0 hotfixes: recordAccountFailure works without ReferenceError and /filter command is no longer shadowed', async () => {
+  const db = createMemoryD1();
+  const env = {
+    STATE_DB: db,
+    TARGET_ACCOUNTS: 'Alpha',
+    TELEGRAM_BOT_TOKEN: '123:TEST',
+    TELEGRAM_CHAT_ID: '-100111',
+    ADMIN_USER_ID: '42',
+    TRIGGER_KEY: 'secret-key',
+  };
+  await initStorage(env);
+
+  // Hotfix #1.1: recordAccountFailure on brand-new and existing account
+  const f1 = await recordAccountFailure(db, 'BrandNewUser', { errorCode: 'FX_5XX', errorMessage: 'boom' });
+  assert.equal(f1.consecutiveErrors, 1);
+  const accNew = await db.prepare("SELECT username, poll_mode FROM accounts WHERE account_key = 'brandnewuser'").first();
+  assert.equal(accNew.username, 'BrandNewUser');
+  assert.equal(accNew.poll_mode, 'global');
+
+  await getPollableAccounts(db, env);
+  await setAccountPollMode(db, 'Alpha', { mode: 'fixed', intervalSec: 600 });
+  const f2 = await recordAccountFailure(db, 'alpha', { errorCode: 'FX_5XX', errorMessage: 'fail' });
+  assert.equal(f2.consecutiveErrors, 1);
+  const accAlpha = await db.prepare("SELECT poll_mode, poll_interval_sec FROM accounts WHERE account_key = 'alpha'").first();
+  assert.equal(accAlpha.poll_mode, 'fixed');
+  assert.equal(accAlpha.poll_interval_sec, 600);
+
+  // Hotfix #1.2: /filter @Alpha media photo runs filter handler instead of /route menu
+  const replies = [];
+  await handleTelegramUpdate(
+    { message: { text: '/filter @Alpha media photo', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+    env,
+    {
+      fetchImpl: async (_url, init) => {
+        replies.push(JSON.parse(init.body).text);
+        return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+      },
+    }
+  );
+  assert.ok(replies[0].includes('Updated filters'));
+  const filteredRow = await db.prepare("SELECT media_types_override FROM accounts WHERE account_key = 'alpha'").first();
+  assert.equal(filteredRow.media_types_override, 'photo');
+});
+
+test('v0.9.0 polling scheduler: Global isolation, auto-stagger, Idle Fast Path, no_recipients schedule, /check bypass, /resume reset, and resource calculator', async () => {
+  const db = createMemoryD1();
+  const env = {
+    STATE_DB: db,
+    TARGET_ACCOUNTS: 'Acc1,Acc2,Acc3,FixedAcc',
+    TELEGRAM_BOT_TOKEN: '123:TEST',
+    TELEGRAM_CHAT_ID: '-100111',
+    ADMIN_USER_ID: '42',
+    TRIGGER_KEY: 'secret-key',
+    CRON_TICK_MINUTES: '5',
+    SEND_DELAY_MS: '0',
+  };
+  await initStorage(env);
+  await getPollableAccounts(db, env);
+
+  // Interval parsing & validation
+  assert.deepEqual(parseIntervalSeconds('5m'), { valid: true, seconds: 300 });
+  assert.deepEqual(parseIntervalSeconds('1h'), { valid: true, seconds: 3600 });
+  assert.equal(parseIntervalSeconds('10s').valid, false);
+  assert.equal(parseIntervalSeconds('-5m'), null);
+  assert.equal(parseIntervalSeconds('abc'), null);
+  assert.equal(formatInterval(900), '15m');
+
+  // Set FixedAcc to fixed 5m with explicit next_scheduled_poll_at sentinel
+  const fixedSentinel = '2099-01-01T00:00:00.000Z';
+  await setAccountPollMode(db, 'FixedAcc', { mode: 'fixed', intervalSec: 300 });
+  await db.prepare("UPDATE accounts SET next_scheduled_poll_at = ? WHERE account_key = 'fixedacc'").bind(fixedSentinel).run();
+
+  // /poll set 15m via Telegram updates ONLY global accounts & staggers them
+  const tgMsgs = [];
+  await handleTelegramUpdate(
+    { message: { text: '/poll set 15m', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+    env,
+    {
+      fetchImpl: async (_url, init) => {
+        tgMsgs.push(JSON.parse(init.body).text);
+        return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+      },
+    }
+  );
+  assert.equal(await getGlobalPollIntervalSec(db, env), 900);
+  const fixedAfter = await db.prepare("SELECT poll_mode, poll_interval_sec, next_scheduled_poll_at FROM accounts WHERE account_key = 'fixedacc'").first();
+  assert.equal(fixedAfter.poll_mode, 'fixed');
+  assert.equal(fixedAfter.poll_interval_sec, 300);
+  assert.equal(fixedAfter.next_scheduled_poll_at, fixedSentinel);
+
+  const globalsAfter = await db.prepare("SELECT account_key, next_scheduled_poll_at FROM accounts WHERE poll_mode = 'global' ORDER BY added_at ASC, account_key ASC").all();
+  assert.equal(globalsAfter.results.length, 3);
+  const uniqueTimes = new Set(globalsAfter.results.map((r) => r.next_scheduled_poll_at));
+  assert.equal(uniqueTimes.size, 3);
+
+  // Callback pl:g:1800 also preserves FixedAcc
+  await handleTelegramUpdate(
+    { callback_query: { id: 'cb1', data: 'pl:g:1800', from: { id: 42 }, message: { message_id: 9, chat: { id: 42 } } } },
+    env,
+    { fetchImpl: async () => new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 }) }
+  );
+  assert.equal(await getGlobalPollIntervalSec(db, env), 1800);
+  assert.equal(
+    (await db.prepare("SELECT next_scheduled_poll_at FROM accounts WHERE account_key = 'fixedacc'").first()).next_scheduled_poll_at,
+    fixedSentinel
+  );
+
+  // Zero-Write Idle Tick Fast Path: push all schedules into future -> 0 fetch, 0 lock, 0 poll_run
+  await db.prepare("UPDATE accounts SET next_scheduled_poll_at = '2099-01-01T00:00:00.000Z'").run();
+  let fetchCalled = false;
+  const idleRes = await runPoll(env, {
+    source: 'cron',
+    fetchImpl: async () => { fetchCalled = true; throw new Error('Should not fetch when idle'); },
+  });
+  assert.equal(idleRes.skipped, 'idle');
+  assert.equal(fetchCalled, false);
+  const runsCount = (await db.prepare('SELECT COUNT(*) AS cnt FROM poll_runs').first()).cnt;
+  assert.equal(Number(runsCount), 0);
+  assert.equal((await hasPendingCronWork(db)).idle, true);
+
+  // source: 'http' (POST /run) bypasses schedule
+  const forcedRun = await runPoll(env, {
+    source: 'http',
+    fetchImpl: async () => new Response(JSON.stringify({ code: 200, results: [] }), { status: 200 }),
+  });
+  assert.equal(forcedRun.skipped, null);
+  assert.equal(forcedRun.results.length, 4);
+
+  // no_recipients advances next_scheduled_poll_at so Idle Fast Path stays intact
+  await setChatAllowedAccounts(db, env, '-100111', []);
+  await db.prepare("UPDATE accounts SET last_checked_at = '2025-01-01T00:00:00.000Z', next_scheduled_poll_at = NULL WHERE account_key = 'acc1'").run();
+  const skipRes = await pollAccount('acc1', db, env, {
+    fetchImpl: async () => { throw new Error('Should not fetch no_recipients'); },
+  });
+  assert.equal(skipRes.skipped, 'no_recipients');
+  const acc1Sched = (await db.prepare("SELECT next_scheduled_poll_at FROM accounts WHERE account_key = 'acc1'").first()).next_scheduled_poll_at;
+  assert.ok(acc1Sched && Date.parse(acc1Sched) > Date.now());
+
+  // /resume resets both next_poll_at and next_scheduled_poll_at
+  await db.prepare("UPDATE accounts SET status = 'paused', next_poll_at = '2099-01-01T00:00:00.000Z', next_scheduled_poll_at = '2099-01-01T00:00:00.000Z' WHERE account_key = 'acc1'").run();
+  await handleTelegramUpdate(
+    { message: { text: '/resume @Acc1', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+    env,
+    { fetchImpl: async () => new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 }) }
+  );
+  const acc1Resumed = await db.prepare("SELECT status, next_poll_at, next_scheduled_poll_at FROM accounts WHERE account_key = 'acc1'").first();
+  assert.equal(acc1Resumed.status, 'active');
+  assert.equal(acc1Resumed.next_poll_at, null);
+  assert.equal(acc1Resumed.next_scheduled_poll_at, null);
+
+  // Resource Budget Calculator scenarios (0, 5@5m, 10@5m, 25@2m)
+  assert.equal(calculateResourceBudget({ accounts: [], globalIntervalSec: 300, cronTickMinutes: 5 }).risk, 'SAFE');
+  assert.equal(
+    calculateResourceBudget({ accounts: Array(5).fill({ pollMode: 'global' }), globalIntervalSec: 300, cronTickMinutes: 5 }).risk,
+    'SAFE'
+  );
+  assert.equal(
+    calculateResourceBudget({ accounts: Array(10).fill({ pollMode: 'global' }), globalIntervalSec: 300, cronTickMinutes: 5 }).risk,
+    'MODERATE'
+  );
+  const highBudget = calculateResourceBudget({
+    accounts: Array(25).fill({ pollMode: 'global' }),
+    globalIntervalSec: 120,
+    cronTickMinutes: 1,
+  });
+  assert.equal(highBudget.risk, 'HIGH');
+  const warnBudget = calculateResourceBudget({
+    accounts: Array(2).fill({ pollMode: 'global' }),
+    globalIntervalSec: 60,
+    cronTickMinutes: 5,
+  });
+  assert.equal(warnBudget.belowCronTickWarning, true);
+  assert.deepEqual(computeStaggeredSchedule([], 300), []);
+});
+
+test('v0.9.0 video streaming multipart (19-40 MB), lazy probe, /dl download buttons, deferral & mixed album safety', async () => {
+  const db = createMemoryD1();
+  const env = {
+    STATE_DB: db,
+    TARGET_ACCOUNTS: 'VidAcc',
+    TELEGRAM_BOT_TOKEN: '123:TEST',
+    TELEGRAM_CHAT_ID: '-100111',
+    TRIGGER_KEY: 'dl-secret-key',
+    ADMIN_USER_ID: '42',
+    WORKER_PUBLIC_URL: 'https://worker.example.com',
+    SEND_DELAY_MS: '0',
+  };
+  await initStorage(env);
+
+  // /video CLI controls
+  await handleTelegramUpdate(
+    { message: { text: '/video mode best', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+    env,
+    { fetchImpl: async () => new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 }) }
+  );
+  await handleTelegramUpdate(
+    { message: { text: '/video max 42', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+    env,
+    { fetchImpl: async () => new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 }) }
+  );
+  const vcfg = await getEffectiveVideoConfig(db, env);
+  assert.equal(vcfg.mode, 'best');
+  assert.equal(vcfg.maxUploadMb, 42);
+
+  // 1) Video 1080p = 120 MB + 720p = 32 MB (lazy probe picks 720p, skips 120 MB, streams multipart, attaches Download HD button)
+  const MB = 1024 * 1024;
+  const fakeStreamBytes = new Uint8Array(64);
+  fakeStreamBytes.set(FAKE_MP4, 0);
+  const observed = { tgStreamPosts: 0, tgFileIdReuses: 0, hdButtonUrl: null, probed: [], contentLengthHeader: null, getCount: 0 };
+
+  const videoTweet = {
+    tweetId: '7001',
+    username: 'VidAcc',
+    authorUsername: 'VidAcc',
+    text: 'Big launch video',
+    url: 'https://x.com/VidAcc/status/7001',
+    createdTimestamp: 1734000000,
+    isRepost: false,
+    isSensitive: false,
+    media: [
+      {
+        mediaId: 'v7001',
+        type: 'video',
+        url: 'https://video.twimg.com/ext_tw_video/7001/pu/vid/1080.mp4',
+        thumbnailUrl: 'https://pbs.twimg.com/media/thumb.jpg',
+        width: 1280,
+        height: 720,
+        duration: 45,
+        formats: [
+          { container: 'mp4', url: 'https://video.twimg.com/ext_tw_video/7001/pu/vid/1080.mp4', bitrate: 5000000 },
+          { container: 'mp4', url: 'https://video.twimg.com/ext_tw_video/7001/pu/vid/720.mp4', bitrate: 2000000 },
+          { container: 'mp4', url: 'https://video.twimg.com/ext_tw_video/7001/pu/vid/360.mp4', bitrate: 500000 },
+        ],
+      },
+    ],
+  };
+
+  const mockVideoFetch = async (url, init = {}) => {
+    const s = String(url);
+    const method = (init.method || 'GET').toUpperCase();
+    if (s.includes('video.twimg.com') && method === 'HEAD') {
+      observed.probed.push(s);
+      if (s.includes('1080.mp4')) return new Response(null, { status: 200, headers: { 'Content-Length': String(120 * MB) } });
+      if (s.includes('720.mp4')) return new Response(null, { status: 200, headers: { 'Content-Length': String(32 * MB) } });
+      return new Response(null, { status: 200, headers: { 'Content-Length': String(12 * MB) } });
+    }
+    if (s.includes('video.twimg.com/ext_tw_video/7001/pu/vid/720.mp4') && method === 'GET') {
+      observed.getCount++;
+      return new Response(fakeStreamBytes, {
+        status: 200,
+        headers: { 'Content-Type': 'video/mp4', 'Content-Length': String(fakeStreamBytes.byteLength) },
+      });
+    }
+    if (s.includes('pbs.twimg.com/media/thumb.jpg')) {
+      return new Response(FAKE_JPEG, { status: 200, headers: { 'Content-Type': 'image/jpeg', 'Content-Length': String(FAKE_JPEG.byteLength) } });
+    }
+    if (s.includes('api.telegram.org/bot') && s.endsWith('/sendVideo')) {
+      if (init.body instanceof ReadableStream) {
+        observed.tgStreamPosts++;
+        observed.contentLengthHeader = init.headers['Content-Length'];
+        const reader = init.body.getReader();
+        const chunks = [];
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value);
+        }
+        const total = chunks.reduce((a, c) => a + c.byteLength, 0);
+        assert.equal(String(total), init.headers['Content-Length']);
+        const text = new TextDecoder().decode(Buffer.concat(chunks.map((c) => Buffer.from(c))));
+        assert.ok(text.includes('name="video"'));
+        assert.ok(text.includes('name="thumbnail"'));
+        assert.ok(text.includes('Download HD'));
+        const m = /https:\/\/worker\.example\.com\/dl\?[^"\\]+/.exec(text);
+        if (m) observed.hdButtonUrl = m[0];
+        return new Response(JSON.stringify({ ok: true, result: { video: { file_id: 'STREAMED_VID_ID' } } }), { status: 200 });
+      }
+      const body = JSON.parse(init.body);
+      if (body.video === 'STREAMED_VID_ID') observed.tgFileIdReuses++;
+      return new Response(JSON.stringify({ ok: true, result: { video: { file_id: 'STREAMED_VID_ID' } } }), { status: 200 });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  const rStream = await deliverTweet(
+    videoTweet,
+    { '-100111': videoTweet.media, '-100222': videoTweet.media },
+    env,
+    {
+      fetchImpl: mockVideoFetch,
+      sendDelayMs: 0,
+      videoConfig: { mode: 'best', maxUploadMb: 40, maxLargeUploadsPerRun: 1 },
+      runContext: { largeVideoUploads: 0, maxLargeVideoUploads: 1 },
+      workerPublicUrl: 'https://worker.example.com',
+    }
+  );
+  assert.equal(rStream.deferred, false);
+  assert.equal(observed.probed.length, 2);
+  assert.equal(observed.tgStreamPosts, 1);
+  assert.equal(observed.tgFileIdReuses, 1);
+  assert.ok(observed.hdButtonUrl && observed.hdButtonUrl.includes('/dl?'));
+
+  // 2) Deferral when MAX_LARGE_VIDEO_UPLOADS_PER_RUN reached (Mixed Album: 2 photos + 1 large video 30 MB)
+  const mixedTweet = {
+    tweetId: '7002',
+    username: 'VidAcc',
+    authorUsername: 'VidAcc',
+    text: 'Mixed album',
+    url: 'https://x.com/VidAcc/status/7002',
+    createdTimestamp: 1734000001,
+    isRepost: false,
+    isSensitive: false,
+    media: [
+      { mediaId: 'p1', type: 'photo', url: 'https://pbs.twimg.com/media/p1.jpg', width: 800, height: 600 },
+      { mediaId: 'p2', type: 'photo', url: 'https://pbs.twimg.com/media/p2.jpg', width: 800, height: 600 },
+      { mediaId: 'v30', type: 'video', url: 'https://video.twimg.com/ext_tw_video/7002/30.mp4', formats: [{ container: 'mp4', url: 'https://video.twimg.com/ext_tw_video/7002/30.mp4', bitrate: 3000000 }] },
+    ],
+  };
+  const rDefer = await deliverTweet(mixedTweet, { '-100111': mixedTweet.media }, env, {
+    sendDelayMs: 0,
+    videoConfig: { mode: 'best', maxUploadMb: 40, maxLargeUploadsPerRun: 1 },
+    runContext: { largeVideoUploads: 1, maxLargeVideoUploads: 1 },
+    fetchImpl: async (url) => {
+      if (String(url).includes('30.mp4')) return new Response(null, { status: 200, headers: { 'Content-Length': String(30 * MB) } });
+      if (String(url).includes('sendMediaGroup')) {
+        return new Response(JSON.stringify({ ok: true, result: [{ photo: [{ file_id: 'fp1' }] }, { photo: [{ file_id: 'fp2' }] }] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+    },
+  });
+  assert.equal(rDefer.deferred, true);
+  assert.deepEqual(rDefer.deferredMediaIds, ['v30']);
+  assert.equal(rDefer.failed.length, 0);
+  assert.equal(rDefer.delivered.p1, 'sent');
+  assert.equal(rDefer.delivered.p2, 'sent');
+  assert.equal(rDefer.delivered.v30, undefined);
+
+  // 3) All variants > 100 MB -> 0 byte GET, Link Card has BOTH Play full video AND Download MP4 buttons
+  let bigGetCount = 0;
+  let linkKeyboard = null;
+  const hugeTweet = {
+    tweetId: '7003',
+    username: 'VidAcc',
+    authorUsername: 'VidAcc',
+    text: 'Huge 120MB video',
+    url: 'https://x.com/VidAcc/status/7003',
+    createdTimestamp: 1734000002,
+    isRepost: false,
+    isSensitive: false,
+    media: [
+      {
+        mediaId: 'vHuge',
+        type: 'video',
+        url: 'https://video.twimg.com/ext_tw_video/7003/120.mp4',
+        thumbnailUrl: 'https://pbs.twimg.com/media/h.jpg',
+        duration: 300,
+        formats: [{ container: 'mp4', url: 'https://video.twimg.com/ext_tw_video/7003/120.mp4', bitrate: 8000000 }],
+      },
+    ],
+  };
+  await deliverTweet(hugeTweet, { '-100111': hugeTweet.media }, env, {
+    sendDelayMs: 0,
+    videoConfig: { mode: 'best', maxUploadMb: 40, maxLargeUploadsPerRun: 1 },
+    workerPublicUrl: 'https://worker.example.com',
+    fetchImpl: async (url, init = {}) => {
+      const m = (init.method || 'GET').toUpperCase();
+      if (String(url).includes('120.mp4')) {
+        if (m === 'HEAD') return new Response(null, { status: 200, headers: { 'Content-Length': String(120 * MB) } });
+        bigGetCount++;
+        throw new Error('Should NEVER GET a 120MB video');
+      }
+      if (String(url).includes('sendPhoto')) {
+        linkKeyboard = JSON.parse(init.body).reply_markup.inline_keyboard;
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 99 } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+    },
+  });
+  assert.equal(bigGetCount, 0);
+  assert.equal(linkKeyboard[0].length, 2);
+  assert.ok(linkKeyboard[0][0].text.includes('Play full video'));
+  assert.ok(linkKeyboard[0][1].text.includes('Download MP4'));
+  assert.ok(linkKeyboard[0][1].url.startsWith('https://worker.example.com/dl?'));
+
+  // 4) Bad magic bytes (HTML disguised as MP4) cancels stream BEFORE POSTing to Telegram
+  let tgPostOnHtml = false;
+  const badStreamRes = await deliverTweet(
+    {
+      ...hugeTweet,
+      tweetId: '7004',
+      media: [{ mediaId: 'vBad', type: 'video', url: 'https://video.twimg.com/ext_tw_video/7004/25.mp4', formats: [{ container: 'mp4', url: 'https://video.twimg.com/ext_tw_video/7004/25.mp4', bitrate: 1000 }] }],
+    },
+    { '-100111': [{ mediaId: 'vBad', type: 'video', url: 'https://video.twimg.com/ext_tw_video/7004/25.mp4', formats: [{ container: 'mp4', url: 'https://video.twimg.com/ext_tw_video/7004/25.mp4', bitrate: 1000 }] }] },
+    env,
+    {
+      sendDelayMs: 0,
+      videoConfig: { mode: 'best', maxUploadMb: 40, maxLargeUploadsPerRun: 1 },
+      runContext: { largeVideoUploads: 0, maxLargeVideoUploads: 1 },
+      workerPublicUrl: 'https://worker.example.com',
+      fetchImpl: async (url, init = {}) => {
+        const s = String(url);
+        const m = (init.method || 'GET').toUpperCase();
+        if (s.includes('25.mp4') && m === 'HEAD') return new Response(null, { status: 200, headers: { 'Content-Length': String(25 * MB) } });
+        if (s.includes('25.mp4') && m === 'GET') {
+          return new Response(new TextEncoder().encode('<html>blocked</html>'), {
+            status: 200,
+            headers: { 'Content-Type': 'video/mp4', 'Content-Length': '20' },
+          });
+        }
+        if (s.includes('sendVideo') && init.body instanceof ReadableStream) tgPostOnHtml = true;
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+      },
+    }
+  );
+  assert.equal(tgPostOnHtml, false);
+  assert.equal(badStreamRes.delivered.vBad, 'link');
+});
+
+test('v0.9.0 signed GET /dl proxy: valid Range stream, 403 invalid/expired, 503 missing key, 400 SSRF, auto-refresh & backup roundtrip', async () => {
+  const db = createMemoryD1();
+  const env = {
+    STATE_DB: db,
+    TARGET_ACCOUNTS: 'NASA',
+    TELEGRAM_BOT_TOKEN: '123:TEST',
+    TELEGRAM_CHAT_ID: '-100111',
+    TRIGGER_KEY: 'my-super-secret',
+    ADMIN_USER_ID: '42',
+  };
+  await initStorage(env);
+
+  const signedUrl = await signDownloadUrl({
+    workerPublicUrl: 'https://worker.example.com',
+    videoUrl: 'https://video.twimg.com/ext_tw_video/12345/pu/vid/1080.mp4?tag=12',
+    tweetId: '12345',
+    username: 'NASA',
+    mediaId: 'm1',
+    ttlDays: 7,
+    env,
+    nowSec: 1700000000,
+  });
+  assert.ok(signedUrl && signedUrl.length < 260);
+
+  // Missing TRIGGER_KEY -> 503 fail-closed
+  const v503 = await verifyDownloadRequest(new Request(signedUrl), { ...env, TRIGGER_KEY: '' }, { nowSec: 1700000100 });
+  assert.equal(v503.status, 503);
+
+  // Expired -> 403
+  const vExp = await verifyDownloadRequest(new Request(signedUrl), env, { nowSec: 1700000000 + 8 * 86400 });
+  assert.equal(vExp.status, 403);
+
+  // Tampered sig -> 403
+  const vBadSig = await verifyDownloadRequest(new Request(signedUrl.replace(/sig=[^&]+/, 'sig=0000')), env, { nowSec: 1700000100 });
+  assert.equal(vBadSig.status, 403);
+
+  // SSRF / path traversal -> null / 400
+  assert.equal(validateAndBuildTwimgVideoUrl(btoa('..//evil.com/x.mp4')), null);
+  assert.equal(validateAndBuildTwimgVideoUrl(btoa('https://evil.com/x.mp4')), null);
+
+  // Valid Range request via handleDownloadRequest
+  const freshSigned = await signDownloadUrl({
+    workerPublicUrl: 'https://worker.example.com',
+    videoUrl: 'https://video.twimg.com/ext_tw_video/12345/pu/vid/1080.mp4',
+    tweetId: '12345',
+    username: 'NASA',
+    mediaId: 'm1',
+    ttlDays: 7,
+    env,
+  });
+  let receivedRange = null;
+  const dlRes = await handleDownloadRequest(
+    new Request(freshSigned, { headers: { Range: 'bytes=0-11' } }),
+    env,
+    {
+      fetchImpl: async (_url, init) => {
+        receivedRange = init.headers.Range;
+        return new Response(FAKE_MP4, {
+          status: 206,
+          headers: { 'Content-Length': '12', 'Content-Range': 'bytes 0-11/100' },
+        });
+      },
+    }
+  );
+  assert.equal(dlRes.status, 206);
+  assert.equal(receivedRange, 'bytes=0-11');
+  assert.ok(dlRes.headers.get('Content-Disposition').startsWith('attachment; filename="NASA_12345.mp4"'));
+  assert.equal(dlRes.headers.get('Accept-Ranges'), 'bytes');
+
+  // Auto-refresh on upstream 404 via Pipeline B
+  const refreshedRes = await handleDownloadRequest(new Request(freshSigned), env, {
+    fetchImpl: async (url) => {
+      const s = String(url);
+      if (s.includes('1080.mp4')) return new Response('gone', { status: 404 });
+      if (s.includes('api.fxtwitter.com/NASA/status/12345')) {
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            tweet: {
+              id: '12345',
+              author: { screen_name: 'NASA' },
+              media: {
+                all: [
+                  {
+                    id: 'm1',
+                    type: 'video',
+                    url: 'https://video.twimg.com/ext_tw_video/12345/pu/vid/refreshed.mp4',
+                    formats: [{ container: 'mp4', url: 'https://video.twimg.com/ext_tw_video/12345/pu/vid/refreshed.mp4', bitrate: 2000 }],
+                  },
+                ],
+              },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (s.includes('refreshed.mp4')) {
+        return new Response(FAKE_MP4, { status: 200, headers: { 'Content-Length': '12' } });
+      }
+      return new Response('not found', { status: 404 });
+    },
+  });
+  assert.equal(refreshedRes.status, 200);
+
+  // Backup/Restore preserves v0.9.0 polling & video settings
+  await getPollableAccounts(db, env);
+  await setAccountPollMode(db, 'NASA', { mode: 'fixed', intervalSec: 1200 });
+  await applyGlobalPollInterval(db, 600);
+  await setVideoUploadMode(db, 'eco');
+  await setVideoMaxUploadMb(db, 38);
+  await setWorkerPublicUrl(db, 'https://saved.workers.dev');
+
+  const backup = await exportBackup(db, env);
+  const db2 = createMemoryD1();
+  await initStorage({ STATE_DB: db2 });
+  await restoreBackup(db2, backup);
+
+  const nasaRestored = await db2.prepare("SELECT poll_mode, poll_interval_sec FROM accounts WHERE account_key = 'nasa'").first();
+  assert.equal(nasaRestored.poll_mode, 'fixed');
+  assert.equal(nasaRestored.poll_interval_sec, 1200);
+  assert.equal(await getGlobalPollIntervalSec(db2, env), 600);
+  assert.deepEqual(await getEffectiveVideoConfig(db2, env), { mode: 'eco', maxUploadMb: 38, maxLargeUploadsPerRun: 1 });
+  assert.equal(await getEffectiveWorkerPublicUrl(db2, {}), 'https://saved.workers.dev');
 });

@@ -140,3 +140,174 @@ export function redactSecrets(input, env = {}) {
   }
   return text;
 }
+
+const decoder = new TextDecoder();
+
+export function base64UrlEncode(input) {
+  const bytes = typeof input === 'string' ? encoder.encode(input) : input;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+export function base64UrlDecode(encoded) {
+  const raw = String(encoded || '').trim();
+  if (!raw || !/^[A-Za-z0-9_-]+$/.test(raw)) return null;
+  try {
+    const padded = raw.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (raw.length % 4)) % 4);
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return decoder.decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+export function extractTwimgVideoPath(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || '').trim());
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== 'video.twimg.com') {
+    return null;
+  }
+  const rel = parsed.pathname.replace(/^\/+/, '') + parsed.search;
+  if (!rel) return null;
+  return rel;
+}
+
+export function validateAndBuildTwimgVideoUrl(encodedPath) {
+  const decoded = base64UrlDecode(encodedPath);
+  if (!decoded) return null;
+  if (
+    decoded.includes('..') ||
+    decoded.includes('//') ||
+    decoded.includes('\\') ||
+    decoded.includes('@') ||
+    /[\x00-\x1f\x7f\s]/.test(decoded)
+  ) {
+    return null;
+  }
+  const slashIdx = decoded.indexOf('/');
+  const colonIdx = decoded.indexOf(':');
+  if (colonIdx !== -1 && (slashIdx === -1 || colonIdx < slashIdx)) {
+    return null;
+  }
+  const cleanRel = decoded.replace(/^\/+/, '');
+  if (!cleanRel) return null;
+  let parsed;
+  try {
+    parsed = new URL(`https://video.twimg.com/${cleanRel}`);
+  } catch {
+    return null;
+  }
+  if (parsed.origin !== 'https://video.twimg.com') return null;
+  return parsed.toString();
+}
+
+export function deriveDownloadKey(env) {
+  const triggerKey = String(env?.TRIGGER_KEY || '').trim();
+  if (!triggerKey) return '';
+  return `tw-to-tg-dl:${triggerKey}`;
+}
+
+export async function computeDownloadSignature(secret, payload) {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(String(secret)),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sigBuf = await crypto.subtle.sign('HMAC', key, encoder.encode(String(payload)));
+  return bytesToHex(sigBuf).slice(0, 32);
+}
+
+export function sanitizeDownloadFilename(raw, fallback = 'video.mp4') {
+  let clean = String(raw || '')
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, '_')
+    .replace(/^\.+|\.+$/g, '')
+    .slice(0, 64);
+  if (!clean) clean = fallback;
+  if (!/\.mp4$/i.test(clean)) {
+    clean = clean.replace(/\.+$/, '') + '.mp4';
+  }
+  return clean;
+}
+
+export async function signDownloadUrl({
+  workerPublicUrl,
+  videoUrl,
+  tweetId = '',
+  username = '',
+  mediaId = '',
+  filename = '',
+  ttlDays = 7,
+  env = {},
+  nowSec = Math.floor(Date.now() / 1000),
+} = {}) {
+  const base = String(workerPublicUrl || '').trim().replace(/\/+$/, '');
+  const secret = deriveDownloadKey(env);
+  const relPath = extractTwimgVideoPath(videoUrl);
+  if (!base || !secret || !relPath) return null;
+
+  const t = String(tweetId || '').trim();
+  const u = String(username || '').trim().replace(/^@+/, '');
+  const m = String(mediaId || '').trim();
+  const p = base64UrlEncode(relPath);
+  const safeDays = Math.max(1, Math.min(30, Number(ttlDays) || 7));
+  const exp = Math.floor(nowSec) + Math.floor(safeDays * 86400);
+  const fn = sanitizeDownloadFilename(filename || `${u || 'x'}_${t || 'video'}.mp4`);
+  const sig = await computeDownloadSignature(secret, `${t}|${u}|${m}|${p}|${exp}`);
+
+  const qs = new URLSearchParams({ t, u, m, p, fn, exp: String(exp), sig });
+  return `${base}/dl?${qs.toString()}`;
+}
+
+export async function verifyDownloadRequest(request, env, { nowSec = Math.floor(Date.now() / 1000) } = {}) {
+  const secret = deriveDownloadKey(env);
+  if (!secret) {
+    return { ok: false, status: 503, error: 'TRIGGER_KEY is not configured' };
+  }
+  const url = new URL(request.url);
+  const t = url.searchParams.get('t') || '';
+  const u = url.searchParams.get('u') || '';
+  const m = url.searchParams.get('m') || '';
+  const p = url.searchParams.get('p') || '';
+  const fn = url.searchParams.get('fn') || '';
+  const expRaw = url.searchParams.get('exp') || '';
+  const sig = url.searchParams.get('sig') || '';
+
+  const targetUrl = validateAndBuildTwimgVideoUrl(p);
+  if (!targetUrl) {
+    return { ok: false, status: 400, error: 'Invalid media path' };
+  }
+  if (!/^\d+$/.test(expRaw)) {
+    return { ok: false, status: 400, error: 'Invalid expiration' };
+  }
+  const exp = Number(expRaw);
+  if (!Number.isSafeInteger(exp) || exp <= nowSec) {
+    return { ok: false, status: 403, error: 'Download link expired' };
+  }
+  const expectedSig = await computeDownloadSignature(secret, `${t}|${u}|${m}|${p}|${exp}`);
+  if (!sig || !timingSafeEqual(sig, expectedSig)) {
+    return { ok: false, status: 403, error: 'Invalid signature' };
+  }
+
+  return {
+    ok: true,
+    targetUrl,
+    tweetId: t,
+    username: u,
+    mediaId: m,
+    filename: sanitizeDownloadFilename(fn || `${u || 'x'}_${t || 'video'}.mp4`),
+  };
+}

@@ -894,6 +894,7 @@ export async function pollAccount(
   let highestCompleted = lastId;
   let deferred = false;
   let deliveredTweets = 0;
+  let processedNewTweets = 0;
   let deliveredMedia = 0;
   let failedTweets = 0;
   let authError = null;
@@ -970,6 +971,7 @@ export async function pollAccount(
       deferred = true;
       break;
     }
+    processedNewTweets++;
     if (!tweet.isRepost) {
       highestCompleted = newerId(highestCompleted, tweet.tweetId);
     }
@@ -987,9 +989,9 @@ export async function pollAccount(
       adaptiveIntervalSec: sched.adaptiveIntervalSec,
       lastNewTweetAt: hadNewTweets ? new Date().toISOString() : undefined,
     });
-    if (!deferred || hadNewTweets) {
+    if (!deferred || processedNewTweets > 0 || deliveredMedia > 0) {
       await recordAccountDailyStat(db, accountKey, {
-        newTweets: deliveredTweets,
+        newTweets: processedNewTweets,
         mediaDelivered: deliveredMedia,
         isEmpty: !hadNewTweets && !deferred,
       });
@@ -1001,6 +1003,7 @@ export async function pollAccount(
     accountKey,
     fetched: tweets.length,
     newTweetsDetected,
+    processedNewTweets,
     deliveredTweets,
     deliveredMedia,
     failedTweets,

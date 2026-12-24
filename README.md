@@ -1,6 +1,6 @@
 # tw-to-tg
 
-[![Version](https://img.shields.io/badge/version-v1.0.0-blue)](https://github.com/hoangbao2908/tw-to-tg/releases)
+[![Version](https://img.shields.io/badge/version-v1.0.1-blue)](https://github.com/hoangbao2908/tw-to-tg/releases)
 [![CI Tests](https://github.com/hoangbao2908/tw-to-tg/actions/workflows/test.yml/badge.svg)](https://github.com/hoangbao2908/tw-to-tg/actions/workflows/test.yml)
 [![Cloudflare Workers + D1](https://img.shields.io/badge/Cloudflare-Workers_%2B_D1-F38020?logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/workers/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -115,6 +115,8 @@ Send commands in a **direct private chat with your bot** (restricted to `ADMIN_U
 | **Multi-Provider Zero-Auth Fetch** | Pipeline A timeline (`FxTwitter` → optional `FXEMBED_MIRROR_URLS` → built-in `X Syndication` → optional RSS) & Pipeline B single-tweet hydration (`FxTwitter` → built-in `VxTwitter` → built-in `X Syndication CDN`), with per-provider circuit breakers, backoff+jitter, `id:{x_user_id}` rename recovery, and `/2/profile` verification (`protected` vs `suspended` vs transient `403`). |
 | **3-Tier Video & Media Pipeline** | Direct URL (`<= 19 MB`), zero-buffer `FixedLengthStream` multipart upload (`19–45 MB`, configurable `best` / `eco` / `off`), `file_id` reuse across chats, magic-byte validation, mixed album per-item fallback, and HMAC-signed `GET / HEAD /dl` streaming proxy with `Range` support & expired-URL refresh. |
 | **Polling Scheduler & Free Tier Guard** | Global, isolated Fixed, and 5-tier **Adaptive** intervals (step-ladder + 7d activity cap + instant snap-back), auto-staggering, Zero-Write Idle Tick Fast Path (`hasPendingCronWork`), UTC daily account stats (`account_daily_stats`, 35d retention), live CF Free Tier budget simulator, and `SubrequestBudget` (`40/50`). |
+
+> **Analytics definitions (`/poll stats`):** `polls` = `ok_new + ok_empty + errors`; `new_tweets` counts each newly processed candidate tweet once across ticks (including tweets queued to `retry_queue` on failed delivery, preventing multi-tick `deferred` double-counts); `hit_rate = (polls - empty - errors) / (polls - errors)` (errors are excluded from the denominator, displayed as `—` when `0` successful polls). **Actual** metrics from `poll_runs` / `account_daily_stats` are shown separately from **Estimated savings**, which compares configured intervals against all accounts running at the current Global interval.
 | **Reliability & Data-Loss Prevention** | Atomic D1 lease locks (`poll_locks`), per-chat `(tweet_id, media_id, chat_id)` dedup, `retry_queue`, `dead_letter` (DLQ), resumable `backfill_jobs`, structured JSON logs, and 6h-cooldown Admin Alert Digest. |
 | **Fail-Closed Security** | Mandatory `TRIGGER_KEY` & `ADMIN_USER_ID`, `?key=` disabled (`400`), header-only auth, `timingSafeEqual`, SHA-256 webhook secret, strict `video.twimg.com` allowlist on `/dl`, payload size caps (`1 MB` webhook, `10 MB` restore), and automatic secret redaction. |
 | **Testing & CI** | Automated unit & failure-injection suite (`node:sqlite`, `cloudflare_worker/tests/worker.test.mjs`) running on Node 22 via GitHub Actions. |

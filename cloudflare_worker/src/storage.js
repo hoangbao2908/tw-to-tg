@@ -1343,7 +1343,7 @@ export async function recordAccountDailyStat(
   const key = await resolveAccountKey(db, accountKeyOrUsername);
   if (!key) return;
   const dayUtc = utcDayString(nowMs);
-  const emptyInc = isEmpty ? 1 : 0;
+  const emptyInc = isEmpty && !isError ? 1 : 0;
   const errInc = isError ? 1 : 0;
   const tweetsInc = Math.max(0, Math.floor(Number(newTweets) || 0));
   const mediaInc = Math.max(0, Math.floor(Number(mediaDelivered) || 0));
@@ -1462,7 +1462,7 @@ export async function getAccountDailyStatsSummary(db, days = 7, nowMs = Date.now
     .sort((a, b) => b.newTweets - a.newTweets || b.mediaDelivered - a.mediaDelivered || a.username.localeCompare(b.username))
     .slice(0, 5);
   const quietest = [...perAccount]
-    .filter((a) => a.pollsCount > 0)
+    .filter((a) => a.okPolls > 0)
     .sort((a, b) => a.newTweets - b.newTweets || b.emptyPolls - a.emptyPolls || a.username.localeCompare(b.username))
     .slice(0, 3);
 

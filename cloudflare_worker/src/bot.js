@@ -836,7 +836,7 @@ async function renderPollView(db, env, lang, { simulateSec = null } = {}) {
   if (budget.adaptiveCount > 0 || budget.fixedCount > 0) {
     lines.push(
       isVi
-        ? `• Est. savings vs all @ ${formatInterval(budget.globalIntervalSec)}: <b>${budget.estSavedPollsPct}%</b> (baseline: ${budget.baselinePollsPerDay.toLocaleString('en-US')} polls/day)`
+        ? `• Ước tính tiết kiệm so với tất cả @ ${formatInterval(budget.globalIntervalSec)}: <b>${budget.estSavedPollsPct}%</b> (baseline: ${budget.baselinePollsPerDay.toLocaleString('en-US')} polls/day)`
         : `• Est. savings vs all @ ${formatInterval(budget.globalIntervalSec)}: <b>${budget.estSavedPollsPct}%</b> (baseline: ${budget.baselinePollsPerDay.toLocaleString('en-US')} polls/day)`
     );
   }
@@ -1736,7 +1736,7 @@ export async function handleTelegramUpdate(
         '',
         `<b>Actual (accounts ${days}d, UTC)</b>: polls=${t.pollsCount} · empty=${t.emptyPolls} · hit=${fmtRate(t.hitRatePct)} · tweets=${t.newTweets} · media=${t.mediaDelivered} · err=${t.errorsCount}`,
         isVi
-          ? `<b>Estimated savings</b> vs all @ ${formatInterval(globalIntervalSec)}: <b>${budget.estSavedPollsPct}%</b> (${budget.pollsPerDay}/${budget.baselinePollsPerDay} polls/day)`
+          ? `<b>Ước tính tiết kiệm</b> so với tất cả @ ${formatInterval(globalIntervalSec)}: <b>${budget.estSavedPollsPct}%</b> (${budget.pollsPerDay}/${budget.baselinePollsPerDay} polls/day)`
           : `<b>Estimated savings</b> vs all @ ${formatInterval(globalIntervalSec)}: <b>${budget.estSavedPollsPct}%</b> (${budget.pollsPerDay}/${budget.baselinePollsPerDay} polls/day)`,
       ];
       if (dailySummary.topActive.length) {

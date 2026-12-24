@@ -2958,3 +2958,153 @@ test('v1.0.0 UTC boundaries, daily stats pruning, poll_mode guard, /resume reset
   assert.equal(legacyRestored.empty_polls_streak, 0);
   assert.equal(legacyRestored.adaptive_interval_sec, null);
 });
+
+test('v1.0.1 regressions: total failed delivery, duplicate tweets, multi-tick deferred non-double-count, i=0 defer, UTC midnight rollover & daily stat guards', async () => {
+  const db = createMemoryD1();
+  const env = {
+    STATE_DB: db,
+    TARGET_ACCOUNTS: 'AccFail,AccErrOnly',
+    TELEGRAM_BOT_TOKEN: '123:TEST',
+    TELEGRAM_CHAT_ID: '-100111',
+    ADMIN_USER_ID: '42',
+    CRON_TICK_MINUTES: '5',
+    MAX_TWEETS_PER_RUN: '1',
+    SEND_DELAY_MS: '0',
+    ADAPTIVE_MIN_INTERVAL_SEC: '300',
+    ADAPTIVE_MAX_INTERVAL_SEC: '5400',
+  };
+  await initStorage(env);
+  await getPollableAccounts(db, env);
+  await setAccountPollMode(db, 'AccFail', { mode: 'adaptive', initialAdaptiveIntervalSec: 300 });
+
+  const makeTweet = (id, user = 'AccFail') => ({
+    id,
+    text: `post ${id}`,
+    author: { id: '777', screen_name: user },
+    media: { all: [{ type: 'photo', url: `https://pbs.twimg.com/media/${id}.jpg`, width: 1000, height: 1000 }] },
+  });
+
+  // Baseline
+  await pollAccount('AccFail', db, env, {
+    sendDelayMs: 0,
+    fetchImpl: async () => new Response(JSON.stringify({ code: 200, results: [makeTweet('100')] }), { status: 200 }),
+  });
+
+  // Put account in Dormant state
+  await recordAccountSuccess(db, 'AccFail', { emptyPollsStreak: 12, adaptiveIntervalSec: 5400 });
+
+  // 1) Total failed delivery (100% chats fail -> queued to retry_queue, bookmark advances)
+  //    Still triggers instant snap-back, counts processedNewTweets = 1, and records hitRatePct = 100
+  const failRes = await pollAccount('AccFail', db, env, {
+    source: 'cron',
+    sendDelayMs: 0,
+    fetchImpl: async (url) => {
+      if (String(url).includes('/2/profile/AccFail/media')) {
+        return new Response(JSON.stringify({ code: 200, results: [makeTweet('101')] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: false, error_code: 500, description: 'tg down' }), { status: 500 });
+    },
+  });
+  assert.equal(failRes.deliveredTweets, 0);
+  assert.equal(failRes.failedTweets, 1);
+  assert.equal(failRes.processedNewTweets, 1);
+  const afterFailRow = await db.prepare("SELECT empty_polls_streak, adaptive_interval_sec FROM accounts WHERE account_key = 'accfail'").first();
+  assert.equal(afterFailRow.empty_polls_streak, 0);
+  assert.equal(afterFailRow.adaptive_interval_sec, 300);
+  const afterFailStats = await getAccountDailyStats(db, 'AccFail', 7);
+  assert.equal(afterFailStats.pollsCount, 1);
+  assert.equal(afterFailStats.newTweets, 1);
+  assert.equal(afterFailStats.emptyPolls, 0);
+  assert.equal(afterFailStats.hitRatePct, 100);
+
+  // 2) Duplicate / already-seen tweets (tweets.length > 0, candidates.length === 0) counts as empty poll
+  const dupRes = await pollAccount('AccFail', db, env, {
+    source: 'cron',
+    sendDelayMs: 0,
+    fetchImpl: async () => new Response(JSON.stringify({ code: 200, results: [makeTweet('101'), makeTweet('100')] }), { status: 200 }),
+  });
+  assert.equal(dupRes.newTweetsDetected, 0);
+  assert.equal(dupRes.processedNewTweets, 0);
+  const afterDupRow = await db.prepare("SELECT empty_polls_streak FROM accounts WHERE account_key = 'accfail'").first();
+  assert.equal(afterDupRow.empty_polls_streak, 1);
+  const afterDupStats = await getAccountDailyStats(db, 'AccFail', 7);
+  assert.equal(afterDupStats.pollsCount, 2);
+  assert.equal(afterDupStats.emptyPolls, 1);
+  assert.equal(afterDupStats.newTweets, 1);
+
+  // 3) Multi-tick deferred with 2 new tweets (MAX_TWEETS_PER_RUN = 1): total new_tweets = 2 (NO double-count!)
+  const tick1 = await pollAccount('AccFail', db, env, {
+    source: 'cron',
+    sendDelayMs: 0,
+    fetchImpl: async (url) => {
+      if (String(url).includes('/2/profile/AccFail/media')) {
+        return new Response(JSON.stringify({ code: 200, results: [makeTweet('103'), makeTweet('102')] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 10 } }), { status: 200 });
+    },
+  });
+  assert.equal(tick1.deferred, true);
+  assert.equal(tick1.newTweetsDetected, 2);
+  assert.equal(tick1.processedNewTweets, 1);
+
+  const tick2 = await pollAccount('AccFail', db, env, {
+    source: 'cron',
+    sendDelayMs: 0,
+    fetchImpl: async (url) => {
+      if (String(url).includes('/2/profile/AccFail/media')) {
+        return new Response(JSON.stringify({ code: 200, results: [makeTweet('103'), makeTweet('102')] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 11 } }), { status: 200 });
+    },
+  });
+  assert.equal(tick2.deferred, false);
+  assert.equal(tick2.newTweetsDetected, 1);
+  assert.equal(tick2.processedNewTweets, 1);
+  const afterMultiStats = await getAccountDailyStats(db, 'AccFail', 7);
+  assert.equal(afterMultiStats.newTweets, 3); // 1 (tweet 101) + 1 (tweet 102) + 1 (tweet 103)
+  assert.equal(afterMultiStats.pollsCount, 4);
+
+  // 4) Deferred immediately at i = 0 (budget exhausted right after timeline fetch):
+  //    snaps back, keeps next_scheduled_poll_at = NULL, and does NOT inflate polls_count
+  await recordAccountSuccess(db, 'AccFail', { emptyPollsStreak: 12, adaptiveIntervalSec: 5400 });
+  const tinyBudget = new SubrequestBudget(2); // 1 used for timeline fetch -> 1 left (< 2 required for delivery)
+  const defer0 = await pollAccount('AccFail', db, env, {
+    source: 'cron',
+    budget: tinyBudget,
+    sendDelayMs: 0,
+    fetchImpl: async () => new Response(JSON.stringify({ code: 200, results: [makeTweet('104')] }), { status: 200 }),
+  });
+  assert.equal(defer0.deferred, true);
+  assert.equal(defer0.newTweetsDetected, 1);
+  assert.equal(defer0.processedNewTweets, 0);
+  const afterDefer0Row = await db.prepare("SELECT empty_polls_streak, adaptive_interval_sec, next_scheduled_poll_at FROM accounts WHERE account_key = 'accfail'").first();
+  assert.equal(afterDefer0Row.empty_polls_streak, 0);
+  assert.equal(afterDefer0Row.adaptive_interval_sec, 300);
+  assert.equal(afterDefer0Row.next_scheduled_poll_at, null);
+  assert.equal((await getAccountDailyStats(db, 'AccFail', 7)).pollsCount, 4);
+
+  // 5) UTC midnight rollover splits into 2 day_utc rows, isEmpty && isError guard, and quietest excludes okPolls === 0
+  const dbUtc = createMemoryD1();
+  await initStorage({ STATE_DB: dbUtc, TARGET_ACCOUNTS: 'RollAcc,ErrOnly' });
+  await getPollableAccounts(dbUtc, { STATE_DB: dbUtc, TARGET_ACCOUNTS: 'RollAcc,ErrOnly' });
+  const beforeMid = Date.parse('2026-12-24T23:59:59.000Z');
+  const afterMid = Date.parse('2026-12-25T00:00:01.000Z');
+  await recordAccountDailyStat(dbUtc, 'RollAcc', { isEmpty: true, nowMs: beforeMid });
+  await recordAccountDailyStat(dbUtc, 'RollAcc', { newTweets: 1, mediaDelivered: 1, nowMs: afterMid });
+  await recordAccountDailyStat(dbUtc, 'ErrOnly', { isEmpty: true, isError: true, nowMs: afterMid });
+
+  const rollRows = await dbUtc.prepare("SELECT day_utc, polls_count, empty_polls, new_tweets FROM account_daily_stats WHERE account_key = 'rollacc' ORDER BY day_utc ASC").all();
+  assert.equal(rollRows.results.length, 2);
+  assert.equal(rollRows.results[0].day_utc, '2026-12-24');
+  assert.equal(rollRows.results[1].day_utc, '2026-12-25');
+
+  const errOnlyStats = await getAccountDailyStats(dbUtc, 'ErrOnly', 7, afterMid);
+  assert.equal(errOnlyStats.pollsCount, 1);
+  assert.equal(errOnlyStats.errorsCount, 1);
+  assert.equal(errOnlyStats.emptyPolls, 0);
+  assert.equal(errOnlyStats.hitRatePct, null);
+
+  const summary = await getAccountDailyStatsSummary(dbUtc, 7, afterMid);
+  assert.ok(summary.quietest.every((a) => a.accountKey !== 'erronly'));
+  assert.ok(summary.quietest.some((a) => a.accountKey === 'rollacc'));
+});

@@ -1,6 +1,6 @@
 # tw-to-tg
 
-[![Version](https://img.shields.io/badge/version-v0.9.0-blue)](https://github.com/hoangbao2908/tw-to-tg/releases)
+[![Version](https://img.shields.io/badge/version-v1.0.0-blue)](https://github.com/hoangbao2908/tw-to-tg/releases)
 [![CI Tests](https://github.com/hoangbao2908/tw-to-tg/actions/workflows/test.yml/badge.svg)](https://github.com/hoangbao2908/tw-to-tg/actions/workflows/test.yml)
 [![Cloudflare Workers + D1](https://img.shields.io/badge/Cloudflare-Workers_%2B_D1-F38020?logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/workers/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -14,7 +14,7 @@
 - **Zero-Auth & Free 24/7:** Runs standalone on Cloudflare Workers + D1 Free Tier with no paid X API keys, burner accounts, or session cookies at risk of suspension.
 - **Original-Quality Media & Large Videos:** Archives original photos, mixed photo+video albums, GIFs, **MP4 videos up to 45 MB** (via zero-buffer streaming upload), signed **`⬇️ Download MP4` / `⬇️ Download HD`** links for oversized videos, and optional uncompressed photo files (`/doc on`).
 - **100% Telegram ChatOps:** Manage monitored accounts, route accounts to multiple channels or Forum Topics via Inline Keyboard (`/route`), filter by media type/keywords/NSFW, and archive single posts on demand (`/grab` or paste any X link).
-- **Flexible Polling & Quota Control:** Adjust global or per-account fixed polling intervals right from Telegram (`/poll`) with auto-staggering, zero-write idle ticks, and a live Cloudflare Free Tier budget calculator.
+- **Adaptive Polling & Quota Control:** Adjust global, per-account fixed, or **5-tier adaptive** polling intervals right from Telegram (`/poll`) with instant snap-back on new posts, auto-staggering, zero-write idle ticks, daily account analytics (`/poll stats [7d|30d|@user]`), and a live Cloudflare Free Tier budget calculator.
 - **Resilient & Zero Data Loss:** Multi-provider zero-auth fallbacks, per-chat deduplication, automatic retry queue, and Dead-Letter Queue (DLQ) so temporary failures never block newer posts.
 - **Fail-Closed Security:** Header-only API auth (`?key=` blocked), `ADMIN_USER_ID` lock, signed expiring download links restricted to `video.twimg.com`, and automatic secret redaction in logs.
 
@@ -100,7 +100,7 @@ Send commands in a **direct private chat with your bot** (restricted to `ADMIN_U
 | `/grab <x_status_url>` | Archive a single X post immediately (or paste an X link directly) |
 | `/check [user]` | Poll immediately in fast interactive mode (20s soft guard, edits status in place) |
 | `/backfill @user [1-50]` | Backfill recent media posts (`N > 5` runs as a resumable cron job) |
-| `/poll [set <iv>\|@user fixed <iv>\|budget\|stats]` | Tune Global/Fixed intervals and check CF Free Tier quota |
+| `/poll [set <iv>\|@user adaptive\|fixed <iv>\|global\|all adaptive\|global\|budget\|stats [7d\|30d\|@user]]` | Tune Global/Fixed/Adaptive intervals, view CF budget & daily analytics |
 | `/video [mode best\|eco\|off\|max 20-45]` | Configure 3-tier streaming video upload & `/dl` link button |
 | `/sensitive [@user] [off\|on\|skip\|inherit]` | Control NSFW spoiler blur or skip globally or per account |
 | `/filter @user [media\|reposts\|quotes\|allow\|block\|reset]` | Set per-account media and keyword filters |
@@ -114,7 +114,7 @@ Send commands in a **direct private chat with your bot** (restricted to `ADMIN_U
 |---|---|
 | **Multi-Provider Zero-Auth Fetch** | Pipeline A timeline (`FxTwitter` → optional `FXEMBED_MIRROR_URLS` → built-in `X Syndication` → optional RSS) & Pipeline B single-tweet hydration (`FxTwitter` → built-in `VxTwitter` → built-in `X Syndication CDN`), with per-provider circuit breakers, backoff+jitter, `id:{x_user_id}` rename recovery, and `/2/profile` verification (`protected` vs `suspended` vs transient `403`). |
 | **3-Tier Video & Media Pipeline** | Direct URL (`<= 19 MB`), zero-buffer `FixedLengthStream` multipart upload (`19–45 MB`, configurable `best` / `eco` / `off`), `file_id` reuse across chats, magic-byte validation, mixed album per-item fallback, and HMAC-signed `GET / HEAD /dl` streaming proxy with `Range` support & expired-URL refresh. |
-| **Polling Scheduler & Free Tier Guard** | Global + isolated per-account Fixed intervals, auto-staggering, Zero-Write Idle Tick Fast Path (`hasPendingCronWork`), live CF Free Tier budget simulator, and `SubrequestBudget` (`40/50`). |
+| **Polling Scheduler & Free Tier Guard** | Global, isolated Fixed, and 5-tier **Adaptive** intervals (step-ladder + 7d activity cap + instant snap-back), auto-staggering, Zero-Write Idle Tick Fast Path (`hasPendingCronWork`), UTC daily account stats (`account_daily_stats`, 35d retention), live CF Free Tier budget simulator, and `SubrequestBudget` (`40/50`). |
 | **Reliability & Data-Loss Prevention** | Atomic D1 lease locks (`poll_locks`), per-chat `(tweet_id, media_id, chat_id)` dedup, `retry_queue`, `dead_letter` (DLQ), resumable `backfill_jobs`, structured JSON logs, and 6h-cooldown Admin Alert Digest. |
 | **Fail-Closed Security** | Mandatory `TRIGGER_KEY` & `ADMIN_USER_ID`, `?key=` disabled (`400`), header-only auth, `timingSafeEqual`, SHA-256 webhook secret, strict `video.twimg.com` allowlist on `/dl`, payload size caps (`1 MB` webhook, `10 MB` restore), and automatic secret redaction. |
 | **Testing & CI** | Automated unit & failure-injection suite (`node:sqlite`, `cloudflare_worker/tests/worker.test.mjs`) running on Node 22 via GitHub Actions. |
@@ -139,7 +139,7 @@ Send commands in a **direct private chat with your bot** (restricted to `ADMIN_U
 | `/addchat <chat_id> [thread_id] [topic_name]` | — | Verify bot access via `getChat` and add a chat, channel, or Forum Topic (also accepts `<chat_id>:<thread_id>`) |
 | `/removechat <chat_id[:thread_id]>` | `/delchat` | Remove a recipient chat, channel, or Forum Topic target |
 | `/grab <x_status_url>` | — | Archive a single X post immediately (or paste an X status URL in private chat) |
-| `/poll [set <iv>\|@user fixed <iv>\|@user global\|budget\|stats]` | — | Configure Global/Fixed polling intervals, simulate CF Free Tier budget, and inspect poll stats |
+| `/poll [set <iv>\|@user adaptive\|fixed <iv>\|global\|all adaptive\|global\|budget\|stats [7d\|30d\|@user]]` | — | Configure Global/Fixed/Adaptive polling intervals, bulk-switch non-fixed accounts, simulate CF Free Tier budget, and inspect actual daily stats vs estimated savings |
 | `/video [mode best\|eco\|off\|max 20-45]` | — | Configure 3-tier video streaming upload & inspect `/dl` download button status |
 | `/sensitive [@user] [off\|on\|skip\|inherit]` | `/spoiler` | Toggle NSFW spoiler blur / skip globally or per account (default: `off`) |
 | `/filter @user [media\|reposts\|quotes\|allow\|block\|reset]` | — | Configure per-account media & keyword filters |
@@ -179,6 +179,8 @@ Send commands in a **direct private chat with your bot** (restricted to `ADMIN_U
 | `INCLUDE_ALT_TEXT` | `"false"` | Include concise image `ALT` text inside captions |
 | `CRON_TICK_MINUTES` | `"5"` | Matches `crons = ["*/5 * * * *"]` (set `"1"` if using `*/1 * * * *`) |
 | `GLOBAL_POLL_INTERVAL_SEC` | `"300"` | Default Global polling interval (`60–86400s`, adjustable via `/poll set`) |
+| `ADAPTIVE_MIN_INTERVAL_SEC` | `"300"` | Minimum Adaptive polling interval (`60–86400s`, clamped `>= CRON_TICK_MINUTES * 60`) |
+| `ADAPTIVE_MAX_INTERVAL_SEC` | `"5400"` | Maximum Adaptive polling interval (`60–86400s`, clamped `>= ADAPTIVE_MIN_INTERVAL_SEC`) |
 | `VIDEO_UPLOAD_MODE` | `"best"` | Video strategy: `best` (stream up to `MAX_VIDEO_UPLOAD_MB`), `eco` (prefer `<= 19 MB` URL first), or `off` |
 | `MAX_VIDEO_UPLOAD_MB` | `"40"` | Streaming upload cap (`20–45 MB`; `api.telegram.org` hard cap is `50 MB`) |
 | `MAX_LARGE_VIDEO_UPLOADS_PER_RUN` | `"1"` | Max `19–45 MB` videos streamed per cron run (`1–2`; extra videos defer safely) |
@@ -247,7 +249,8 @@ tw-to-tg/
 │   ├── migrations/
 │   │   ├── 0001_init.sql             # Cloudflare D1 SQLite schema (11 tables)
 │   │   ├── 0002_topics_and_filters.sql # Forum Topics, /sensitive, and per-account filters
-│   │   └── 0003_polling_scheduler.sql  # Global/Fixed polling scheduler columns & index
+│   │   ├── 0003_polling_scheduler.sql  # Global/Fixed polling scheduler columns & index
+│   │   └── 0004_adaptive_polling.sql   # Adaptive polling columns & account_daily_stats table
 │   ├── src/
 │   │   ├── providers/
 │   │   │   ├── contract.js           # NormalizedTweet schema, photo URL & video candidate helpers
@@ -266,7 +269,7 @@ tw-to-tg/
 │   │   ├── logger.js                 # Structured JSON logger & Admin Alert Digest
 │   │   └── security.js               # Fail-closed auth, timingSafeEqual, /dl HMAC & secret redaction
 │   ├── tests/worker.test.mjs         # Unit & failure-injection tests (node:sqlite)
-│   ├── schema.sql                    # Consolidated D1 schema for fresh installs (v0.9.0)
+│   ├── schema.sql                    # Consolidated D1 schema for fresh installs (v1.0.0)
 │   ├── wrangler.toml.example         # Copy to wrangler.toml & set your D1 database_id
 │   ├── package.json
 │   └── README.md

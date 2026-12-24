@@ -25,8 +25,11 @@ import { sendAdminAlert } from '../src/logger.js';
 import { ErrorCodes, SubrequestBudget, computeBackoffMs, parseRetryAfterSeconds } from '../src/retry.js';
 import {
   calculateResourceBudget,
+  computeNextAdaptiveState,
   computeStaggeredSchedule,
   formatInterval,
+  getAdaptiveBounds,
+  getAdaptiveTierInfo,
   parseIntervalSeconds,
 } from '../src/scheduler.js';
 import {
@@ -38,8 +41,12 @@ import {
 import {
   acquirePollLock,
   addRecipientChat,
+  addTargetAccount,
   applyGlobalPollInterval,
   exportBackup,
+  getAccountDailyStats,
+  getAccountDailyStatsSummary,
+  getAccountTweets7d,
   getEffectiveAccounts,
   getEffectiveSensitiveMode,
   getEffectiveVideoConfig,
@@ -53,13 +60,17 @@ import {
   listDeadLetter,
   listRecipientChats,
   parseRecipientTarget,
+  recordAccountDailyStat,
   recordAccountFailure,
   recordAccountSuccess,
   recordProviderCircuitFailure,
   releasePollLock,
   removeTargetAccount,
   restoreBackup,
+  runPeriodicMaintenance,
   setAccountPollMode,
+  setAccountStatus,
+  setAllNonFixedPollMode,
   setChatAllowedAccounts,
   setVideoMaxUploadMb,
   setVideoUploadMode,
@@ -67,6 +78,8 @@ import {
   toggleChatAllowedAccount,
   updateRecipientChatMeta,
   upsertRetryItem,
+  utcDayCutoff,
+  utcDayString,
 } from '../src/storage.js';
 import {
   buildCaption,
@@ -1600,14 +1613,19 @@ test('v0.8.0 features: /sensitive off|on|skip & override, spoiler skips sendDocu
   assert.equal(accAfterGrab.last_tweet_id, '999');
 });
 
-test('v0.9.0 schema parity: consolidated schema.sql matches sequential migrations 0001 -> 0002 -> 0003', () => {
+test('v1.0.0 schema parity: consolidated schema.sql matches sequential migrations 0001 -> 0002 -> 0003 -> 0004', () => {
   const dbA = new DatabaseSync(':memory:');
   const dbB = new DatabaseSync(':memory:');
 
   const schemaSql = fs.readFileSync(path.join(WORKER_ROOT, 'schema.sql'), 'utf8');
   dbA.exec(schemaSql);
 
-  for (const mig of ['0001_init.sql', '0002_topics_and_filters.sql', '0003_polling_scheduler.sql']) {
+  for (const mig of [
+    '0001_init.sql',
+    '0002_topics_and_filters.sql',
+    '0003_polling_scheduler.sql',
+    '0004_adaptive_polling.sql',
+  ]) {
     dbB.exec(fs.readFileSync(path.join(WORKER_ROOT, 'migrations', mig), 'utf8'));
   }
 
@@ -2577,4 +2595,366 @@ test('syndication empty timeline guard, early protected fast-fail, and interacti
     assert.equal(out.results[1].deferred, true);
     assert.equal(out.results[1].reason, 'TIME_BUDGET_EXCEEDED');
   }
+});
+
+test('v1.0.0 adaptive polling bounds, step-ladder, hysteresis, 7d activity cap, and instant snap-back', () => {
+  // Bounds validation: empty, NaN, negative, >86400, <cronTick, min>max
+  assert.deepEqual(getAdaptiveBounds({ CRON_TICK_MINUTES: '5' }), { minSec: 300, maxSec: 5400, tickSec: 300 });
+  assert.deepEqual(
+    getAdaptiveBounds({ CRON_TICK_MINUTES: '5', ADAPTIVE_MIN_INTERVAL_SEC: 'abc', ADAPTIVE_MAX_INTERVAL_SEC: '-10' }),
+    { minSec: 300, maxSec: 5400, tickSec: 300 }
+  );
+  assert.deepEqual(
+    getAdaptiveBounds({ CRON_TICK_MINUTES: '5', ADAPTIVE_MIN_INTERVAL_SEC: '60', ADAPTIVE_MAX_INTERVAL_SEC: '999999' }),
+    { minSec: 300, maxSec: 86400, tickSec: 300 }
+  );
+  assert.deepEqual(
+    getAdaptiveBounds({ CRON_TICK_MINUTES: '5', ADAPTIVE_MIN_INTERVAL_SEC: '3600', ADAPTIVE_MAX_INTERVAL_SEC: '600' }),
+    { minSec: 3600, maxSec: 3600, tickSec: 300 }
+  );
+
+  // Step-ladder progression for dormant account (tweets_7d < 4): 3 empty polls per step
+  const steps = [];
+  let streak = 0;
+  let iv = 300;
+  for (let i = 1; i <= 13; i++) {
+    const next = computeNextAdaptiveState({
+      currentStreak: streak,
+      currentIntervalSec: iv,
+      hadNewTweets: false,
+      tweets7d: 0,
+      minSec: 300,
+      maxSec: 5400,
+    });
+    streak = next.nextStreak;
+    iv = next.nextIntervalSec;
+    steps.push(iv);
+  }
+  assert.deepEqual(steps, [300, 300, 600, 600, 600, 1200, 1200, 1200, 2700, 2700, 2700, 5400, 5400]);
+
+  // 7-day activity cap
+  const activeCap = computeNextAdaptiveState({ currentStreak: 20, hadNewTweets: false, tweets7d: 14, minSec: 300, maxSec: 5400 });
+  assert.equal(activeCap.tierKey, 'moderate');
+  assert.equal(activeCap.nextIntervalSec, 1200);
+
+  const midCap = computeNextAdaptiveState({ currentStreak: 20, hadNewTweets: false, tweets7d: 6, minSec: 300, maxSec: 5400 });
+  assert.equal(midCap.tierKey, 'quiet');
+  assert.equal(midCap.nextIntervalSec, 2700);
+
+  const lowCap = computeNextAdaptiveState({ currentStreak: 20, hadNewTweets: false, tweets7d: 3, minSec: 300, maxSec: 5400 });
+  assert.equal(lowCap.tierKey, 'dormant');
+  assert.equal(lowCap.nextIntervalSec, 5400);
+
+  // Manual /check empty poll does not increment streak or degrade interval
+  const manualEmpty = computeNextAdaptiveState({
+    currentStreak: 4,
+    currentIntervalSec: 600,
+    hadNewTweets: false,
+    isManualCheck: true,
+    tweets7d: 0,
+    minSec: 300,
+    maxSec: 5400,
+  });
+  assert.equal(manualEmpty.nextStreak, 4);
+  assert.equal(manualEmpty.nextIntervalSec, 600);
+
+  // Instant snap-back resets streak and interval straight to minSec
+  const snap = computeNextAdaptiveState({
+    currentStreak: 15,
+    currentIntervalSec: 5400,
+    hadNewTweets: true,
+    tweets7d: 0,
+    minSec: 300,
+    maxSec: 5400,
+  });
+  assert.equal(snap.nextStreak, 0);
+  assert.equal(snap.nextIntervalSec, 300);
+  assert.equal(snap.tierKey, 'hot');
+  assert.equal(snap.snappedBack, true);
+
+  assert.equal(getAdaptiveTierInfo(1200, { minSec: 300, maxSec: 5400 }).label, 'Moderate');
+});
+
+test('v1.0.0 pollAccount edge cases: snap-back, deferred stats, multi-chat partial failure, no_recipients, /check, and backfill', async () => {
+  const db = createMemoryD1();
+  const env = {
+    STATE_DB: db,
+    TARGET_ACCOUNTS: 'HotAcc,QuietAcc',
+    TELEGRAM_BOT_TOKEN: '123:TEST',
+    TELEGRAM_CHAT_ID: '-100111,-100222',
+    ADMIN_USER_ID: '42',
+    CRON_TICK_MINUTES: '5',
+    MAX_TWEETS_PER_RUN: '1',
+    SEND_DELAY_MS: '0',
+    ADAPTIVE_MIN_INTERVAL_SEC: '300',
+    ADAPTIVE_MAX_INTERVAL_SEC: '5400',
+  };
+  await initStorage(env);
+  await getPollableAccounts(db, env);
+  await setAccountPollMode(db, 'HotAcc', { mode: 'adaptive', initialAdaptiveIntervalSec: 300 });
+  await setAccountPollMode(db, 'QuietAcc', { mode: 'adaptive', initialAdaptiveIntervalSec: 300 });
+
+  const makeTweet = (id, user = 'HotAcc') => ({
+    id,
+    text: `post ${id}`,
+    author: { id: '999', screen_name: user },
+    media: { all: [{ type: 'photo', url: `https://pbs.twimg.com/media/${id}.jpg`, width: 1000, height: 1000 }] },
+  });
+
+  // 1) Baseline does not record daily stats or increment empty_polls_streak
+  const baseRes = await pollAccount('HotAcc', db, env, {
+    sendDelayMs: 0,
+    fetchImpl: async () => new Response(JSON.stringify({ code: 200, results: [makeTweet('100')] }), { status: 200 }),
+  });
+  assert.equal(baseRes.baseline, true);
+  assert.equal((await getAccountDailyStats(db, 'HotAcc', 7)).pollsCount, 0);
+
+  // Put HotAcc in Dormant state manually
+  await recordAccountSuccess(db, 'HotAcc', { emptyPollsStreak: 15, adaptiveIntervalSec: 5400 });
+
+  // 2) Deferred with 2 new tweets (> MAX_TWEETS_PER_RUN=1) and multi-chat partial failure:
+  //    still snaps back, records daily stats, keeps next_scheduled_poll_at = NULL, and does NOT double-count deliveredTweets
+  const deferredRes = await pollAccount('HotAcc', db, env, {
+    source: 'cron',
+    sendDelayMs: 0,
+    fetchImpl: async (url, init = {}) => {
+      const s = String(url);
+      if (s.includes('/2/profile/HotAcc/media')) {
+        return new Response(JSON.stringify({ code: 200, results: [makeTweet('102'), makeTweet('101')] }), { status: 200 });
+      }
+      if (s.includes('api.telegram.org/bot')) {
+        const body = JSON.parse(init.body);
+        if (body.chat_id === '-100222') {
+          return new Response(JSON.stringify({ ok: false, error_code: 500, description: 'temporary tg error' }), { status: 500 });
+        }
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    },
+  });
+  assert.equal(deferredRes.deferred, true);
+  assert.equal(deferredRes.newTweetsDetected, 2);
+  assert.equal(deferredRes.deliveredTweets, 1);
+  assert.equal(deferredRes.failedTweets, 1);
+  const hotRow = await db.prepare("SELECT empty_polls_streak, adaptive_interval_sec, next_scheduled_poll_at FROM accounts WHERE account_key = 'hotacc'").first();
+  assert.equal(hotRow.empty_polls_streak, 0);
+  assert.equal(hotRow.adaptive_interval_sec, 300);
+  assert.equal(hotRow.next_scheduled_poll_at, null);
+  const hotStats = await getAccountDailyStats(db, 'HotAcc', 7);
+  assert.equal(hotStats.pollsCount, 1);
+  assert.equal(hotStats.emptyPolls, 0);
+  assert.equal(hotStats.newTweets, 1);
+  assert.equal(hotStats.mediaDelivered, 1);
+  assert.equal(hotStats.hitRatePct, 100);
+
+  // 3) Backfill does NOT write account_daily_stats
+  await pollAccount('HotAcc', db, env, {
+    backfill: 1,
+    sendDelayMs: 0,
+    fetchImpl: async (url) => {
+      if (String(url).includes('/2/profile/HotAcc/media')) {
+        return new Response(JSON.stringify({ code: 200, results: [makeTweet('103')] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 2 } }), { status: 200 });
+    },
+  });
+  assert.equal((await getAccountDailyStats(db, 'HotAcc', 7)).pollsCount, 1);
+
+  // 4) Manual /check empty poll records empty stat but does NOT bump streak
+  await pollAccount('HotAcc', db, env, {
+    source: 'bot',
+    sendDelayMs: 0,
+    fetchImpl: async () => new Response(JSON.stringify({ code: 200, results: [] }), { status: 200 }),
+  });
+  const hotAfterManual = await db.prepare("SELECT empty_polls_streak FROM accounts WHERE account_key = 'hotacc'").first();
+  assert.equal(hotAfterManual.empty_polls_streak, 0);
+  const hotStats2 = await getAccountDailyStats(db, 'HotAcc', 7);
+  assert.equal(hotStats2.pollsCount, 2);
+  assert.equal(hotStats2.emptyPolls, 1);
+  assert.equal(hotStats2.hitRatePct, 50);
+
+  // 5) no_recipients advances next_scheduled_poll_at using adaptive_interval_sec with 0 subrequests & 0 daily stats
+  await pollAccount('QuietAcc', db, env, {
+    sendDelayMs: 0,
+    fetchImpl: async () => new Response(JSON.stringify({ code: 200, results: [makeTweet('200', 'QuietAcc')] }), { status: 200 }),
+  });
+  await recordAccountSuccess(db, 'QuietAcc', { emptyPollsStreak: 12, adaptiveIntervalSec: 5400 });
+  await setChatAllowedAccounts(db, env, '-100111', ['hotacc']);
+  await setChatAllowedAccounts(db, env, '-100222', ['hotacc']);
+  let fetchCalled = false;
+  const beforeMs = Date.now();
+  const skipRes = await pollAccount('QuietAcc', db, env, {
+    source: 'cron',
+    sendDelayMs: 0,
+    fetchImpl: async () => {
+      fetchCalled = true;
+      return new Response('{}', { status: 200 });
+    },
+  });
+  assert.equal(skipRes.skipped, 'no_recipients');
+  assert.equal(fetchCalled, false);
+  const quietRow = await db.prepare("SELECT empty_polls_streak, next_scheduled_poll_at FROM accounts WHERE account_key = 'quietacc'").first();
+  assert.equal(quietRow.empty_polls_streak, 12);
+  assert.ok(Date.parse(quietRow.next_scheduled_poll_at) - beforeMs > 5000 * 1000);
+  assert.equal((await getAccountDailyStats(db, 'QuietAcc', 7)).pollsCount, 0);
+});
+
+test('v1.0.0 UTC boundaries, daily stats pruning, poll_mode guard, /resume reset, commands, budget & backup compat', async () => {
+  const db = createMemoryD1();
+  const env = {
+    STATE_DB: db,
+    TARGET_ACCOUNTS: 'G1,A1,F1',
+    TELEGRAM_BOT_TOKEN: '123:TEST',
+    TELEGRAM_CHAT_ID: '-100111',
+    ADMIN_USER_ID: '42',
+    TRIGGER_KEY: 'secret-key',
+    CRON_TICK_MINUTES: '5',
+    ADAPTIVE_MIN_INTERVAL_SEC: '300',
+    ADAPTIVE_MAX_INTERVAL_SEC: '5400',
+  };
+  await initStorage(env);
+  await getPollableAccounts(db, env);
+
+  // 1) Exact 7-day UTC window (7 calendar days, not 8) & 35-day prune
+  const nowMs = Date.parse('2026-12-24T12:00:00.000Z');
+  assert.equal(utcDayCutoff(7, nowMs), '2026-12-18');
+  await recordAccountDailyStat(db, 'A1', { newTweets: 2, mediaDelivered: 3, nowMs }); // day 0
+  await recordAccountDailyStat(db, 'A1', { newTweets: 5, mediaDelivered: 5, nowMs: nowMs - 6 * 86400 * 1000 }); // day -6 (included)
+  await recordAccountDailyStat(db, 'A1', { newTweets: 9, mediaDelivered: 9, nowMs: nowMs - 7 * 86400 * 1000 }); // day -7 (excluded from 7d)
+  await recordAccountDailyStat(db, 'A1', { newTweets: 1, mediaDelivered: 1, nowMs: nowMs - 35 * 86400 * 1000 }); // kept by 35d prune
+  await recordAccountDailyStat(db, 'A1', { newTweets: 1, mediaDelivered: 1, nowMs: nowMs - 36 * 86400 * 1000 }); // pruned
+  await recordAccountDailyStat(db, 'A1', { isError: true, nowMs }); // error excluded from hit_rate denominator
+
+  assert.equal(await getAccountTweets7d(db, 'A1', nowMs), 7);
+  const a1Stats = await getAccountDailyStats(db, 'A1', 7, nowMs);
+  assert.equal(a1Stats.pollsCount, 3);
+  assert.equal(a1Stats.errorsCount, 1);
+  assert.equal(a1Stats.emptyPolls, 0);
+  assert.equal(a1Stats.hitRatePct, 100);
+
+  const maint = await runPeriodicMaintenance(db, { force: true, nowMs });
+  assert.equal(maint.dailyStatsPruned, 1);
+  const day35 = utcDayString(nowMs - 35 * 86400 * 1000);
+  const day36 = utcDayString(nowMs - 36 * 86400 * 1000);
+  assert.ok(await db.prepare('SELECT 1 FROM account_daily_stats WHERE account_key = ? AND day_utc = ?').bind('a1', day35).first());
+  assert.equal(await db.prepare('SELECT 1 FROM account_daily_stats WHERE account_key = ? AND day_utc = ?').bind('a1', day36).first(), null);
+
+  // 2) poll_mode guard: if account switched to fixed mid-flight, adaptive recordAccountSuccess does not overwrite
+  await setAccountPollMode(db, 'A1', { mode: 'fixed', intervalSec: 1800 });
+  await db.prepare("UPDATE accounts SET next_scheduled_poll_at = '2099-01-01T00:00:00.000Z' WHERE account_key = 'a1'").run();
+  await recordAccountSuccess(db, 'A1', {
+    emptyPollsStreak: 9,
+    adaptiveIntervalSec: 2700,
+    nextScheduledPollAt: '2026-12-25T00:00:00.000Z',
+  });
+  const guarded = await db.prepare("SELECT poll_mode, empty_polls_streak, adaptive_interval_sec, next_scheduled_poll_at FROM accounts WHERE account_key = 'a1'").first();
+  assert.equal(guarded.poll_mode, 'fixed');
+  assert.equal(guarded.empty_polls_streak, 0);
+  assert.equal(guarded.adaptive_interval_sec, null);
+  assert.equal(guarded.next_scheduled_poll_at, '2099-01-01T00:00:00.000Z');
+
+  // 3) /resume & re-add reset empty_polls_streak, adaptive_interval_sec, next_scheduled_poll_at while preserving poll_mode
+  await setAccountPollMode(db, 'A1', { mode: 'adaptive', initialAdaptiveIntervalSec: 300 });
+  await recordAccountSuccess(db, 'A1', {
+    emptyPollsStreak: 12,
+    adaptiveIntervalSec: 5400,
+    nextScheduledPollAt: '2099-01-01T00:00:00.000Z',
+  });
+  await setAccountStatus(db, 'A1', 'active', { resetErrors: true });
+  const resumed = await db.prepare("SELECT poll_mode, empty_polls_streak, adaptive_interval_sec, next_scheduled_poll_at FROM accounts WHERE account_key = 'a1'").first();
+  assert.equal(resumed.poll_mode, 'adaptive');
+  assert.equal(resumed.empty_polls_streak, 0);
+  assert.equal(resumed.adaptive_interval_sec, null);
+  assert.equal(resumed.next_scheduled_poll_at, null);
+
+  await recordAccountSuccess(db, 'A1', { emptyPollsStreak: 6, adaptiveIntervalSec: 1200 });
+  await removeTargetAccount(db, env, 'A1');
+  await addTargetAccount(db, env, 'A1');
+  const readded = await db.prepare("SELECT empty_polls_streak, adaptive_interval_sec, next_scheduled_poll_at FROM accounts WHERE account_key = 'a1'").first();
+  assert.equal(readded.empty_polls_streak, 0);
+  assert.equal(readded.adaptive_interval_sec, null);
+  assert.equal(readded.next_scheduled_poll_at, null);
+
+  // 4) Global isolation & /poll all adaptive|global preserves fixed
+  await setAccountPollMode(db, 'F1', { mode: 'fixed', intervalSec: 900 });
+  await setAccountPollMode(db, 'A1', { mode: 'adaptive', initialAdaptiveIntervalSec: 1200 });
+  await db.prepare("UPDATE accounts SET next_scheduled_poll_at = '2099-06-01T00:00:00.000Z' WHERE account_key IN ('f1', 'a1')").run();
+  const appliedGlobal = await applyGlobalPollInterval(db, 1800);
+  assert.equal(appliedGlobal.globalCount, 1);
+  assert.equal(appliedGlobal.fixedCount, 1);
+  assert.equal(appliedGlobal.adaptiveCount, 1);
+  const f1After = await db.prepare("SELECT poll_mode, next_scheduled_poll_at FROM accounts WHERE account_key = 'f1'").first();
+  const a1After = await db.prepare("SELECT poll_mode, next_scheduled_poll_at FROM accounts WHERE account_key = 'a1'").first();
+  assert.equal(f1After.next_scheduled_poll_at, '2099-06-01T00:00:00.000Z');
+  assert.equal(a1After.next_scheduled_poll_at, '2099-06-01T00:00:00.000Z');
+
+  const bulkAdapt = await setAllNonFixedPollMode(db, 'adaptive', { globalIntervalSec: 1800, initialAdaptiveIntervalSec: 300 });
+  assert.equal(bulkAdapt.updatedCount, 2);
+  assert.equal(bulkAdapt.fixedCount, 1);
+  const f1Mode = await db.prepare("SELECT poll_mode, poll_interval_sec FROM accounts WHERE account_key = 'f1'").first();
+  assert.equal(f1Mode.poll_mode, 'fixed');
+  assert.equal(f1Mode.poll_interval_sec, 900);
+
+  // 5) calculateResourceBudget separates global/fixed/adaptive and computes estSavedPollsPct against current globalIntervalSec
+  const budget = calculateResourceBudget({
+    accounts: [
+      { pollMode: 'global' },
+      { pollMode: 'fixed', pollIntervalSec: 900 },
+      { pollMode: 'adaptive', adaptiveIntervalSec: 5400 },
+    ],
+    globalIntervalSec: 300,
+    cronTickMinutes: 5,
+  });
+  assert.equal(budget.globalCount, 1);
+  assert.equal(budget.fixedCount, 1);
+  assert.equal(budget.adaptiveCount, 1);
+  assert.equal(budget.baselinePollsPerDay, 864);
+  assert.ok(budget.estSavedPollsPct > 50);
+
+  // 6) Telegram commands: /poll, /poll stats 30d, /poll stats @A1, /poll all global, /account @A1
+  await recordAccountSuccess(db, 'A1', { emptyPollsStreak: 6, adaptiveIntervalSec: 1200 });
+  const replies = [];
+  const mockTg = async (_url, init) => {
+    replies.push(JSON.parse(init.body).text);
+    return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+  };
+  await handleTelegramUpdate({ message: { text: '/account @A1', from: { id: 42 }, chat: { id: 42, type: 'private' } } }, env, { fetchImpl: mockTg });
+  assert.ok(replies.at(-1).includes('ADAPTIVE (Moderate · 20m, streak: 6)'));
+
+  await handleTelegramUpdate({ message: { text: '/poll stats 30d', from: { id: 42 }, chat: { id: 42, type: 'private' } } }, env, { fetchImpl: mockTg });
+  assert.ok(replies.at(-1).includes('Polling Stats (30d)'));
+  assert.ok(replies.at(-1).includes('Estimated savings'));
+
+  await handleTelegramUpdate({ message: { text: '/poll stats @A1', from: { id: 42 }, chat: { id: 42, type: 'private' } } }, env, { fetchImpl: mockTg });
+  assert.ok(replies.at(-1).includes('Stats for @A1'));
+  assert.ok(replies.at(-1).includes('30d'));
+
+  await handleTelegramUpdate({ message: { text: '/poll all global', from: { id: 42 }, chat: { id: 42, type: 'private' } } }, env, { fetchImpl: mockTg });
+  assert.ok(replies.at(-1).includes('Switched <b>2</b> account(s) to <b>GLOBAL</b>'));
+  assert.ok(replies.at(-1).includes('preserved 1 fixed'));
+
+  // 7) Backup/Restore preserves adaptive columns, excludes account_daily_stats, and restores legacy v0.9.0 backup cleanly
+  await setAccountPollMode(db, 'A1', { mode: 'adaptive', initialAdaptiveIntervalSec: 1200 });
+  await recordAccountSuccess(db, 'A1', { emptyPollsStreak: 7, adaptiveIntervalSec: 1200 });
+  const backup = await exportBackup(db, env);
+  assert.equal('accountDailyStats' in backup, false);
+
+  const db2 = createMemoryD1();
+  await initStorage({ STATE_DB: db2, TARGET_ACCOUNTS: 'A1' });
+  await restoreBackup(db2, backup);
+  const restoredA1 = await db2.prepare("SELECT poll_mode, empty_polls_streak, adaptive_interval_sec FROM accounts WHERE account_key = 'a1'").first();
+  assert.equal(restoredA1.poll_mode, 'adaptive');
+  assert.equal(restoredA1.empty_polls_streak, 7);
+  assert.equal(restoredA1.adaptive_interval_sec, 1200);
+
+  // Strip v1.0.0 columns to simulate v0.9.0 backup
+  const legacyBackup = structuredClone(backup);
+  for (const row of legacyBackup.accounts) {
+    delete row.empty_polls_streak;
+    delete row.adaptive_interval_sec;
+  }
+  await restoreBackup(db2, legacyBackup);
+  const legacyRestored = await db2.prepare("SELECT empty_polls_streak, adaptive_interval_sec FROM accounts WHERE account_key = 'a1'").first();
+  assert.equal(legacyRestored.empty_polls_streak, 0);
+  assert.equal(legacyRestored.adaptive_interval_sec, null);
 });

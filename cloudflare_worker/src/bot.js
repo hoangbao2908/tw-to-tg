@@ -5,6 +5,8 @@ import { ErrorCodes, SubrequestBudget } from './retry.js';
 import {
   calculateResourceBudget,
   formatInterval,
+  getAdaptiveBounds,
+  getAdaptiveTierInfo,
   getCronTickMinutes,
   parseIntervalSeconds,
 } from './scheduler.js';
@@ -17,6 +19,8 @@ import {
   createOrUpdateBackfillJob,
   exportBackup,
   formatRecipientTarget,
+  getAccountDailyStats,
+  getAccountDailyStatsSummary,
   getAccountRow,
   getEffectiveAccounts,
   getEffectiveLanguage,
@@ -44,6 +48,7 @@ import {
   normalizeVideoUploadMode,
   parseRecipientTarget,
   queryLogs,
+  recordAccountDailyStat,
   recordAccountFailure,
   recordPollRun,
   releasePollLock,
@@ -54,6 +59,7 @@ import {
   setAccountPollMode,
   setAccountSensitiveMode,
   setAccountStatus,
+  setAllNonFixedPollMode,
   setChatAllowedAccounts,
   setGlobalSensitiveMode,
   setLanguage,
@@ -101,7 +107,7 @@ const BOT_COMMANDS = [
   { command: 'check', description: 'Check for new media now: /check [user]' },
   { command: 'backfill', description: 'Backfill: /backfill user [1-50] | status | cancel' },
   { command: 'grab', description: 'Archive a single X post URL on demand' },
-  { command: 'poll', description: 'Polling interval & Free Tier budget: /poll [set|stats|budget]' },
+  { command: 'poll', description: 'Polling schedule & analytics: /poll [set|all|stats|budget]' },
   { command: 'video', description: 'Video upload mode (<=45 MB): /video [mode|max]' },
   { command: 'sensitive', description: 'NSFW mode: /sensitive [@user] [off|on|skip|inherit]' },
   { command: 'filter', description: 'Per-account filters: /filter @user [opts]' },
@@ -141,7 +147,7 @@ const BOT_STRINGS = {
       '/check <code>[user]</code> — Poll for new media right now',
       '/backfill <code>@user [1-50]</code> — Resumable backfill (also <code>status</code>, <code>resume</code>, <code>cancel</code>)',
       '/grab <code>&lt;x_url&gt;</code> — Archive a single X post URL on demand',
-      '/poll <code>[set &lt;iv&gt;|@user fixed &lt;iv&gt;|@user global|budget|stats]</code> — Polling &amp; CF budget',
+      '/poll <code>[set &lt;iv&gt;|@user fixed &lt;iv&gt;|adaptive|global|all adaptive|global|budget|stats [7d|30d|@user]]</code> — Polling &amp; analytics',
       '/video <code>[mode best|eco|off|max 20-45]</code> — Streaming video upload settings',
       '/sensitive <code>[@user] [off|on|skip|inherit]</code> — NSFW spoiler/skip mode (default: off)',
       '/filter <code>@user [media|reposts|quotes|allow|block|reset]</code> — Per-account filters',
@@ -328,7 +334,7 @@ const BOT_STRINGS = {
       '/check <code>[user]</code> — Quét bài mới ngay lập tức',
       '/backfill <code>@user [1-50]</code> — Kéo bù có resume (<code>status</code>, <code>resume</code>, <code>cancel</code>)',
       '/grab <code>&lt;x_url&gt;</code> — Lưu lẻ 1 bài X bất kỳ (hoặc dán thẳng link)',
-      '/poll <code>[set &lt;iv&gt;|@user fixed &lt;iv&gt;|@user global|budget|stats]</code> — Chỉnh lịch quét &amp; tài nguyên CF',
+      '/poll <code>[set &lt;iv&gt;|@user fixed &lt;iv&gt;|adaptive|global|all adaptive|global|budget|stats [7d|30d|@user]]</code> — Lịch quét &amp; thống kê',
       '/video <code>[mode best|eco|off|max 20-45]</code> — Cấu hình upload video streaming',
       '/sensitive <code>[@user] [off|on|skip|inherit]</code> — Làm mờ/bỏ qua bài nhạy cảm (mặc định: off)',
       '/filter <code>@user [media|reposts|quotes|allow|block|reset]</code> — Bộ lọc riêng theo tài khoản',
@@ -798,6 +804,7 @@ async function renderPollView(db, env, lang, { simulateSec = null } = {}) {
     getPollRunStats(db, 168),
   ]);
   const cronTickMinutes = getCronTickMinutes(env);
+  const adaptiveBounds = getAdaptiveBounds(env);
   const budget = calculateResourceBudget({
     accounts,
     globalIntervalSec,
@@ -805,6 +812,8 @@ async function renderPollView(db, env, lang, { simulateSec = null } = {}) {
     activeChats: recipients.length || 1,
     avgSubreqPerAccount: stats7d.avgSubreqPerAccount,
     simulateGlobalIntervalSec: simulateSec,
+    adaptiveMinSec: adaptiveBounds.minSec,
+    adaptiveMaxSec: adaptiveBounds.maxSec,
   });
 
   const isSim = simulateSec !== null && simulateSec !== undefined;
@@ -819,13 +828,24 @@ async function renderPollView(db, env, lang, { simulateSec = null } = {}) {
   const lines = [
     header,
     `• Global interval: <b>${formatInterval(globalIntervalSec)}</b> · Cron tick: <b>${cronTickMinutes}m</b>`,
-    `• Accounts: <b>${budget.accountCount}</b> (global: ${budget.globalCount}, fixed: ${budget.fixedCount})`,
+    `• Accounts: <b>${budget.accountCount}</b> (global: ${budget.globalCount}, fixed: ${budget.fixedCount}, adaptive: ${budget.adaptiveCount})`,
     `• Risk: <b>${RISK_BADGE[budget.risk] || budget.risk}</b>`,
     `• Polls/day: <b>${budget.pollsPerDay.toLocaleString('en-US')}</b> · Subreq/day: <b>~${budget.estSubreqPerDay.toLocaleString('en-US')}</b>`,
+  ];
+
+  if (budget.adaptiveCount > 0 || budget.fixedCount > 0) {
+    lines.push(
+      isVi
+        ? `• Est. savings vs all @ ${formatInterval(budget.globalIntervalSec)}: <b>${budget.estSavedPollsPct}%</b> (baseline: ${budget.baselinePollsPerDay.toLocaleString('en-US')} polls/day)`
+        : `• Est. savings vs all @ ${formatInterval(budget.globalIntervalSec)}: <b>${budget.estSavedPollsPct}%</b> (baseline: ${budget.baselinePollsPerDay.toLocaleString('en-US')} polls/day)`
+    );
+  }
+
+  lines.push(
     `• Burst/tick (staggered): <b>${budget.burstStaggered}/40</b> (no stagger: ${budget.burstNoStagger})`,
     `• D1 reads/day: <b>~${budget.estD1ReadsPerDay.toLocaleString('en-US')}</b> (${budget.d1ReadsPct}%)`,
-    `• D1 writes/day: <b>~${budget.estD1WritesPerDay.toLocaleString('en-US')}</b> (${budget.d1WritesPct}%)`,
-  ];
+    `• D1 writes/day: <b>~${budget.estD1WritesPerDay.toLocaleString('en-US')}</b> (${budget.d1WritesPct}%)`
+  );
 
   if (budget.belowCronTickWarning) {
     lines.push(
@@ -845,11 +865,25 @@ async function renderPollView(db, env, lang, { simulateSec = null } = {}) {
     );
   }
 
+  const adaptiveList = accounts.filter((a) => a.pollMode === 'adaptive').slice(0, 6);
+  if (adaptiveList.length) {
+    lines.push(
+      '',
+      isVi
+        ? `<b>⚡ Tài khoản Adaptive (${formatInterval(adaptiveBounds.minSec)}–${formatInterval(adaptiveBounds.maxSec)}):</b>`
+        : `<b>⚡ Adaptive accounts (${formatInterval(adaptiveBounds.minSec)}–${formatInterval(adaptiveBounds.maxSec)}):</b>`,
+      ...adaptiveList.map((a) => {
+        const tier = getAdaptiveTierInfo(a.adaptiveIntervalSec, adaptiveBounds);
+        return `• @${escapeHtml(a.username)}: <b>${tier.label} (${formatInterval(tier.intervalSec)})</b>`;
+      })
+    );
+  }
+
   lines.push(
     '',
     isVi
-      ? '<i>Lệnh: /poll set 10m · /poll @user fixed 5m · /poll @user global · /poll budget 15m · /poll stats</i>'
-      : '<i>Usage: /poll set 10m · /poll @user fixed 5m · /poll @user global · /poll budget 15m · /poll stats</i>'
+      ? '<i>Lệnh: /poll set 10m · /poll @user adaptive|fixed 5m|global · /poll all adaptive|global · /poll budget 15m · /poll stats [7d|30d|@user]</i>'
+      : '<i>Usage: /poll set 10m · /poll @user adaptive|fixed 5m|global · /poll all adaptive|global · /poll budget 15m · /poll stats [7d|30d|@user]</i>'
   );
 
   return {
@@ -1224,10 +1258,7 @@ export async function handleCallbackQuery(callbackQuery, env, { fetchImpl = fetc
     }
     const applied = await applyGlobalPollInterval(db, parsedSec.seconds);
     const view = await renderPollView(db, env, lang);
-    const toast =
-      lang === 'vi'
-        ? `✅ Global: ${formatInterval(applied.intervalSec)} (${applied.globalCount} global, ${applied.fixedCount} fixed)`
-        : `✅ Global: ${formatInterval(applied.intervalSec)} (${applied.globalCount} global, ${applied.fixedCount} fixed)`;
+    const toast = `✅ Global: ${formatInterval(applied.intervalSec)} (${applied.globalCount} global, ${applied.fixedCount} fixed, ${applied.adaptiveCount} adaptive)`;
     await Promise.all([
       editMessage(env, chatId, messageId, view.text, view.replyMarkup, fetchImpl),
       answerCallback(env, cbId, toast, false, fetchImpl),
@@ -1482,6 +1513,16 @@ export async function handleTelegramUpdate(
     const icon = STATUS_ICON[row.status] || '🟢';
     const effSensitive = await getEffectiveSensitiveMode(db, env, row);
     const sensitiveTag = row.sensitiveMode ? `${effSensitive.toUpperCase()} (override)` : `${effSensitive.toUpperCase()} (inherit)`;
+    const adaptiveBounds = getAdaptiveBounds(env);
+    const pollLabel =
+      row.pollMode === 'fixed'
+        ? `FIXED (${formatInterval(row.pollIntervalSec || 300)})`
+        : row.pollMode === 'adaptive'
+          ? (() => {
+              const tier = getAdaptiveTierInfo(row.adaptiveIntervalSec, adaptiveBounds);
+              return `ADAPTIVE (${tier.label} · ${formatInterval(tier.intervalSec)}, streak: ${row.emptyPollsStreak || 0})`;
+            })()
+          : 'GLOBAL';
     const lines = [
       `${icon} <b>@${escapeHtml(row.username)}</b> (${escapeHtml(row.status)})`,
       s.accMonitored(row.isMonitored),
@@ -1491,7 +1532,7 @@ export async function handleTelegramUpdate(
       s.accLastTweet(escapeHtml(row.last_tweet_id || '-')),
       s.accErrors(Number(row.consecutive_errors) || 0, Number(row.consecutive_404) || 0),
       s.accSensitive(sensitiveTag),
-      `• Poll: <b>${row.pollMode === 'fixed' ? `FIXED (${formatInterval(row.pollIntervalSec || 300)})` : 'GLOBAL'}</b>`,
+      `• Poll: <b>${pollLabel}</b>`,
     ];
     if (row.nextScheduledPollAt) {
       lines.push(`• Next scheduled: <code>${escapeHtml(row.nextScheduledPollAt)}</code>`);
@@ -1574,10 +1615,36 @@ export async function handleTelegramUpdate(
       const applied = await applyGlobalPollInterval(db, parsedIv.seconds);
       const view = await renderPollView(db, env, lang);
       const prefix = isVi
-        ? `✅ Đã đặt Global interval = <b>${formatInterval(applied.intervalSec)}</b> (rải đều ${applied.globalCount} tài khoản global; giữ nguyên ${applied.fixedCount} tài khoản fixed).\n\n`
-        : `✅ Global interval set to <b>${formatInterval(applied.intervalSec)}</b> (staggered ${applied.globalCount} global account(s); kept ${applied.fixedCount} fixed account(s) unchanged).\n\n`;
+        ? `✅ Đã đặt Global interval = <b>${formatInterval(applied.intervalSec)}</b> (rải đều ${applied.globalCount} global; giữ nguyên ${applied.fixedCount} fixed, ${applied.adaptiveCount} adaptive).\n\n`
+        : `✅ Global interval set to <b>${formatInterval(applied.intervalSec)}</b> (staggered ${applied.globalCount} global; kept ${applied.fixedCount} fixed, ${applied.adaptiveCount} adaptive unchanged).\n\n`;
       await replyText(env, chatId, prefix + view.text, fetchImpl, view.replyMarkup);
       return { handled: true, command: 'poll', updated: true, ...applied };
+    }
+
+    if (sub === 'all') {
+      const modeArg = String(args[1] || '').trim().toLowerCase();
+      if (modeArg !== 'adaptive' && modeArg !== 'global') {
+        await replyText(
+          env,
+          chatId,
+          isVi
+            ? 'Cách dùng: <code>/poll all adaptive</code> hoặc <code>/poll all global</code> (luôn giữ nguyên tài khoản fixed).'
+            : 'Usage: <code>/poll all adaptive</code> or <code>/poll all global</code> (always preserves fixed accounts).',
+          fetchImpl
+        );
+        return { handled: true, command: 'poll_all', updated: false };
+      }
+      const [globalIv, bounds] = [await getGlobalPollIntervalSec(db, env), getAdaptiveBounds(env)];
+      const applied = await setAllNonFixedPollMode(db, modeArg, {
+        globalIntervalSec: globalIv,
+        initialAdaptiveIntervalSec: bounds.minSec,
+      });
+      const view = await renderPollView(db, env, lang);
+      const prefix = isVi
+        ? `✅ Đã chuyển <b>${applied.updatedCount}</b> tài khoản sang <b>${modeArg.toUpperCase()}</b> (giữ nguyên ${applied.fixedCount} tài khoản fixed).\n\n`
+        : `✅ Switched <b>${applied.updatedCount}</b> account(s) to <b>${modeArg.toUpperCase()}</b> (preserved ${applied.fixedCount} fixed account(s)).\n\n`;
+      await replyText(env, chatId, prefix + view.text, fetchImpl, view.replyMarkup);
+      return { handled: true, command: 'poll_all', updated: true, ...applied };
     }
 
     if (sub === 'budget' || sub === 'sim' || sub === 'calc') {
@@ -1601,32 +1668,105 @@ export async function handleTelegramUpdate(
     }
 
     if (sub === 'stats') {
-      const [s24, s7d, accounts] = await Promise.all([
+      const arg1 = String(args[1] || '').trim();
+      const arg1Lower = arg1.toLowerCase();
+      const isRangeArg = !arg1 || arg1Lower === '7d' || arg1Lower === '30d';
+      const adaptiveBounds = getAdaptiveBounds(env);
+
+      if (!isRangeArg) {
+        const target = arg1.replace(/^@+/, '');
+        const row = await resolveAccountRow(db, target);
+        if (!row) {
+          await replyText(env, chatId, s.accountNotFound(escapeHtml(target)), fetchImpl);
+          return { handled: true, command: 'poll_stats', found: false };
+        }
+        const [d7, d30] = await Promise.all([
+          getAccountDailyStats(db, row.accountKey, 7),
+          getAccountDailyStats(db, row.accountKey, 30),
+        ]);
+        const tier = getAdaptiveTierInfo(row.adaptiveIntervalSec, adaptiveBounds);
+        const modeDesc =
+          row.pollMode === 'fixed'
+            ? `FIXED (${formatInterval(row.pollIntervalSec || 300)})`
+            : row.pollMode === 'adaptive'
+              ? `ADAPTIVE (${tier.label} · ${formatInterval(tier.intervalSec)}, streak: ${row.emptyPollsStreak || 0})`
+              : 'GLOBAL';
+        const fmtRate = (r) => (r === null ? '—' : `${r}%`);
+        const lines = [
+          isVi
+            ? `<b>📊 Thống kê @${escapeHtml(row.username)}</b>`
+            : `<b>📊 Stats for @${escapeHtml(row.username)}</b>`,
+          `• Mode: <b>${modeDesc}</b>`,
+          `• Last new tweet: <code>${escapeHtml(row.lastNewTweetAt || '-')}</code>`,
+          '',
+          `<b>7d</b> (${d7.cutoffDayUtc}→UTC): polls=${d7.pollsCount} · empty=${d7.emptyPolls} · hit=${fmtRate(d7.hitRatePct)} · tweets=${d7.newTweets} · media=${d7.mediaDelivered} · err=${d7.errorsCount}`,
+          `<b>30d</b> (${d30.cutoffDayUtc}→UTC): polls=${d30.pollsCount} · empty=${d30.emptyPolls} · hit=${fmtRate(d30.hitRatePct)} · tweets=${d30.newTweets} · media=${d30.mediaDelivered} · err=${d30.errorsCount}`,
+        ];
+        await replyText(env, chatId, lines.join('\n'), fetchImpl);
+        return { handled: true, command: 'poll_stats', accountKey: row.accountKey, d7, d30 };
+      }
+
+      const days = arg1Lower === '30d' ? 30 : 7;
+      const [s24, s7d, dailySummary, accounts, globalIntervalSec, recipients] = await Promise.all([
         getPollRunStats(db, 24),
         getPollRunStats(db, 168),
+        getAccountDailyStatsSummary(db, days),
         listMonitoredAccountsForPolling(db, env),
+        getGlobalPollIntervalSec(db, env),
+        getEffectiveRecipients(db, env),
       ]);
-      const globalN = accounts.filter((a) => a.pollMode === 'global').length;
-      const fixedN = accounts.filter((a) => a.pollMode === 'fixed').length;
+      const budget = calculateResourceBudget({
+        accounts,
+        globalIntervalSec,
+        cronTickMinutes: getCronTickMinutes(env),
+        activeChats: recipients.length || 1,
+        avgSubreqPerAccount: s7d.avgSubreqPerAccount,
+        adaptiveMinSec: adaptiveBounds.minSec,
+        adaptiveMaxSec: adaptiveBounds.maxSec,
+      });
+      const fmtRate = (r) => (r === null ? '—' : `${r}%`);
+      const t = dailySummary.totals;
       const lines = [
-        isVi ? '<b>📊 Thống kê Polling</b>' : '<b>📊 Polling Stats</b>',
-        `• Accounts: <b>${accounts.length}</b> (global: ${globalN}, fixed: ${fixedN})`,
+        isVi ? `<b>📊 Thống kê Polling (${days}d)</b>` : `<b>📊 Polling Stats (${days}d)</b>`,
+        `• Accounts: <b>${budget.accountCount}</b> (global: ${budget.globalCount}, fixed: ${budget.fixedCount}, adaptive: ${budget.adaptiveCount})`,
         '',
-        `<b>24h</b>: runs=${s24.runsCount} · fetched=${s24.totalFetched} · delivered=${s24.totalDelivered} · failed=${s24.totalFailed} · deferred=${s24.totalDeferred}`,
-        `• avg subreq/run: <b>${s24.avgSubrequests}</b> · avg time: <b>${s24.avgDurationMs}ms</b>`,
+        `<b>Actual (poll_runs)</b>`,
+        `• 24h: runs=${s24.runsCount} · fetched=${s24.totalFetched} · delivered=${s24.totalDelivered} · failed=${s24.totalFailed} · deferred=${s24.totalDeferred} · avg subreq=${s24.avgSubrequests}`,
+        `• 7d: runs=${s7d.runsCount} · fetched=${s7d.totalFetched} · delivered=${s7d.totalDelivered} · failed=${s7d.totalFailed} · avg subreq/acc=${s7d.avgSubreqPerAccount}`,
         '',
-        `<b>7d</b>: runs=${s7d.runsCount} · fetched=${s7d.totalFetched} · delivered=${s7d.totalDelivered} · failed=${s7d.totalFailed} · deferred=${s7d.totalDeferred}`,
-        `• avg subreq/run: <b>${s7d.avgSubrequests}</b> · avg subreq/acc: <b>${s7d.avgSubreqPerAccount}</b>`,
+        `<b>Actual (accounts ${days}d, UTC)</b>: polls=${t.pollsCount} · empty=${t.emptyPolls} · hit=${fmtRate(t.hitRatePct)} · tweets=${t.newTweets} · media=${t.mediaDelivered} · err=${t.errorsCount}`,
+        isVi
+          ? `<b>Estimated savings</b> vs all @ ${formatInterval(globalIntervalSec)}: <b>${budget.estSavedPollsPct}%</b> (${budget.pollsPerDay}/${budget.baselinePollsPerDay} polls/day)`
+          : `<b>Estimated savings</b> vs all @ ${formatInterval(globalIntervalSec)}: <b>${budget.estSavedPollsPct}%</b> (${budget.pollsPerDay}/${budget.baselinePollsPerDay} polls/day)`,
       ];
+      if (dailySummary.topActive.length) {
+        lines.push(
+          '',
+          isVi ? '<b>🔥 Top sôi nổi:</b>' : '<b>🔥 Top active:</b>',
+          ...dailySummary.topActive.map(
+            (a) => `• @${escapeHtml(a.username)}: ${a.newTweets} tweets · ${a.mediaDelivered} media · hit ${fmtRate(a.hitRatePct)}`
+          )
+        );
+      }
+      if (dailySummary.quietest.length) {
+        lines.push(
+          '',
+          isVi ? '<b>🌙 Ít hoạt động nhất:</b>' : '<b>🌙 Quietest:</b>',
+          ...dailySummary.quietest.map(
+            (a) => `• @${escapeHtml(a.username)}: ${a.newTweets} tweets · ${a.emptyPolls}/${a.pollsCount} empty`
+          )
+        );
+      }
       await replyText(env, chatId, lines.join('\n'), fetchImpl);
-      return { handled: true, command: 'poll_stats' };
+      return { handled: true, command: 'poll_stats', days, summary: dailySummary, budget };
     }
 
-    // Per-account mode: /poll @user fixed <interval> | /poll @user global
+    // Per-account mode: /poll @user fixed <interval> | adaptive | global
     const target = sub.replace(/^@+/, '');
     const modeArg = String(args[1] || '').trim().toLowerCase();
-    if (modeArg === 'global' || modeArg === 'fixed') {
+    if (modeArg === 'global' || modeArg === 'fixed' || modeArg === 'adaptive') {
       let intervalSec = null;
+      const adaptiveBounds = getAdaptiveBounds(env);
       if (modeArg === 'fixed') {
         const parsedIv = parseIntervalSeconds(args[2]);
         if (!parsedIv || !parsedIv.valid) {
@@ -1640,7 +1780,11 @@ export async function handleTelegramUpdate(
         }
         intervalSec = parsedIv.seconds;
       }
-      const res = await setAccountPollMode(db, target, { mode: modeArg, intervalSec });
+      const res = await setAccountPollMode(db, target, {
+        mode: modeArg,
+        intervalSec,
+        initialAdaptiveIntervalSec: adaptiveBounds.minSec,
+      });
       if (!res.updated) {
         await replyText(env, chatId, s.accountNotFound(escapeHtml(target)), fetchImpl);
         return { handled: true, command: 'poll', updated: false };
@@ -1650,9 +1794,13 @@ export async function handleTelegramUpdate(
           ? isVi
             ? `✅ Đã đặt <b>@${escapeHtml(res.username)}</b> sang chế độ <b>FIXED (${formatInterval(res.pollIntervalSec)})</b> — không bị ảnh hưởng khi đổi Global.`
             : `✅ Set <b>@${escapeHtml(res.username)}</b> to <b>FIXED (${formatInterval(res.pollIntervalSec)})</b> — isolated from Global changes.`
-          : isVi
-            ? `✅ Đã chuyển <b>@${escapeHtml(res.username)}</b> về chế độ <b>GLOBAL</b>.`
-            : `✅ Switched <b>@${escapeHtml(res.username)}</b> back to <b>GLOBAL</b> mode.`;
+          : modeArg === 'adaptive'
+            ? isVi
+              ? `✅ Đã bật <b>ADAPTIVE (${formatInterval(adaptiveBounds.minSec)}–${formatInterval(adaptiveBounds.maxSec)})</b> cho <b>@${escapeHtml(res.username)}</b> — khởi tạo ở ${formatInterval(adaptiveBounds.minSec)}, không bị ảnh hưởng khi đổi Global.`
+              : `✅ Enabled <b>ADAPTIVE (${formatInterval(adaptiveBounds.minSec)}–${formatInterval(adaptiveBounds.maxSec)})</b> for <b>@${escapeHtml(res.username)}</b> — starts at ${formatInterval(adaptiveBounds.minSec)}, isolated from Global changes.`
+            : isVi
+              ? `✅ Đã chuyển <b>@${escapeHtml(res.username)}</b> về chế độ <b>GLOBAL</b>.`
+              : `✅ Switched <b>@${escapeHtml(res.username)}</b> back to <b>GLOBAL</b> mode.`;
       await replyText(env, chatId, confirm, fetchImpl);
       return { handled: true, command: 'poll', updated: true, ...res };
     }
@@ -1661,8 +1809,8 @@ export async function handleTelegramUpdate(
       env,
       chatId,
       isVi
-        ? 'Cách dùng:\n• <code>/poll</code>\n• <code>/poll set 10m</code>\n• <code>/poll @user fixed 5m</code>\n• <code>/poll @user global</code>\n• <code>/poll budget [15m]</code>\n• <code>/poll stats</code>'
-        : 'Usage:\n• <code>/poll</code>\n• <code>/poll set 10m</code>\n• <code>/poll @user fixed 5m</code>\n• <code>/poll @user global</code>\n• <code>/poll budget [15m]</code>\n• <code>/poll stats</code>',
+        ? 'Cách dùng:\n• <code>/poll</code>\n• <code>/poll set 10m</code>\n• <code>/poll @user adaptive</code>\n• <code>/poll @user fixed 5m</code>\n• <code>/poll @user global</code>\n• <code>/poll all adaptive|global</code>\n• <code>/poll budget [15m]</code>\n• <code>/poll stats [7d|30d|@user]</code>'
+        : 'Usage:\n• <code>/poll</code>\n• <code>/poll set 10m</code>\n• <code>/poll @user adaptive</code>\n• <code>/poll @user fixed 5m</code>\n• <code>/poll @user global</code>\n• <code>/poll all adaptive|global</code>\n• <code>/poll budget [15m]</code>\n• <code>/poll stats [7d|30d|@user]</code>',
       fetchImpl
     );
     return { handled: true, command: 'poll' };
@@ -2107,6 +2255,7 @@ export async function handleTelegramUpdate(
               budget,
               logger,
               interactive: true,
+              source: 'bot',
             });
             results = [r];
             await recordPollRun(db, {
@@ -2124,6 +2273,9 @@ export async function handleTelegramUpdate(
               subrequestsUsed: budget.used,
             });
           } catch (err) {
+            if (!err?.isBudgetExceeded) {
+              await recordAccountDailyStat(db, row?.accountKey || singleUser, { isError: true });
+            }
             await logger.recordError({
               component: 'fx',
               accountKey: row?.accountKey || singleUser,

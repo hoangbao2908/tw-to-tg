@@ -6,8 +6,8 @@ Security fixes are applied to the latest release line running on Cloudflare Work
 
 | Version | Supported |
 |---|---|
-| `0.9.x` | ✅ Yes |
-| `< 0.9.0` | ❌ No — please upgrade to the latest release |
+| `1.0.x` | ✅ Yes |
+| `< 1.0.0` | ❌ No — please upgrade to the latest release |
 
 ## Reporting a Vulnerability
 

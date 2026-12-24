@@ -3,6 +3,18 @@ export const MAX_POLL_INTERVAL_SEC = 86400;
 export const DEFAULT_POLL_INTERVAL_SEC = 300;
 export const SCHEDULE_GRACE_SEC = 15;
 
+export const DEFAULT_ADAPTIVE_MIN_SEC = 300;
+export const DEFAULT_ADAPTIVE_MAX_SEC = 5400;
+export const ADAPTIVE_STREAK_STEP = 3;
+
+export const ADAPTIVE_TIERS = Object.freeze([
+  Object.freeze({ index: 0, key: 'hot', label: 'Hot', defaultSec: 300 }),
+  Object.freeze({ index: 1, key: 'active', label: 'Active', defaultSec: 600 }),
+  Object.freeze({ index: 2, key: 'moderate', label: 'Moderate', defaultSec: 1200 }),
+  Object.freeze({ index: 3, key: 'quiet', label: 'Quiet', defaultSec: 2700 }),
+  Object.freeze({ index: 4, key: 'dormant', label: 'Dormant', defaultSec: 5400 }),
+]);
+
 export const CF_FREE_LIMITS = Object.freeze({
   invocationsPerDay: 100000,
   subrequestsPerRun: 50,
@@ -77,6 +89,111 @@ export function computeStaggeredSchedule(accountKeys, intervalSec, nowMs = Date.
   });
 }
 
+export function getAdaptiveBounds(env) {
+  const tickSec = getCronTickMinutes(env) * 60;
+  const rawMin = clampPollIntervalSec(env?.ADAPTIVE_MIN_INTERVAL_SEC, DEFAULT_ADAPTIVE_MIN_SEC);
+  const rawMax = clampPollIntervalSec(env?.ADAPTIVE_MAX_INTERVAL_SEC, DEFAULT_ADAPTIVE_MAX_SEC);
+  const minSec = Math.max(rawMin, tickSec);
+  const maxSec = Math.max(minSec, rawMax);
+  return { minSec, maxSec, tickSec };
+}
+
+export function getAdaptiveMaxTierForTweets7d(tweets7d = 0) {
+  const count = Math.max(0, Number(tweets7d) || 0);
+  if (count >= 14) return 2;
+  if (count >= 4) return 3;
+  return 4;
+}
+
+export function getAdaptiveIntervalForTier(tierIndex, { minSec = DEFAULT_ADAPTIVE_MIN_SEC, maxSec = DEFAULT_ADAPTIVE_MAX_SEC } = {}) {
+  const safeMin = clampPollIntervalSec(minSec, DEFAULT_ADAPTIVE_MIN_SEC);
+  const safeMax = Math.max(safeMin, clampPollIntervalSec(maxSec, DEFAULT_ADAPTIVE_MAX_SEC));
+  const idx = Math.max(0, Math.min(ADAPTIVE_TIERS.length - 1, Math.floor(Number(tierIndex) || 0)));
+  if (idx === 0) return safeMin;
+  if (idx === ADAPTIVE_TIERS.length - 1) return safeMax;
+  return Math.max(safeMin, Math.min(safeMax, ADAPTIVE_TIERS[idx].defaultSec));
+}
+
+export function getAdaptiveTierInfo(intervalSec, { minSec = DEFAULT_ADAPTIVE_MIN_SEC, maxSec = DEFAULT_ADAPTIVE_MAX_SEC } = {}) {
+  const safeMin = clampPollIntervalSec(minSec, DEFAULT_ADAPTIVE_MIN_SEC);
+  const safeMax = Math.max(safeMin, clampPollIntervalSec(maxSec, DEFAULT_ADAPTIVE_MAX_SEC));
+  const raw = Number(intervalSec);
+  const effectiveInterval =
+    Number.isFinite(raw) && raw > 0 ? Math.max(safeMin, Math.min(safeMax, Math.floor(raw))) : safeMin;
+
+  let chosen = ADAPTIVE_TIERS[ADAPTIVE_TIERS.length - 1];
+  for (const tier of ADAPTIVE_TIERS) {
+    if (getAdaptiveIntervalForTier(tier.index, { minSec: safeMin, maxSec: safeMax }) >= effectiveInterval) {
+      chosen = tier;
+      break;
+    }
+  }
+  return {
+    index: chosen.index,
+    key: chosen.key,
+    label: chosen.label,
+    intervalSec: effectiveInterval,
+  };
+}
+
+export function computeNextAdaptiveState({
+  currentStreak = 0,
+  currentIntervalSec = null,
+  hadNewTweets = false,
+  tweets7d = 0,
+  isManualCheck = false,
+  minSec = DEFAULT_ADAPTIVE_MIN_SEC,
+  maxSec = DEFAULT_ADAPTIVE_MAX_SEC,
+} = {}) {
+  const safeMin = clampPollIntervalSec(minSec, DEFAULT_ADAPTIVE_MIN_SEC);
+  const safeMax = Math.max(safeMin, clampPollIntervalSec(maxSec, DEFAULT_ADAPTIVE_MAX_SEC));
+  const prevStreak = Math.max(0, Math.floor(Number(currentStreak) || 0));
+
+  if (hadNewTweets) {
+    const tier = ADAPTIVE_TIERS[0];
+    return {
+      nextStreak: 0,
+      tierIndex: tier.index,
+      tierKey: tier.key,
+      tierLabel: tier.label,
+      nextIntervalSec: safeMin,
+      snappedBack: true,
+    };
+  }
+
+  if (isManualCheck) {
+    const rawTier = Math.min(4, Math.floor(prevStreak / ADAPTIVE_STREAK_STEP));
+    const cappedTier = Math.min(rawTier, getAdaptiveMaxTierForTweets7d(tweets7d));
+    const fallbackIv = getAdaptiveIntervalForTier(cappedTier, { minSec: safeMin, maxSec: safeMax });
+    const rawCur = Number(currentIntervalSec);
+    const keptInterval =
+      Number.isFinite(rawCur) && rawCur > 0 ? Math.max(safeMin, Math.min(safeMax, Math.floor(rawCur))) : fallbackIv;
+    const info = getAdaptiveTierInfo(keptInterval, { minSec: safeMin, maxSec: safeMax });
+    return {
+      nextStreak: prevStreak,
+      tierIndex: info.index,
+      tierKey: info.key,
+      tierLabel: info.label,
+      nextIntervalSec: keptInterval,
+      snappedBack: false,
+    };
+  }
+
+  const nextStreak = prevStreak + 1;
+  const rawTier = Math.min(4, Math.floor(nextStreak / ADAPTIVE_STREAK_STEP));
+  const tierIndex = Math.min(rawTier, getAdaptiveMaxTierForTweets7d(tweets7d));
+  const tier = ADAPTIVE_TIERS[tierIndex];
+  const nextIntervalSec = getAdaptiveIntervalForTier(tierIndex, { minSec: safeMin, maxSec: safeMax });
+  return {
+    nextStreak,
+    tierIndex: tier.index,
+    tierKey: tier.key,
+    tierLabel: tier.label,
+    nextIntervalSec,
+    snappedBack: false,
+  };
+}
+
 export function calculateResourceBudget({
   accounts = [],
   globalIntervalSec = DEFAULT_POLL_INTERVAL_SEC,
@@ -84,6 +201,8 @@ export function calculateResourceBudget({
   activeChats = 1,
   avgSubreqPerAccount = 2.0,
   simulateGlobalIntervalSec = null,
+  adaptiveMinSec = DEFAULT_ADAPTIVE_MIN_SEC,
+  adaptiveMaxSec = DEFAULT_ADAPTIVE_MAX_SEC,
 } = {}) {
   const tickMin = Math.max(1, Math.min(60, Math.floor(Number(cronTickMinutes) || 5)));
   const tickSec = tickMin * 60;
@@ -93,6 +212,8 @@ export function calculateResourceBudget({
       : globalIntervalSec,
     DEFAULT_POLL_INTERVAL_SEC
   );
+  const safeAdaptiveMin = Math.max(clampPollIntervalSec(adaptiveMinSec, DEFAULT_ADAPTIVE_MIN_SEC), tickSec);
+  const safeAdaptiveMax = Math.max(safeAdaptiveMin, clampPollIntervalSec(adaptiveMaxSec, DEFAULT_ADAPTIVE_MAX_SEC));
   const cronPerDay = 1440 / tickMin;
   const safeChats = Math.max(1, Number(activeChats) || 1);
   const safeAvgSubreq = Math.max(1, Number(avgSubreqPerAccount) || 2.0);
@@ -100,8 +221,12 @@ export function calculateResourceBudget({
   const activeAccounts = (Array.isArray(accounts) ? accounts : []).filter(
     (a) => a && (a.isMonitored === undefined || a.isMonitored) && a.status !== 'paused'
   );
-  const globalAccounts = activeAccounts.filter((a) => (a.pollMode || a.poll_mode || 'global') !== 'fixed');
+  const globalAccounts = activeAccounts.filter((a) => {
+    const mode = a.pollMode || a.poll_mode || 'global';
+    return mode !== 'fixed' && mode !== 'adaptive';
+  });
   const fixedAccounts = activeAccounts.filter((a) => (a.pollMode || a.poll_mode) === 'fixed');
+  const adaptiveAccounts = activeAccounts.filter((a) => (a.pollMode || a.poll_mode) === 'adaptive');
   const accountCount = activeAccounts.length;
   const belowCronTickWarning = effectiveGlobal < tickSec;
 
@@ -110,11 +235,14 @@ export function calculateResourceBudget({
       accountCount: 0,
       globalCount: 0,
       fixedCount: 0,
+      adaptiveCount: 0,
       globalIntervalSec: effectiveGlobal,
       cronTickMinutes: tickMin,
       cronPerDay,
       busyRunsPerDay: 0,
       pollsPerDay: 0,
+      baselinePollsPerDay: 0,
+      estSavedPollsPct: 0,
       avgSubreqPerAccount: Number(safeAvgSubreq.toFixed(2)),
       estSubreqPerDay: 0,
       burstNoStagger: 0,
@@ -132,11 +260,24 @@ export function calculateResourceBudget({
   let pollsPerDay = 0;
   for (const acc of activeAccounts) {
     const mode = acc.pollMode || acc.poll_mode || 'global';
-    const fixedSec = Number(acc.pollIntervalSec ?? acc.poll_interval_sec);
-    const chosenSec = mode === 'fixed' && Number.isFinite(fixedSec) && fixedSec > 0 ? fixedSec : effectiveGlobal;
+    let chosenSec = effectiveGlobal;
+    if (mode === 'fixed') {
+      const fixedSec = Number(acc.pollIntervalSec ?? acc.poll_interval_sec);
+      chosenSec = Number.isFinite(fixedSec) && fixedSec > 0 ? fixedSec : effectiveGlobal;
+    } else if (mode === 'adaptive') {
+      const adaptSec = Number(acc.adaptiveIntervalSec ?? acc.adaptive_interval_sec);
+      chosenSec =
+        Number.isFinite(adaptSec) && adaptSec > 0
+          ? Math.max(safeAdaptiveMin, Math.min(safeAdaptiveMax, Math.floor(adaptSec)))
+          : safeAdaptiveMin;
+    }
     const clampedSec = Math.max(chosenSec, tickSec);
     pollsPerDay += 86400 / clampedSec;
   }
+
+  const baselinePollsPerDay = accountCount * (86400 / Math.max(effectiveGlobal, tickSec));
+  const estSavedPollsPct =
+    baselinePollsPerDay > 0 ? Number((((baselinePollsPerDay - pollsPerDay) / baselinePollsPerDay) * 100).toFixed(1)) : 0;
 
   const busyRunsPerDay = Math.min(cronPerDay, pollsPerDay);
   const estSubreqPerDay = Math.round(pollsPerDay * safeAvgSubreq);
@@ -172,11 +313,14 @@ export function calculateResourceBudget({
     accountCount,
     globalCount: globalAccounts.length,
     fixedCount: fixedAccounts.length,
+    adaptiveCount: adaptiveAccounts.length,
     globalIntervalSec: effectiveGlobal,
     cronTickMinutes: tickMin,
     cronPerDay,
     busyRunsPerDay: Math.round(busyRunsPerDay),
     pollsPerDay: Math.round(pollsPerDay),
+    baselinePollsPerDay: Math.round(baselinePollsPerDay),
+    estSavedPollsPct,
     avgSubreqPerAccount: Number(safeAvgSubreq.toFixed(2)),
     estSubreqPerDay,
     burstNoStagger,

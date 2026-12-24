@@ -10,7 +10,9 @@ import {
 import { ErrorCodes, SubrequestBudget, fetchWithTimeout } from './retry.js';
 import {
   calculateResourceBudget,
+  computeNextAdaptiveState,
   computeNextScheduledPollAt,
+  getAdaptiveBounds,
   getCronTickMinutes,
 } from './scheduler.js';
 import {
@@ -26,6 +28,7 @@ import {
   deleteRetryItem,
   disableRecipientChat,
   exportBackup,
+  getAccountTweets7d,
   getActiveBackfillJobs,
   getCircuitState,
   getDeadLetterCount,
@@ -56,6 +59,7 @@ import {
   markMedia,
   normUser,
   queryLogs,
+  recordAccountDailyStat,
   recordAccountFailure,
   recordAccountSuccess,
   recordPollRun,
@@ -595,6 +599,7 @@ export async function pollAccount(
     workerPublicUrl = '',
     globalIntervalSec = null,
     interactive = false,
+    source = 'cron',
   } = {}
 ) {
   const inputObj = typeof accountOrUsername === 'object' && accountOrUsername !== null ? accountOrUsername : null;
@@ -605,11 +610,51 @@ export async function pollAccount(
   const xUserId = accountRow?.xUserId || inputObj?.xUserId || null;
 
   const effGlobalInterval = globalIntervalSec ?? (await getGlobalPollIntervalSec(db, env));
+  const adaptiveBounds = getAdaptiveBounds(env);
   const effPollMode = accountRow?.pollMode || inputObj?.pollMode || 'global';
   const effFixedSec = accountRow?.pollIntervalSec || inputObj?.pollIntervalSec || null;
+  const effAdaptiveSec = accountRow?.adaptiveIntervalSec ?? inputObj?.adaptiveIntervalSec ?? null;
+  const effEmptyStreak = Number(accountRow?.emptyPollsStreak ?? inputObj?.emptyPollsStreak) || 0;
+  const isManualCheck = source !== 'cron';
   const effectiveIntervalSec =
-    effPollMode === 'fixed' && effFixedSec > 0 ? effFixedSec : effGlobalInterval;
+    effPollMode === 'fixed' && effFixedSec > 0
+      ? effFixedSec
+      : effPollMode === 'adaptive'
+        ? Math.max(adaptiveBounds.minSec, Math.min(adaptiveBounds.maxSec, effAdaptiveSec || adaptiveBounds.minSec))
+        : effGlobalInterval;
   const nextScheduledPollAt = computeNextScheduledPollAt(effectiveIntervalSec);
+
+  const finalizePollSchedule = async ({ hadNewTweets, deferredFlag = false }) => {
+    if (effPollMode !== 'adaptive') {
+      return {
+        nextScheduledPollAt: deferredFlag ? null : nextScheduledPollAt,
+        emptyPollsStreak: undefined,
+        adaptiveIntervalSec: undefined,
+      };
+    }
+    if (deferredFlag && !hadNewTweets) {
+      return {
+        nextScheduledPollAt: null,
+        emptyPollsStreak: undefined,
+        adaptiveIntervalSec: undefined,
+      };
+    }
+    const tweets7d = hadNewTweets ? 0 : await getAccountTweets7d(db, accountKey);
+    const nextAdaptive = computeNextAdaptiveState({
+      currentStreak: effEmptyStreak,
+      currentIntervalSec: effAdaptiveSec,
+      hadNewTweets,
+      tweets7d,
+      isManualCheck,
+      minSec: adaptiveBounds.minSec,
+      maxSec: adaptiveBounds.maxSec,
+    });
+    return {
+      nextScheduledPollAt: deferredFlag ? null : computeNextScheduledPollAt(nextAdaptive.nextIntervalSec),
+      emptyPollsStreak: nextAdaptive.nextStreak,
+      adaptiveIntervalSec: nextAdaptive.nextIntervalSec,
+    };
+  };
 
   const allowedTypes = parseMediaTypes(accountRow?.mediaTypesOverride || env.MEDIA_TYPES);
   const includeReposts =
@@ -679,14 +724,22 @@ export async function pollAccount(
   const providerUsed = pageRes.provider || 'fxtwitter';
 
   if (!tweets.length) {
-    if (!dryRun && !isNew) {
-      await recordAccountSuccess(db, accountKey, { nextScheduledPollAt });
+    if (!dryRun && !isNew && backfill === 0) {
+      const sched = await finalizePollSchedule({ hadNewTweets: false, deferredFlag: false });
+      await recordAccountSuccess(db, accountKey, {
+        nextScheduledPollAt: sched.nextScheduledPollAt,
+        emptyPollsStreak: sched.emptyPollsStreak,
+        adaptiveIntervalSec: sched.adaptiveIntervalSec,
+      });
+      await recordAccountDailyStat(db, accountKey, { isEmpty: true });
     }
     return {
       username,
       accountKey,
       fetched: 0,
+      newTweetsDetected: 0,
       deliveredTweets: 0,
+      deliveredMedia: 0,
       failedTweets: 0,
       baseline: false,
       deferred: false,
@@ -841,9 +894,12 @@ export async function pollAccount(
   let highestCompleted = lastId;
   let deferred = false;
   let deliveredTweets = 0;
+  let deliveredMedia = 0;
   let failedTweets = 0;
   let authError = null;
   let rateLimited = false;
+  const newTweetsDetected = candidates.length;
+  const hadNewTweets = newTweetsDetected > 0;
 
   for (let i = 0; i < candidates.length; i++) {
     if (i >= maxTweets || (budget && !budget.canSpend(2))) {
@@ -887,6 +943,7 @@ export async function pollAccount(
       logger,
       fetchImpl,
     });
+    deliveredMedia += outcome.deliveredMediaCount;
     if (Object.keys(res.delivered).length && !res.deferred) {
       deliveredTweets++;
       if (!dryRun && outcome.deliveredMediaCount > 0) {
@@ -920,20 +977,32 @@ export async function pollAccount(
 
   const nextBookmark = deferred ? highestCompleted : newerId(highestCompleted, newestNonRepost);
   if (!dryRun) {
+    const sched = await finalizePollSchedule({ hadNewTweets, deferredFlag: deferred });
     await recordAccountSuccess(db, accountKey, {
       lastTweetId: nextBookmark,
       xUserId: authorMeta.xUserId,
       canonicalUsername: authorMeta.canonicalUsername,
-      nextScheduledPollAt: deferred ? null : nextScheduledPollAt,
-      lastNewTweetAt: deliveredTweets > 0 ? new Date().toISOString() : undefined,
+      nextScheduledPollAt: sched.nextScheduledPollAt,
+      emptyPollsStreak: sched.emptyPollsStreak,
+      adaptiveIntervalSec: sched.adaptiveIntervalSec,
+      lastNewTweetAt: hadNewTweets ? new Date().toISOString() : undefined,
     });
+    if (!deferred || hadNewTweets) {
+      await recordAccountDailyStat(db, accountKey, {
+        newTweets: deliveredTweets,
+        mediaDelivered: deliveredMedia,
+        isEmpty: !hadNewTweets && !deferred,
+      });
+    }
   }
 
   return {
     username: authorMeta.canonicalUsername || username,
     accountKey,
     fetched: tweets.length,
+    newTweetsDetected,
     deliveredTweets,
+    deliveredMedia,
     failedTweets,
     baseline: false,
     deferred,
@@ -1081,6 +1150,7 @@ export async function runPoll(
           workerPublicUrl,
           globalIntervalSec,
           interactive: effInteractive,
+          source,
         });
         results.push(r);
         summary.fetched += r.fetched || 0;
@@ -1095,6 +1165,7 @@ export async function runPoll(
         results.push({ username: accName, accountKey: accKey, error: safeMsg, errorCode });
 
         if (!err?.isBudgetExceeded && !dryRun) {
+          await recordAccountDailyStat(db, accKey, { isError: true });
           await logger.recordError({
             component: 'fx',
             accountKey: accKey,
@@ -1332,12 +1403,15 @@ export default {
           getPollRunStats(db, 168),
         ]);
       const cronTickMinutes = getCronTickMinutes(env);
+      const adaptiveBounds = getAdaptiveBounds(env);
       const budget = calculateResourceBudget({
         accounts: pollAccounts,
         globalIntervalSec,
         cronTickMinutes,
         activeChats: recipients.length || 1,
         avgSubreqPerAccount: stats7d.avgSubreqPerAccount,
+        adaptiveMinSec: adaptiveBounds.minSec,
+        adaptiveMaxSec: adaptiveBounds.maxSec,
       });
       return Response.json({
         ok: true,
@@ -1351,7 +1425,7 @@ export default {
         includeQuoteMedia: parseBoolEnv(env.INCLUDE_QUOTE_MEDIA, false),
         includeAltText: parseBoolEnv(env.INCLUDE_ALT_TEXT, false),
         language: await getEffectiveLanguage(db, env),
-        polling: { globalIntervalSec, cronTickMinutes, budget },
+        polling: { globalIntervalSec, cronTickMinutes, adaptiveBounds, budget },
         videoConfig,
         workerPublicUrlConfigured: Boolean(workerPublicUrl),
         accounts: await listAccountsMap(db),

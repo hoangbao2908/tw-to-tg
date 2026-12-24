@@ -268,7 +268,7 @@ export async function fetchTimelineWithFallback(
       ) {
         await recordProviderCircuitFailure(db, name, getProviderCircuitPolicy(env, name));
       }
-      if (hasNextProvider && (isFailoverEligible(err) || name === 'syndication_tl' || err?.status === 403)) {
+      if (hasNextProvider && (isFailoverEligible(err) || name === 'syndication_tl')) {
         console.warn(`@${username} timeline failed on ${name} (${err.message}), trying next fallback provider`);
         continue;
       }

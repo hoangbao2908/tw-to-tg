@@ -114,7 +114,15 @@ function classifyHttpError(status, message, url) {
   if (status === 429) {
     err.errorCode = ErrorCodes.FX_429_RATE_LIMIT;
   } else if (status === 403) {
-    err.errorCode = msg.includes('suspend') ? ErrorCodes.FX_403_SUSPENDED : ErrorCodes.FX_403_PROTECTED;
+    if (msg.includes('suspend')) {
+      err.errorCode = ErrorCodes.FX_403_SUSPENDED;
+      err.confirmedAccountBlock = true;
+    } else if (msg.includes('protect') || msg.includes('private')) {
+      err.errorCode = ErrorCodes.FX_403_PROTECTED;
+      err.confirmedAccountBlock = true;
+    } else {
+      err.errorCode = ErrorCodes.FX_403_TRANSIENT;
+    }
     err.noRetry = true;
   } else if (status === 404) {
     err.errorCode = msg.includes('suspend') ? ErrorCodes.FX_403_SUSPENDED : ErrorCodes.FX_404_NOT_FOUND;
@@ -218,6 +226,7 @@ export function isFailoverEligible(err) {
   if (!err || err.isBudgetExceeded) return false;
   return (
     err.errorCode === ErrorCodes.FX_5XX ||
+    err.errorCode === ErrorCodes.FX_403_TRANSIENT ||
     err.errorCode === ErrorCodes.FX_TIMEOUT ||
     err.errorCode === ErrorCodes.FX_NETWORK ||
     err.errorCode === ErrorCodes.FX_429_RATE_LIMIT ||
@@ -225,6 +234,41 @@ export function isFailoverEligible(err) {
     err.status >= 500 ||
     err.status === 429
   );
+}
+
+async function probeV2ProfileStatus(upstream, handleOrId, { fetchImpl = fetch, timeoutMs = 5000 } = {}) {
+  const url = `${upstream}/2/profile/${encodeURIComponent(handleOrId)}`;
+  try {
+    const data = await getJsonWithRetry(url, fetchImpl, 1, {
+      retryOn404: false,
+      baseDelayMs: 0,
+      timeoutMs,
+    });
+    if (data?.user?.protected === true) {
+      return { status: 'protected', user: data.user };
+    }
+    if (data?.user) {
+      return { status: 'public', user: data.user };
+    }
+    return null;
+  } catch (err) {
+    if (err?.errorCode === ErrorCodes.FX_403_SUSPENDED) {
+      return { status: 'suspended', message: err.message };
+    }
+    if (err?.errorCode === ErrorCodes.FX_403_PROTECTED) {
+      return { status: 'protected', message: err.message };
+    }
+    return null;
+  }
+}
+
+function makeConfirmedBlockError(status, message) {
+  const err = new Error(message);
+  err.status = 403;
+  err.errorCode = status === 'suspended' ? ErrorCodes.FX_403_SUSPENDED : ErrorCodes.FX_403_PROTECTED;
+  err.noRetry = true;
+  err.confirmedAccountBlock = true;
+  return err;
 }
 
 async function fetchEndpointWithCursor(
@@ -417,9 +461,36 @@ export async function fetchUserMediaWithCursor(username, options = {}) {
           lastErr = idErr;
         }
       }
+      if (lastErr?.errorCode === ErrorCodes.FX_403_TRANSIENT) {
+        const probe = await probeV2ProfileStatus(upstream, username, {
+          fetchImpl,
+          timeoutMs: Math.min(5000, timeoutMs),
+        });
+        if (probe?.status === 'protected') {
+          throw makeConfirmedBlockError('protected', 'Account is protected/private (verified via profile)');
+        }
+        if (probe?.status === 'suspended') {
+          throw makeConfirmedBlockError('suspended', probe.message || 'Account is suspended (verified via profile)');
+        }
+        if (probe?.status === 'public') {
+          lastErr.message = `Transient HTTP 403 on ${upstream}/2/profile/${username}/media (profile is public)`;
+        }
+      }
       if (idx + 1 < upstreams.length && isFailoverEligible(lastErr)) {
         console.warn(`@${username} /media failed on ${upstream} (${lastErr.message}), trying fallback upstream`);
         continue;
+      }
+      if (lastErr?.status === 500) {
+        const probe = await probeV2ProfileStatus(upstream, username, {
+          fetchImpl,
+          timeoutMs: Math.min(5000, timeoutMs),
+        });
+        if (probe?.status === 'protected') {
+          throw makeConfirmedBlockError('protected', 'Account is protected/private (verified via profile)');
+        }
+        if (probe?.status === 'suspended') {
+          throw makeConfirmedBlockError('suspended', probe.message || 'Account is suspended (verified via profile)');
+        }
       }
       throw lastErr;
     }
@@ -574,6 +645,19 @@ export async function lookupProfileDetailed(
           }
         }
         return { status: 'not_found', user: null, errorCode: ErrorCodes.FX_404_NOT_FOUND, message: err.message };
+      }
+      if (err?.errorCode === ErrorCodes.FX_403_TRANSIENT || err?.status === 500) {
+        try {
+          const v1 = await probeV1Profile(upstream);
+          if (v1) return v1;
+        } catch (v1Err) {
+          if (v1Err?.errorCode === ErrorCodes.FX_403_SUSPENDED) {
+            return { status: 'suspended', user: null, errorCode: v1Err.errorCode, message: v1Err.message };
+          }
+          if (v1Err?.errorCode === ErrorCodes.FX_403_PROTECTED) {
+            return { status: 'protected', user: null, errorCode: v1Err.errorCode, message: v1Err.message };
+          }
+        }
       }
       return {
         status: 'error',

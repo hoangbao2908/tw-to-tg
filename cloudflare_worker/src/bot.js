@@ -1,7 +1,7 @@
 import { getFxBaseUrls, lookupProfileDetailed } from './fx.js';
 import { createLogger } from './logger.js';
 import { fetchSingleTweetWithFallback, getAllProviderStates } from './providers/index.js';
-import { SubrequestBudget } from './retry.js';
+import { ErrorCodes, SubrequestBudget } from './retry.js';
 import {
   calculateResourceBudget,
   formatInterval,
@@ -120,6 +120,7 @@ const STATUS_ICON = {
   active: '🟢',
   paused: '⏸',
   error: '⚠️',
+  protected: '🔒',
   suspended: '🚫',
 };
 
@@ -724,7 +725,14 @@ async function renderChannelConfigView(db, env, chatId, page, lang) {
     const row = [];
     for (const acc of slice.slice(i, i + 2)) {
       const checked = allowedSet === null || allowedSet.has(acc.accountKey);
-      const statusSuffix = acc.status === 'paused' ? ' ⏸' : acc.status === 'error' || acc.status === 'suspended' ? ' ⚠️' : '';
+      const statusSuffix =
+        acc.status === 'paused'
+          ? ' ⏸'
+          : acc.status === 'protected'
+            ? ' 🔒'
+            : acc.status === 'error' || acc.status === 'suspended'
+              ? ' ⚠️'
+              : '';
       row.push({
         text: `${checked ? '✅' : '☐'} @${acc.username}${statusSuffix}`,
         callback_data: `rt:t:${chat.chatId}:${acc.accountKey}:${safePage}`,
@@ -2103,10 +2111,19 @@ export async function handleTelegramUpdate(
               errorCode: err?.errorCode || 'POLL_ERROR',
               reason: err.message,
             });
+            const errCode = err?.errorCode || 'POLL_ERROR';
+            const blockedStatus =
+              errCode === ErrorCodes.FX_403_SUSPENDED
+                ? 'suspended'
+                : errCode === ErrorCodes.FX_403_PROTECTED
+                  ? 'protected'
+                  : null;
             await recordAccountFailure(db, row?.accountKey || singleUser, {
-              errorCode: err?.errorCode || 'POLL_ERROR',
+              errorCode: errCode,
               errorMessage: redactSecrets(err.message, env),
-              is404: err?.status === 404,
+              is404: errCode === ErrorCodes.FX_404_NOT_FOUND || err?.status === 404,
+              isPermanentBlock: Boolean(blockedStatus),
+              blockedStatus,
             });
             throw err;
           } finally {

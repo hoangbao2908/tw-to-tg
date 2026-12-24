@@ -973,7 +973,13 @@ export async function recordAccountSuccess(
 export async function recordAccountFailure(
   db,
   accountKeyOrUsername,
-  { errorCode = 'POLL_ERROR', errorMessage = '', is404 = false, isPermanentBlock = false } = {}
+  {
+    errorCode = 'POLL_ERROR',
+    errorMessage = '',
+    is404 = false,
+    isPermanentBlock = false,
+    blockedStatus = null,
+  } = {}
 ) {
   const key = await resolveAccountKey(db, accountKeyOrUsername);
   const ts = nowIso();
@@ -986,17 +992,30 @@ export async function recordAccountFailure(
   const consecutiveErrors = prevErrors + 1;
   const consecutive404 = is404 ? prev404 + 1 : prev404;
 
+  const resolvedBlockStatus =
+    blockedStatus === 'protected' || blockedStatus === 'suspended'
+      ? blockedStatus
+      : isPermanentBlock
+        ? errorCode === 'FX_403_PROTECTED'
+          ? 'protected'
+          : 'suspended'
+        : null;
+
   let status = prevStatus === 'paused' ? 'paused' : 'active';
   if (status !== 'paused') {
-    if (isPermanentBlock) {
-      status = 'suspended';
+    if (resolvedBlockStatus) {
+      status = resolvedBlockStatus;
     } else if (consecutive404 >= 3 || consecutiveErrors >= 3) {
       status = 'error';
     }
   }
 
   let nextPollAt = null;
-  if (status === 'error' || status === 'suspended') {
+  if (status === 'protected' || status === 'suspended') {
+    const idx = Math.min(ERROR_BACKOFF_MINUTES.length - 1, Math.max(0, consecutiveErrors - 1));
+    const mins = ERROR_BACKOFF_MINUTES[idx];
+    nextPollAt = new Date(Date.now() + mins * 60 * 1000).toISOString();
+  } else if (status === 'error') {
     const idx = Math.min(ERROR_BACKOFF_MINUTES.length - 1, Math.max(0, consecutiveErrors - 3));
     const mins = ERROR_BACKOFF_MINUTES[idx];
     nextPollAt = new Date(Date.now() + mins * 60 * 1000).toISOString();
@@ -1032,9 +1051,10 @@ export async function recordAccountFailure(
     )
     .run();
 
+  const isBlockedStatus = status === 'suspended' || status === 'protected';
   const transitionedToBlocked =
-    prevStatus !== 'suspended' &&
-    (status === 'suspended' || (is404 && consecutive404 === 3));
+    (isBlockedStatus && prevStatus !== status) ||
+    (prevStatus !== 'suspended' && prevStatus !== 'protected' && is404 && consecutive404 === 3);
 
   return { transitionedToBlocked, status, consecutiveErrors, consecutive404, nextPollAt };
 }

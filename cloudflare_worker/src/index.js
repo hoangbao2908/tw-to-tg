@@ -1090,17 +1090,23 @@ export async function runPoll(
             reason: safeMsg,
           });
 
+          const blockedStatus =
+            errorCode === ErrorCodes.FX_403_SUSPENDED
+              ? 'suspended'
+              : errorCode === ErrorCodes.FX_403_PROTECTED
+                ? 'protected'
+                : null;
           const failState = await recordAccountFailure(db, accKey, {
             errorCode,
             errorMessage: safeMsg,
             is404: errorCode === ErrorCodes.FX_404_NOT_FOUND || err?.status === 404,
-            isPermanentBlock:
-              errorCode === ErrorCodes.FX_403_SUSPENDED || errorCode === ErrorCodes.FX_403_PROTECTED,
+            isPermanentBlock: Boolean(blockedStatus),
+            blockedStatus,
           });
 
           if (failState.transitionedToBlocked) {
             await sendAdminAlert(db, env, {
-              alertKey: `account_blocked:${accKey}`,
+              alertKey: `account_blocked:${accKey}:${failState.status}`,
               title: `Account @${accName} requires attention (${failState.status})`,
               detail: `Error: ${errorCode}\nConsecutive errors: ${failState.consecutiveErrors} (404s: ${failState.consecutive404})\nNext retry: ${failState.nextPollAt || 'paused'}\nReason: ${safeMsg}`,
               fetchImpl,

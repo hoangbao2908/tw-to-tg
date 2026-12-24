@@ -8,7 +8,7 @@ Standalone **24/7 free Cloudflare Worker** (ES modules + **Cloudflare D1** + int
 - Resilient delivery: **per-chat idempotency**, **retry queue + Dead-Letter Queue (DLQ)**, **Subrequest Budget Guard (`40/50`)**, **Exponential Backoff + Jitter**, **per-provider Circuit Breakers**, and multi-provider zero-auth fallback (`FxTwitter` → mirrors → `VxTwitter` / `X Syndication` → optional RSS).
 - Persists state in **Cloudflare D1 Free Tier** (`STATE_DB`, 11 tables) with atomic poll locking and JSON backup/restore.
 - Hardened **fail-closed security**: `TRIGGER_KEY` & `ADMIN_USER_ID` required, `POST` + header-only auth (`?key=` disabled), constant-time comparison, SHA-256 webhook secret, and automatic secret redaction in logs/errors.
-- Account lifecycle & observability: tracks `x_user_id`, detects username renames, states (`active`/`paused`/`error`/`suspended`), resumable backfill (`/backfill @user [1-50]`), structured JSON logs (`/logs`, `GET /logs`), and **Admin Alert Digest** (3 critical events, 6h cooldown).
+- Account lifecycle & observability: tracks `x_user_id`, detects username renames, states (`active`/`paused`/`error`/`protected`/`suspended`), resumable backfill (`/backfill @user [1-50]`), structured JSON logs (`/logs`, `GET /logs`), and **Admin Alert Digest** (3 critical events, 6h cooldown).
 
 *Inspired by [`Mehran/x-monitor`](https://github.com/Mehran/x-monitor) and powered by [`FxEmbed`](https://github.com/FxEmbed/FxEmbed).*
 
@@ -60,7 +60,7 @@ Invoke-RestMethod "https://<your-worker>.<subdomain>.workers.dev/status" -Header
 
 Send commands directly in a **private chat** with your bot (restricted to `ADMIN_USER_ID`):
 
-- `/list` — show monitored accounts (`🟢` active, `⏸` paused, `⚠️` error, `🚫` suspended), sent counts, channel routing counts, last tweet ID, errors, `/doc`, and `/language`
+- `/list` — show monitored accounts (`🟢` active, `⏸` paused, `⚠️` error, `🔒` protected, `🚫` suspended), sent counts, channel routing counts, last tweet ID, errors, `/doc`, and `/language`
 - `/route` (aliases: `/channels`, `/listchat`) — open the **Inline Keyboard** menu to choose which X accounts each recipient chat receives (`All` / `Custom` / `Muted`)
 - `/filter @user [media|reposts|quotes|allow|block|reset]` — configure per-account media & keyword filters
 - `/poll [set <iv>|@user fixed <iv>|@user global|budget|stats]` — adjust Global/Fixed polling intervals, simulate CF Free Tier budget, and view poll stats

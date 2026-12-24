@@ -2180,3 +2180,249 @@ test('v0.9.0 signed GET /dl proxy: valid Range stream, 403 invalid/expired, 503 
   assert.deepEqual(await getEffectiveVideoConfig(db2, env), { mode: 'eco', maxUploadMb: 38, maxLargeUploadsPerRun: 1 });
   assert.equal(await getEffectiveWorkerPublicUrl(db2, {}), 'https://saved.workers.dev');
 });
+
+test('protected vs suspended vs transient 403 classification and profile cross-verification', async () => {
+  // 1) Protected account returning empty HTTP 403 on /media + protected: true on /2/profile/<user>
+  {
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TARGET_ACCOUNTS: 'xcxazzz',
+      TELEGRAM_BOT_TOKEN: '123:TEST',
+      TELEGRAM_CHAT_ID: '-100111',
+      ADMIN_USER_ID: '42',
+      ENABLE_SYNDICATION_FALLBACK: 'true',
+      SEND_DELAY_MS: '0',
+    };
+    await initStorage(env);
+
+    const tgMessages = [];
+    let syndicationCalled = false;
+    const mockFetch = async (url, init = {}) => {
+      const s = String(url);
+      if (s.includes('syndication.twitter.com')) {
+        syndicationCalled = true;
+        return new Response('<html></html>', { status: 200 });
+      }
+      if (s.includes('/2/profile/xcxazzz/media')) {
+        return new Response('', { status: 403 });
+      }
+      if (s.endsWith('/2/profile/xcxazzz')) {
+        return new Response(
+          JSON.stringify({ code: 200, user: { id: '1870887578221867009', screen_name: 'xcxazzz', protected: true } }),
+          { status: 200 }
+        );
+      }
+      if (s.includes('api.telegram.org/bot')) {
+        tgMessages.push(JSON.parse(init.body).text);
+        return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const r1 = await runPoll(env, { fetchImpl: mockFetch, ignoreSchedule: true, sendDelayMs: 0 });
+    assert.equal(r1.results[0].errorCode, 'FX_403_PROTECTED');
+    assert.equal(syndicationCalled, false, 'Confirmed protected account must not fall through to syndication_tl');
+
+    const row1 = await db.prepare("SELECT * FROM accounts WHERE account_key = 'xcxazzz'").first();
+    assert.equal(row1.status, 'protected');
+    assert.equal(row1.last_error_code, 'FX_403_PROTECTED');
+    assert.equal(row1.consecutive_errors, 1);
+    const delay1Min = (Date.parse(row1.next_poll_at) - Date.now()) / 60000;
+    assert.ok(delay1Min > 10 && delay1Min <= 16, `Expected ~15m backoff, got ${delay1Min.toFixed(1)}m`);
+
+    assert.equal(tgMessages.length, 1);
+    assert.ok(tgMessages[0].includes('(protected)'));
+    assert.ok(tgMessages[0].includes('FX_403_PROTECTED'));
+    assert.ok(!tgMessages[0].includes('(suspended)'));
+
+    // Repeat failure while already protected: no duplicate alert, backoff escalates to ~60m
+    await runPoll(env, { fetchImpl: mockFetch, ignoreSchedule: true, sendDelayMs: 0 });
+    // Clear next_poll_at so second poll actually hits the account
+    await db.prepare("UPDATE accounts SET next_poll_at = NULL WHERE account_key = 'xcxazzz'").run();
+    await runPoll(env, { fetchImpl: mockFetch, ignoreSchedule: true, sendDelayMs: 0 });
+
+    const row2 = await db.prepare("SELECT * FROM accounts WHERE account_key = 'xcxazzz'").first();
+    assert.equal(row2.status, 'protected');
+    assert.equal(row2.consecutive_errors, 2);
+    const delay2Min = (Date.parse(row2.next_poll_at) - Date.now()) / 60000;
+    assert.ok(delay2Min > 50 && delay2Min <= 61, `Expected ~60m backoff, got ${delay2Min.toFixed(1)}m`);
+    assert.equal(tgMessages.length, 1, 'Repeat protected failure must not re-send alert');
+  }
+
+  // 2) Protected account returning HTTP 500 on /media + protected: true on /2/profile/<user>
+  {
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TARGET_ACCOUNTS: 'xcxazzz',
+      TELEGRAM_BOT_TOKEN: '123:TEST',
+      TELEGRAM_CHAT_ID: '-100111',
+      ADMIN_USER_ID: '42',
+      ENABLE_SYNDICATION_FALLBACK: 'true',
+      SEND_DELAY_MS: '0',
+    };
+    await initStorage(env);
+
+    const tgMessages = [];
+    const mockFetch = async (url, init = {}) => {
+      const s = String(url);
+      if (s.includes('/2/profile/xcxazzz/media')) {
+        return new Response('', { status: 500 });
+      }
+      if (s.endsWith('/2/profile/xcxazzz')) {
+        return new Response(
+          JSON.stringify({ code: 200, user: { id: '1870887578221867009', screen_name: 'xcxazzz', protected: true } }),
+          { status: 200 }
+        );
+      }
+      if (s.includes('api.telegram.org/bot')) {
+        tgMessages.push(JSON.parse(init.body).text);
+        return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const res = await runPoll(env, { fetchImpl: mockFetch, ignoreSchedule: true, sendDelayMs: 0 });
+    assert.equal(res.results[0].errorCode, 'FX_403_PROTECTED');
+    const row = await db.prepare("SELECT * FROM accounts WHERE account_key = 'xcxazzz'").first();
+    assert.equal(row.status, 'protected');
+    assert.equal(row.last_error_code, 'FX_403_PROTECTED');
+    assert.equal((await getProviderCircuitState(db, 'fxtwitter')).failures, 0);
+
+    // /list displays 🔒 protected icon and status
+    await handleTelegramUpdate(
+      { message: { text: '/list', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+      env,
+      { fetchImpl: mockFetch }
+    );
+    const listText = tgMessages.at(-1);
+    assert.ok(listText.includes('🔒'));
+    assert.ok(listText.includes('protected'));
+  }
+
+  // 3) Public account returning transient empty HTTP 403 on /media + protected: false on /2/profile/<user>
+  {
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TARGET_ACCOUNTS: 'sanjiaoyuan',
+      TELEGRAM_BOT_TOKEN: '123:TEST',
+      TELEGRAM_CHAT_ID: '-100111',
+      ADMIN_USER_ID: '42',
+      ENABLE_SYNDICATION_FALLBACK: 'false',
+      SEND_DELAY_MS: '0',
+    };
+    await initStorage(env);
+
+    const tgMessages = [];
+    let recover = false;
+    const mockFetch = async (url, init = {}) => {
+      const s = String(url);
+      if (s.includes('/2/profile/sanjiaoyuan/media')) {
+        if (!recover) return new Response('', { status: 403 });
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            results: [
+              {
+                id: '2133797410954690621',
+                text: 'ok',
+                author: { id: '1497164297474293760', screen_name: 'sanjiaoyuan' },
+                media: { all: [{ type: 'photo', id: 'p1', url: 'https://pbs.twimg.com/media/p1.jpg' }] },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (s.endsWith('/2/profile/sanjiaoyuan')) {
+        return new Response(
+          JSON.stringify({ code: 200, user: { id: '1497164297474293760', screen_name: 'sanjiaoyuan', protected: false } }),
+          { status: 200 }
+        );
+      }
+      if (s.includes('api.telegram.org/bot')) {
+        tgMessages.push(JSON.parse(init.body).text);
+        return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const r1 = await runPoll(env, { fetchImpl: mockFetch, ignoreSchedule: true, sendDelayMs: 0 });
+    assert.equal(r1.results[0].errorCode, 'FX_403_TRANSIENT');
+    const row1 = await db.prepare("SELECT * FROM accounts WHERE account_key = 'sanjiaoyuan'").first();
+    assert.equal(row1.status, 'active');
+    assert.equal(row1.consecutive_errors, 1);
+    assert.equal(row1.last_error_code, 'FX_403_TRANSIENT');
+    assert.equal(tgMessages.length, 0, 'Transient 403 on public account must not trigger admin alert on first error');
+
+    recover = true;
+    await runPoll(env, { fetchImpl: mockFetch, ignoreSchedule: true, sendDelayMs: 0 });
+    const row2 = await db.prepare("SELECT * FROM accounts WHERE account_key = 'sanjiaoyuan'").first();
+    assert.equal(row2.status, 'active');
+    assert.equal(row2.consecutive_errors, 0);
+    assert.equal(row2.last_error_code, null);
+  }
+
+  // 4) Confirmed suspended account (403 with "suspended" message)
+  {
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TARGET_ACCOUNTS: 'BannedUser',
+      TELEGRAM_BOT_TOKEN: '123:TEST',
+      TELEGRAM_CHAT_ID: '-100111',
+      ADMIN_USER_ID: '42',
+      ENABLE_SYNDICATION_FALLBACK: 'true',
+      SEND_DELAY_MS: '0',
+    };
+    await initStorage(env);
+
+    const tgMessages = [];
+    const mockFetch = async (url, init = {}) => {
+      const s = String(url);
+      if (s.includes('/2/profile/BannedUser/media')) {
+        return new Response(JSON.stringify({ code: 403, message: 'User has been suspended' }), { status: 403 });
+      }
+      if (s.includes('api.telegram.org/bot')) {
+        tgMessages.push(JSON.parse(init.body).text);
+        return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const r = await runPoll(env, { fetchImpl: mockFetch, ignoreSchedule: true, sendDelayMs: 0 });
+    assert.equal(r.results[0].errorCode, 'FX_403_SUSPENDED');
+    const row = await db.prepare("SELECT * FROM accounts WHERE account_key = 'banneduser'").first();
+    assert.equal(row.status, 'suspended');
+    assert.equal(tgMessages.length, 1);
+    assert.ok(tgMessages[0].includes('(suspended)'));
+    assert.ok(tgMessages[0].includes('FX_403_SUSPENDED'));
+  }
+
+  // 5) /add on a protected account whose /media returns HTTP 500 falls back to v1 profile
+  {
+    const { lookupProfileDetailed } = await import('../src/fx.js');
+    const res = await lookupProfileDetailed('xcxazzz', {
+      maxAttempts: 1,
+      baseDelayMs: 0,
+      fetchImpl: async (url) => {
+        const s = String(url);
+        if (s.includes('/2/profile/xcxazzz/media')) {
+          return new Response('', { status: 500 });
+        }
+        if (s.endsWith('/xcxazzz')) {
+          return new Response(
+            JSON.stringify({ code: 200, user: { id: '1870887578221867009', screen_name: 'xcxazzz', protected: true } }),
+            { status: 200 }
+          );
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    assert.equal(res.status, 'protected');
+    assert.equal(res.errorCode, 'FX_403_PROTECTED');
+    assert.equal(res.user.id, '1870887578221867009');
+  }
+});

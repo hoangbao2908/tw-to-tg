@@ -186,7 +186,7 @@ Open a **direct private chat with your bot** (only User IDs listed in `ADMIN_USE
 
 | Command | Description |
 |---|---|
-| `/list` | Show monitored accounts (`🟢` active, `⏸` paused, `⚠️` error, `🚫` suspended), sent counts, errors, `/doc`, `/language` |
+| `/list` | Show monitored accounts (`🟢` active, `⏸` paused, `⚠️` error, `🔒` protected, `🚫` suspended), sent counts, errors, `/doc`, `/language` |
 | `/add @user1 [user2] [--force]` | Validate profile via FxTwitter (deduped by both username & X User ID) and add to D1 |
 | `/remove @user1 [user2]` | Stop monitoring account(s) |
 | `/pause @user` / `/resume @user` | Pause or resume polling an account without losing its bookmark or history |
@@ -247,6 +247,7 @@ All protected endpoints use **fail-closed authentication**: if `TRIGGER_KEY` is 
 | Media URL expired (`403`/`404`/`410`) | Automatically refreshes the tweet once via `/{user}/status/{tweetId}` and retries delivery. |
 | Telegram HTTP `429` | If `retry_after <= 10s`, waits with jitter and retries; if `> 10s`, stops early and schedules retry in `retry_queue` without timing out the Worker. |
 | Telegram HTTP `403` / `chat not found` | Automatically marks only that recipient chat `disabled` so other chats continue receiving normally. |
+| FxTwitter HTTP `403` / `500` on `/media` | Cross-verifies via `/2/profile/<user>`: marks `protected` (`🔒`, `FX_403_PROTECTED`) only when `user.protected === true`, marks `suspended` (`🚫`, `FX_403_SUSPENDED`) only on confirmed suspension, and treats generic/public HTTP `403` as `FX_403_TRANSIENT` (failover-eligible, no false alert on first error). |
 | FxTwitter transient `404` / `5xx` / `429` | Retries with Exponential Backoff + Jitter and `Cache-Control: no-cache`, fails over across `FXTWITTER_BASE_URLS`, and opens Circuit Breaker after repeated upstream failures. |
 | Poison-pill tweet (repeated failures) | Retries up to 5 times in `retry_queue`, then moves to `dead_letter` (DLQ) and sends a 6h-cooldown Admin Alert without blocking newer posts. |
 | FxTwitter `/statuses` HTTP `500` | Defaults to `/media`; falls back to `/media` automatically when `INCLUDE_REPOSTS=true`. |

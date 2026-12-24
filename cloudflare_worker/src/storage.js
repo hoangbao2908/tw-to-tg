@@ -1001,11 +1001,14 @@ export async function recordAccountFailure(
           : 'suspended'
         : null;
 
-  let status = prevStatus === 'paused' ? 'paused' : 'active';
+  let status =
+    prevStatus === 'paused' || prevStatus === 'protected' || prevStatus === 'suspended'
+      ? prevStatus
+      : 'active';
   if (status !== 'paused') {
     if (resolvedBlockStatus) {
       status = resolvedBlockStatus;
-    } else if (consecutive404 >= 3 || consecutiveErrors >= 3) {
+    } else if (status === 'active' && (consecutive404 >= 3 || consecutiveErrors >= 3)) {
       status = 'error';
     }
   }

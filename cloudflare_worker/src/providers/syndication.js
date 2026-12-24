@@ -170,22 +170,22 @@ export async function fetchSyndicationStatus(
   });
 }
 
-export function extractSyndicationTimelineTweets(
+export function parseSyndicationTimelineHtml(
   html,
   monitoredUsername,
   allowedTypes = new Set(['photo', 'video', 'gif']),
   { includeQuoteMedia = false } = {}
 ) {
   const match = /<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/i.exec(String(html || ''));
-  if (!match) return [];
+  if (!match) return { hasEntries: false, entriesCount: 0, tweets: [] };
   let nextData;
   try {
     nextData = JSON.parse(match[1]);
   } catch {
-    return [];
+    return { hasEntries: false, entriesCount: 0, tweets: [] };
   }
   const entries = nextData?.props?.pageProps?.timeline?.entries;
-  if (!Array.isArray(entries)) return [];
+  if (!Array.isArray(entries)) return { hasEntries: false, entriesCount: 0, tweets: [] };
 
   const seen = new Set();
   const tweets = [];
@@ -202,7 +202,16 @@ export function extractSyndicationTimelineTweets(
     }
   }
   tweets.sort((a, b) => (tweetIdBigInt(b.tweetId) > tweetIdBigInt(a.tweetId) ? 1 : -1));
-  return tweets;
+  return { hasEntries: entries.length > 0, entriesCount: entries.length, tweets };
+}
+
+export function extractSyndicationTimelineTweets(
+  html,
+  monitoredUsername,
+  allowedTypes = new Set(['photo', 'video', 'gif']),
+  { includeQuoteMedia = false } = {}
+) {
+  return parseSyndicationTimelineHtml(html, monitoredUsername, allowedTypes, { includeQuoteMedia }).tweets;
 }
 
 export async function fetchSyndicationTimeline(
@@ -239,6 +248,12 @@ export async function fetchSyndicationTimeline(
     throw err;
   }
   const html = await res.text();
-  const tweets = extractSyndicationTimelineTweets(html, username, allowedTypes, { includeQuoteMedia });
-  return { tweets, nextCursor: null, pagesFetched: 1, baseUrl: TIMELINE_BASE, provider: 'syndication_tl' };
+  const parsed = parseSyndicationTimelineHtml(html, username, allowedTypes, { includeQuoteMedia });
+  if (!parsed.hasEntries) {
+    const err = new Error(`Syndication timeline returned empty entries for @${username}`);
+    err.status = 200;
+    err.errorCode = ErrorCodes.SYND_EMPTY_TIMELINE;
+    throw err;
+  }
+  return { tweets: parsed.tweets, nextCursor: null, pagesFetched: 1, baseUrl: TIMELINE_BASE, provider: 'syndication_tl' };
 }

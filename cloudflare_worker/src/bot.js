@@ -2064,12 +2064,26 @@ export async function handleTelegramUpdate(
         return { handled: true, command: cmd, notMonitored: true };
       }
     }
-    await replyText(
+    const checkStartMs = Date.now();
+    const statusMsg = await replyText(
       env,
       chatId,
       singleUser ? s.checkingOne(escapeHtml(singleUser)) : s.checkingAll,
       fetchImpl
     );
+    const statusMsgId = statusMsg?.result?.message_id || null;
+    const finishCheckReply = async (text) => {
+      if (statusMsgId) {
+        try {
+          await editMessage(env, chatId, statusMsgId, text, null, fetchImpl);
+          return;
+        } catch {
+          // Fall back to sending a new message if editing fails
+        }
+      }
+      await replyText(env, chatId, text, fetchImpl);
+    };
+    const elapsedSec = () => ((Date.now() - checkStartMs) / 1000).toFixed(1);
 
     const task = (async () => {
       try {
@@ -2084,11 +2098,16 @@ export async function handleTelegramUpdate(
           const budget = new SubrequestBudget(Number(env.MAX_SUBREQUESTS_PER_RUN) || 40);
           const locked = await acquirePollLock(db, 'poll', runId, 'bot', 90);
           if (!locked) {
-            await replyText(env, chatId, s.checkAlreadyRunning, fetchImpl);
+            await finishCheckReply(s.checkAlreadyRunning);
             return;
           }
           try {
-            const r = await pollAccountFn(row || singleUser, db, env, { fetchImpl, budget, logger });
+            const r = await pollAccountFn(row || singleUser, db, env, {
+              fetchImpl,
+              budget,
+              logger,
+              interactive: true,
+            });
             results = [r];
             await recordPollRun(db, {
               runId,
@@ -2130,7 +2149,12 @@ export async function handleTelegramUpdate(
             await releasePollLock(db, 'poll', runId);
           }
         } else {
-          const outcome = await runPollFn(env, { fetchImpl, source: 'bot' });
+          const outcome = await runPollFn(env, {
+            fetchImpl,
+            source: 'bot',
+            interactive: true,
+            maxDurationMs: 20000,
+          });
           if (Array.isArray(outcome)) {
             results = outcome;
           } else {
@@ -2139,19 +2163,38 @@ export async function handleTelegramUpdate(
           }
         }
         if (skipped === 'already_running') {
-          await replyText(env, chatId, s.checkAlreadyRunning, fetchImpl);
+          await finishCheckReply(s.checkAlreadyRunning);
           return;
         }
         const summary = results
           .map((r) => {
-            if (r.error) return `• @${escapeHtml(r.username)}: ❌ ${escapeHtml(redactSecrets(r.error, env))}`;
+            if (r.deferred && r.reason === 'TIME_BUDGET_EXCEEDED') {
+              return lang === 'vi'
+                ? `• @${escapeHtml(r.username)}: ⏱ tạm hoãn (tránh treo — cron sẽ quét tiếp)`
+                : `• @${escapeHtml(r.username)}: ⏱ deferred (time guard — cron will finish)`;
+            }
+            if (r.error) {
+              if (r.errorCode === ErrorCodes.FX_403_PROTECTED) {
+                return `• @${escapeHtml(r.username)}: 🔒 protected`;
+              }
+              if (r.errorCode === ErrorCodes.FX_403_SUSPENDED) {
+                return `• @${escapeHtml(r.username)}: 🚫 suspended`;
+              }
+              return `• @${escapeHtml(r.username)}: ❌ ${escapeHtml(redactSecrets(r.error, env))}`;
+            }
             if (r.baseline) return s.checkBaseline(escapeHtml(r.username), r.fetched);
             return s.checkSent(escapeHtml(r.username), r.deliveredTweets, r.fetched);
           })
           .join('\n');
-        await replyText(env, chatId, `${s.checkDoneTitle}\n${summary || s.none}`, fetchImpl);
+        await finishCheckReply(`${s.checkDoneTitle} (${elapsedSec()}s)\n${summary || s.none}`);
       } catch (err) {
-        await replyText(env, chatId, s.checkFailed(escapeHtml(redactSecrets(err.message, env))), fetchImpl);
+        if (singleUser && err?.errorCode === ErrorCodes.FX_403_PROTECTED) {
+          await finishCheckReply(`${s.checkDoneTitle} (${elapsedSec()}s)\n• @${escapeHtml(singleUser)}: 🔒 protected`);
+        } else if (singleUser && err?.errorCode === ErrorCodes.FX_403_SUSPENDED) {
+          await finishCheckReply(`${s.checkDoneTitle} (${elapsedSec()}s)\n• @${escapeHtml(singleUser)}: 🚫 suspended`);
+        } else {
+          await finishCheckReply(`${s.checkFailed(escapeHtml(redactSecrets(err.message, env)))} (${elapsedSec()}s)`);
+        }
       }
     })();
 

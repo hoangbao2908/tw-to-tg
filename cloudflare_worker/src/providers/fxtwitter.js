@@ -139,7 +139,7 @@ async function getJsonWithRetry(
   url,
   fetchImpl = fetch,
   maxAttempts = 3,
-  { retryOn404 = true, forceNoCache = false, baseDelayMs = 400, timeoutMs = 15000 } = {}
+  { retryOn404 = true, forceNoCache = false, baseDelayMs = 400, timeoutMs = 15000, onRetryableError = null } = {}
 ) {
   let lastError = null;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -214,9 +214,14 @@ async function getJsonWithRetry(
       lastError = err;
     }
 
-    if (attempt + 1 < maxAttempts && baseDelayMs > 0) {
-      const waitMs = customWaitMs !== null ? customWaitMs : computeBackoffMs(attempt, { baseDelayMs });
-      await sleep(waitMs);
+    if (attempt + 1 < maxAttempts) {
+      if (attempt === 0 && typeof onRetryableError === 'function' && lastError) {
+        await onRetryableError(lastError);
+      }
+      if (baseDelayMs > 0) {
+        const waitMs = customWaitMs !== null ? customWaitMs : computeBackoffMs(attempt, { baseDelayMs });
+        await sleep(waitMs);
+      }
     }
   }
   throw lastError || new Error(`Failed fetching ${url}`);
@@ -236,7 +241,7 @@ export function isFailoverEligible(err) {
   );
 }
 
-async function probeV2ProfileStatus(upstream, handleOrId, { fetchImpl = fetch, timeoutMs = 5000 } = {}) {
+async function probeV2ProfileStatus(upstream, handleOrId, { fetchImpl = fetch, timeoutMs = 8000 } = {}) {
   const url = `${upstream}/2/profile/${encodeURIComponent(handleOrId)}`;
   try {
     const data = await getJsonWithRetry(url, fetchImpl, 1, {
@@ -288,6 +293,7 @@ async function fetchEndpointWithCursor(
     maxAttempts = 3,
     baseDelayMs = 400,
     timeoutMs = 15000,
+    onRetryableError = null,
   }
 ) {
   let cursor = startCursor || null;
@@ -305,6 +311,7 @@ async function fetchEndpointWithCursor(
       retryOn404: true,
       baseDelayMs,
       timeoutMs,
+      onRetryableError: page === 0 ? onRetryableError : null,
     });
     pagesFetched++;
 
@@ -404,7 +411,7 @@ export async function fetchUserMediaWithCursor(username, options = {}) {
       ? baseUrls.map((u) => String(u).replace(/\/+$/, ''))
       : [String(baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, '')];
 
-  const attemptTarget = async (upstream, handleOrId) => {
+  const attemptTarget = async (upstream, handleOrId, onRetryableError = null) => {
     if (includeReposts) {
       try {
         return await fetchEndpointWithCursor(upstream, handleOrId, username, 'statuses', {
@@ -419,9 +426,10 @@ export async function fetchUserMediaWithCursor(username, options = {}) {
           maxAttempts,
           baseDelayMs,
           timeoutMs,
+          onRetryableError,
         });
       } catch (err) {
-        if (err?.isBudgetExceeded) throw err;
+        if (err?.isBudgetExceeded || err?.confirmedAccountBlock) throw err;
         console.warn(`@${username} /statuses failed on ${upstream} (${err.message}), falling back to /media`);
       }
     }
@@ -437,16 +445,45 @@ export async function fetchUserMediaWithCursor(username, options = {}) {
       maxAttempts,
       baseDelayMs,
       timeoutMs,
+      onRetryableError,
     });
   };
 
   let lastErr = null;
   for (let idx = 0; idx < upstreams.length; idx++) {
     const upstream = upstreams[idx];
+    let profileProbeResult = undefined;
+    const probeOnce = async () => {
+      if (profileProbeResult !== undefined) return profileProbeResult;
+      profileProbeResult = await probeV2ProfileStatus(upstream, username, {
+        fetchImpl,
+        timeoutMs: Math.min(8000, timeoutMs),
+      });
+      return profileProbeResult;
+    };
+    const maybeThrowConfirmedBlock = (probe) => {
+      if (probe?.status === 'protected') {
+        throw makeConfirmedBlockError('protected', 'Account is protected/private (verified via profile)');
+      }
+      if (probe?.status === 'suspended') {
+        throw makeConfirmedBlockError('suspended', probe.message || 'Account is suspended (verified via profile)');
+      }
+    };
+    const onRetryableError = async (err) => {
+      if (err?.status === 404 || (err?.status === 500 && idx + 1 >= upstreams.length)) {
+        maybeThrowConfirmedBlock(await probeOnce());
+      }
+    };
+
     try {
-      return await attemptTarget(upstream, username);
+      return await attemptTarget(upstream, username, onRetryableError);
     } catch (err) {
+      if (err?.confirmedAccountBlock) throw err;
       lastErr = err;
+      // Verify protected/suspended before handle-rename recovery (#3) so blocked accounts fail fast
+      if (err?.status === 404 || err?.errorCode === ErrorCodes.FX_404_NOT_FOUND) {
+        maybeThrowConfirmedBlock(await probeOnce());
+      }
       // Handle-rename recovery (#3): if username 404s and we know x_user_id, retry via /2/profile/id:{xUserId}/media
       if (
         (err?.status === 404 || err?.errorCode === ErrorCodes.FX_404_NOT_FOUND) &&
@@ -462,16 +499,8 @@ export async function fetchUserMediaWithCursor(username, options = {}) {
         }
       }
       if (lastErr?.errorCode === ErrorCodes.FX_403_TRANSIENT) {
-        const probe = await probeV2ProfileStatus(upstream, username, {
-          fetchImpl,
-          timeoutMs: Math.min(5000, timeoutMs),
-        });
-        if (probe?.status === 'protected') {
-          throw makeConfirmedBlockError('protected', 'Account is protected/private (verified via profile)');
-        }
-        if (probe?.status === 'suspended') {
-          throw makeConfirmedBlockError('suspended', probe.message || 'Account is suspended (verified via profile)');
-        }
+        const probe = await probeOnce();
+        maybeThrowConfirmedBlock(probe);
         if (probe?.status === 'public') {
           lastErr.message = `Transient HTTP 403 on ${upstream}/2/profile/${username}/media (profile is public)`;
         }
@@ -481,16 +510,7 @@ export async function fetchUserMediaWithCursor(username, options = {}) {
         continue;
       }
       if (lastErr?.status === 500) {
-        const probe = await probeV2ProfileStatus(upstream, username, {
-          fetchImpl,
-          timeoutMs: Math.min(5000, timeoutMs),
-        });
-        if (probe?.status === 'protected') {
-          throw makeConfirmedBlockError('protected', 'Account is protected/private (verified via profile)');
-        }
-        if (probe?.status === 'suspended') {
-          throw makeConfirmedBlockError('suspended', probe.message || 'Account is suspended (verified via profile)');
-        }
+        maybeThrowConfirmedBlock(await probeOnce());
       }
       throw lastErr;
     }

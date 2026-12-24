@@ -594,6 +594,7 @@ export async function pollAccount(
     runContext = null,
     workerPublicUrl = '',
     globalIntervalSec = null,
+    interactive = false,
   } = {}
 ) {
   const inputObj = typeof accountOrUsername === 'object' && accountOrUsername !== null ? accountOrUsername : null;
@@ -671,6 +672,7 @@ export async function pollAccount(
       fetchImpl: wrappedFetch,
       dryRun,
       seenCheckFn: (tid) => isMediaSeen(db, tid, '0'),
+      interactive,
     }
   );
   const tweets = pageRes.tweets;
@@ -951,6 +953,8 @@ export async function runPoll(
     source = 'cron',
     sendDelayMs = undefined,
     ignoreSchedule = undefined,
+    interactive = undefined,
+    maxDurationMs = 0,
   } = {}
 ) {
   if (!dryRun && (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID)) {
@@ -971,6 +975,8 @@ export async function runPoll(
   }
 
   const effIgnoreSchedule = ignoreSchedule !== undefined ? Boolean(ignoreSchedule) : source !== 'cron';
+  const effInteractive = interactive !== undefined ? Boolean(interactive) : source === 'bot';
+  const effMaxDurationMs = maxDurationMs > 0 ? maxDurationMs : effInteractive ? 20000 : 0;
   const runId = makeRunId(source);
 
   // Zero-Write Idle Tick Fast Path (v0.9.0): avoid poll_locks / poll_runs writes when nothing is due on cron
@@ -1050,6 +1056,11 @@ export async function runPoll(
     for (const acc of accounts) {
       const accKey = typeof acc === 'object' ? acc.accountKey : normUser(acc);
       const accName = typeof acc === 'object' ? acc.username : String(acc);
+      if (effMaxDurationMs > 0 && results.length > 0 && Date.now() - startMs >= effMaxDurationMs) {
+        summary.deferred++;
+        results.push({ username: accName, accountKey: accKey, deferred: true, reason: 'TIME_BUDGET_EXCEEDED' });
+        break;
+      }
       if (!budget.canSpend(3)) {
         summary.deferred++;
         results.push({ username: accName, accountKey: accKey, deferred: true, reason: ErrorCodes.SUBREQUEST_BUDGET_EXCEEDED });
@@ -1069,6 +1080,7 @@ export async function runPoll(
           runContext,
           workerPublicUrl,
           globalIntervalSec,
+          interactive: effInteractive,
         });
         results.push(r);
         summary.fetched += r.fetched || 0;

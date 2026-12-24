@@ -40,6 +40,7 @@ export const ErrorCodes = Object.freeze({
   VX_5XX: 'VX_5XX',
   SYND_429: 'SYND_429',
   SYND_403: 'SYND_403',
+  SYND_EMPTY_TIMELINE: 'SYND_EMPTY_TIMELINE',
   RSS_PARSE_ERROR: 'RSS_PARSE_ERROR',
 });
 

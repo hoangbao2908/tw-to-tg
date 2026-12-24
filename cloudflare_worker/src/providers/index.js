@@ -173,6 +173,7 @@ export async function fetchTimelineWithFallback(
     fetchImpl = fetch,
     dryRun = false,
     seenCheckFn = null,
+    interactive = false,
   } = {}
 ) {
   const username = typeof accountOrUsername === 'string' ? accountOrUsername : accountOrUsername.username;
@@ -183,7 +184,10 @@ export async function fetchTimelineWithFallback(
   const rssTemplates = getRssTemplates(env);
   const hasMultiple = pipeline.length > 1;
   const isCursorBackfill = Boolean(startCursor);
+  const fxTimeoutMs = interactive ? 10000 : 15000;
+  const syndTimeoutMs = interactive ? 7000 : 12000;
 
+  let primaryErr = null;
   let lastErr = null;
   let triedAny = false;
 
@@ -200,7 +204,7 @@ export async function fetchTimelineWithFallback(
     triedAny = true;
 
     const hasNextProvider = i + 1 < pipeline.length;
-    const perProviderAttempts = hasMultiple && hasNextProvider ? 2 : 3;
+    const perProviderAttempts = interactive ? 1 : hasMultiple && hasNextProvider ? 2 : 3;
 
     try {
       let res;
@@ -218,6 +222,7 @@ export async function fetchTimelineWithFallback(
           allowedTypes,
           fetchImpl,
           maxAttempts: perProviderAttempts,
+          timeoutMs: fxTimeoutMs,
         });
       } else if (name === 'fxembed_mirror') {
         res = await fetchUserMediaWithCursor(username, {
@@ -233,12 +238,14 @@ export async function fetchTimelineWithFallback(
           allowedTypes,
           fetchImpl,
           maxAttempts: perProviderAttempts,
+          timeoutMs: fxTimeoutMs,
         });
       } else if (name === 'syndication_tl') {
         res = await fetchSyndicationTimeline(username, {
           allowedTypes,
           includeQuoteMedia,
           fetchImpl,
+          timeoutMs: syndTimeoutMs,
         });
       } else if (name === 'rss') {
         res = await fetchRssTimeline(username, rssTemplates, {
@@ -260,7 +267,8 @@ export async function fetchTimelineWithFallback(
       return res;
     } catch (err) {
       if (err?.isBudgetExceeded) throw err;
-      lastErr = err;
+      if (name === 'fxtwitter' && !primaryErr) primaryErr = err;
+      lastErr = err?.errorCode === ErrorCodes.SYND_EMPTY_TIMELINE && primaryErr ? primaryErr : err;
       if (
         db &&
         !dryRun &&
@@ -273,7 +281,7 @@ export async function fetchTimelineWithFallback(
         continue;
       }
       // Account-specific 404/suspended/protected from primary FxTwitter should not spam Syndication unless upstream failed.
-      throw err;
+      throw lastErr;
     }
   }
 

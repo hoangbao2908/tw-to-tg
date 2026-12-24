@@ -2426,3 +2426,155 @@ test('protected vs suspended vs transient 403 classification and profile cross-v
     assert.equal(res.user.id, '1870887578221867009');
   }
 });
+
+test('syndication empty timeline guard, early protected fast-fail, and interactive /check UX + time guard', async () => {
+  // 1) Empty Syndication timeline (entries: []) must NOT reset a protected account to active
+  {
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TARGET_ACCOUNTS: 'xcxazzz',
+      TELEGRAM_BOT_TOKEN: '123:TEST',
+      TELEGRAM_CHAT_ID: '-100111',
+      ADMIN_USER_ID: '42',
+      ENABLE_SYNDICATION_FALLBACK: 'true',
+      SEND_DELAY_MS: '0',
+    };
+    await initStorage(env);
+    await db
+      .prepare(
+        `INSERT INTO accounts (account_key, username, status, is_monitored, consecutive_errors, last_error_code, added_at)
+         VALUES ('xcxazzz', 'xcxazzz', 'protected', 1, 1, 'FX_403_PROTECTED', ?)`
+      )
+      .bind(new Date().toISOString())
+      .run();
+
+    const emptySyndHtml = `<html><script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+      props: { pageProps: { timeline: { entries: [] } } },
+    })}</script></html>`;
+
+    const res = await runPoll(env, {
+      ignoreSchedule: true,
+      sendDelayMs: 0,
+      fetchImpl: async (url) => {
+        const s = String(url);
+        if (s.includes('/2/profile/xcxazzz/media')) return new Response('', { status: 500 });
+        if (s.endsWith('/2/profile/xcxazzz')) return new Response('', { status: 500 });
+        if (s.includes('syndication.twitter.com')) return new Response(emptySyndHtml, { status: 200 });
+        if (s.includes('api.telegram.org/bot')) return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+        return new Response('not found', { status: 404 });
+      },
+    });
+    assert.equal(res.results[0].errorCode, 'FX_5XX');
+    const row = await db.prepare("SELECT status, consecutive_errors FROM accounts WHERE account_key = 'xcxazzz'").first();
+    assert.equal(row.consecutive_errors, 2);
+    assert.notEqual(row.status, 'active');
+    assert.equal((await getProviderCircuitState(db, 'syndication_tl')).failures, 0);
+  }
+
+  // 2) Early fast-fail on protected account returning 500 or 404 (even with maxAttempts=2 and xUserId set)
+  for (const mediaStatus of [500, 404]) {
+    const calls = [];
+    await assert.rejects(
+      () =>
+        fetchUserMediaWithCursor('xcxazzz', {
+          xUserId: '1870887578221867009',
+          maxAttempts: 2,
+          baseDelayMs: 0,
+          fetchImpl: async (url) => {
+            const s = String(url);
+            calls.push(s);
+            if (s.includes('/2/profile/xcxazzz/media')) return new Response('', { status: mediaStatus });
+            if (s.endsWith('/2/profile/xcxazzz')) {
+              return new Response(
+                JSON.stringify({ code: 200, user: { id: '1870887578221867009', screen_name: 'xcxazzz', protected: true } }),
+                { status: 200 }
+              );
+            }
+            return new Response('unexpected', { status: 500 });
+          },
+        }),
+      (err) => err.errorCode === 'FX_403_PROTECTED' && err.confirmedAccountBlock === true
+    );
+    assert.equal(calls.length, 2, `Expected exactly 2 calls (media + profile) on HTTP ${mediaStatus}, got: ${calls.join(', ')}`);
+    assert.ok(!calls.some((u) => u.includes('id%3A') || u.includes('id:')));
+  }
+
+  // 3) Interactive /check @xcxazzz edits status message in place with elapsed time & shows 🔒 protected
+  {
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TARGET_ACCOUNTS: 'xcxazzz',
+      TELEGRAM_BOT_TOKEN: '123:TEST',
+      TELEGRAM_CHAT_ID: '-100111',
+      ADMIN_USER_ID: '42',
+      ENABLE_SYNDICATION_FALLBACK: 'true',
+      SEND_DELAY_MS: '0',
+    };
+    await initStorage(env);
+    await getPollableAccounts(db, env);
+
+    const tgCalls = [];
+    await handleTelegramUpdate(
+      { message: { text: '/check @xcxazzz', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+      env,
+      {
+        pollAccountFn: pollAccount,
+        runPollFn: runPoll,
+        fetchImpl: async (url, init = {}) => {
+          const s = String(url);
+          if (s.includes('/2/profile/xcxazzz/media')) return new Response('', { status: 500 });
+          if (s.endsWith('/2/profile/xcxazzz')) {
+            return new Response(
+              JSON.stringify({ code: 200, user: { id: '1870887578221867009', screen_name: 'xcxazzz', protected: true } }),
+              { status: 200 }
+            );
+          }
+          if (s.includes('api.telegram.org/bot')) {
+            const method = s.split('/').pop();
+            const body = JSON.parse(init.body);
+            tgCalls.push({ method, body });
+            return new Response(JSON.stringify({ ok: true, result: { message_id: 501 } }), { status: 200 });
+          }
+          return new Response('not found', { status: 404 });
+        },
+      }
+    );
+    const editCall = tgCalls.find((c) => c.method === 'editMessageText');
+    assert.ok(editCall, 'Expected /check to edit the Checking... message in place');
+    assert.equal(editCall.body.message_id, 501);
+    assert.ok(editCall.body.text.includes('🔒 protected'));
+    assert.ok(/\(\d+\.\ds\)/.test(editCall.body.text));
+    const row = await db.prepare("SELECT status, last_error_code FROM accounts WHERE account_key = 'xcxazzz'").first();
+    assert.equal(row.status, 'protected');
+    assert.equal(row.last_error_code, 'FX_403_PROTECTED');
+  }
+
+  // 4) runPoll respects maxDurationMs soft time guard and defers remaining accounts
+  {
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TARGET_ACCOUNTS: 'AccOne,AccTwo,AccThree',
+      TELEGRAM_BOT_TOKEN: '123:TEST',
+      TELEGRAM_CHAT_ID: '-100111',
+      SEND_DELAY_MS: '0',
+    };
+    await initStorage(env);
+
+    const out = await runPoll(env, {
+      source: 'bot',
+      ignoreSchedule: true,
+      maxDurationMs: 1,
+      sendDelayMs: 0,
+      fetchImpl: async () => {
+        await new Promise((r) => setTimeout(r, 10));
+        return new Response(JSON.stringify({ code: 200, results: [] }), { status: 200 });
+      },
+    });
+    assert.equal(out.results.length, 2);
+    assert.equal(out.results[1].deferred, true);
+    assert.equal(out.results[1].reason, 'TIME_BUDGET_EXCEEDED');
+  }
+});

@@ -74,7 +74,7 @@ Send commands directly in a **private chat** with your bot (restricted to `ADMIN
 - `/account @user` — inspect X User ID, aliases, poll mode, error counts, subscribed channels, and next schedule
 - `/addchat <chat_id> [thread_id] [topic_name]` — verify bot access via `getChat` and add a recipient chat, channel, or Forum Topic (max `MAX_RECIPIENTS`, default `10`)
 - `/removechat <chat_id>` — remove a recipient chat or channel
-- `/check [user]` — trigger an immediate poll (protected by D1 poll lock)
+- `/check [user]` — trigger an immediate fast interactive poll (in-place status update, 20s soft time guard, D1 poll lock)
 - `/backfill @user [1-50]` — backfill `N` media posts (`N > 5` runs as resumable job across cron runs; also `/backfill status`, `resume`, `cancel`)
 - `/dlq` — view tweets in the Dead-Letter Queue
 - `/retry <tweet_id|all>` — requeue failed tweet(s) from DLQ into `retry_queue`

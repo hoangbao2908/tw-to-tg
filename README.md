@@ -1,94 +1,56 @@
 # tw-to-tg
 
-**Zero-auth, 24/7 X (Twitter) to Telegram media archiver.** Automatically monitors selected X accounts and delivers **original-quality photos, multi-photo/mixed albums, MP4 videos, and GIFs** to your Telegram Private Channel — **no paid X API, no login, and no cookies required**.
+[![Version](https://img.shields.io/badge/version-v0.9.0-blue)](https://github.com/hoangbao2908/tw-to-tg/releases)
+[![CI Tests](https://github.com/hoangbao2908/tw-to-tg/actions/workflows/test.yml/badge.svg)](https://github.com/hoangbao2908/tw-to-tg/actions/workflows/test.yml)
+[![Cloudflare Workers + D1](https://img.shields.io/badge/Cloudflare-Workers_%2B_D1-F38020?logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/workers/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
+**Zero-auth, 24/7 X (Twitter) to Telegram media archiver.** Automatically monitors X accounts and delivers **original-quality photos, mixed photo+video albums, MP4 videos, and GIFs** to your Telegram channels or Forum Topics — **no paid X API, no login, and no cookies required**.
 
 ---
 
-## Highlights
+## Why `tw-to-tg`?
 
-`tw-to-tg` (`v0.9.0`) is built to make archiving X (Twitter) media into Telegram effortless, reliable, secure, and free to run 24/7:
-
-- **Zero-Auth & Zero-Cookie:** No paid X API keys, no burner accounts, and no session cookies at risk of suspension.
-- **Full Media Support & Hardening:** Archives **original-quality photos (`?name=orig`), mixed photo+video albums (`sendMediaGroup` with per-item fallback), MP4 videos up to 40 MB via zero-buffer Streaming Multipart (`FixedLengthStream`, configurable up to 45 MB), and GIFs (`sendAnimation`)** — plus signed **`⬇️ Download MP4` / `⬇️ Download HD` (`GET /dl`)** buttons for oversized videos, and optional **`/doc on`** (`SEND_AS_DOCUMENT=true`) for uncompressed photos.
-- **Adjustable Polling & CF Free Tier Calculator:** Control Global or per-account Fixed intervals right from Telegram (**`/poll`**, `/poll set`, `/poll @user fixed|global`, `/poll budget`, `/poll stats`) with **auto-staggering**, **Zero-Write Idle Tick Fast Path**, and live Free Tier quota estimation.
-- **Resilient Fetching & Multi-Provider Zero-Auth Fallbacks:** Splits fetching into **Pipeline A (Timeline Discovery: `FxTwitter` → optional `FXEMBED_MIRROR_URLS` → built-in `X Syndication Timeline` → optional `RSS_FALLBACK_URL_TEMPLATES`)** and **Pipeline B (Single-Tweet Hydration: `FxTwitter` → built-in `api.vxtwitter.com` → built-in `cdn.syndication.twimg.com`)**, with **per-provider Circuit Breakers**, Exponential Backoff + Jitter, `Cache-Control: no-cache`, and `id:{x_user_id}` rename recovery.
-- **On-Demand & Smart Filtering:** Archive individual posts with **`/grab <url>`** (or paste an X link in private chat), control NSFW spoiler/skip via **`/sensitive [@user] [off|on|skip|inherit]`**, route into **Telegram Forum Topics (`message_thread_id`)**, and configure per-account filters via **`/filter`**.
-- **100% Standalone 24/7 Serverless (Cloudflare Workers + D1):** Runs free on **Cloudflare Workers + Cloudflare D1** (`5M reads/day`, `100k writes/day`), with atomic poll locks and JSON backup/restore.
-- **Data-Loss Prevention & DLQ:** Tracks delivery **per recipient chat**, queues temporary failures in `retry_queue`, moves poison-pill tweets after max retries to `dead_letter` (DLQ) without blocking newer posts, and guards Cloudflare Free Tier's `50` subrequests/invocation limit (`SubrequestBudget`).
-- **Hardened Security (Fail-Closed):** Requires `TRIGGER_KEY` and `ADMIN_USER_ID`, disables `?key=` query strings, enforces `POST` + header auth (`X-Trigger-Key` / `Authorization: Bearer`), uses constant-time comparison, SHA-256 webhook secrets, and automatic secret redaction across logs and error messages.
-- **Full ChatOps & Observability:** Manage accounts (`/add`, `/remove`, `/pause`, `/resume`, `/account`, `/list`), recipient chats & **Inline Keyboard per-chat routing** (`/route`, `/listchat`, `/addchat`, `/removechat`), resumable backfill (`/backfill @user [1-50]`), DLQ (`/dlq`, `/retry`), structured logs (`/logs`), backups (`/backup`), and bilingual captions (`/language en|vi`), plus **Admin Alert Digest** (6h cooldown) for critical events.
+- **Zero-Auth & Free 24/7:** Runs standalone on Cloudflare Workers + D1 Free Tier with no paid X API keys, burner accounts, or session cookies at risk of suspension.
+- **Original-Quality Media & Large Videos:** Archives original photos, mixed photo+video albums, GIFs, **MP4 videos up to 45 MB** (via zero-buffer streaming upload), signed **`⬇️ Download MP4` / `⬇️ Download HD`** links for oversized videos, and optional uncompressed photo files (`/doc on`).
+- **100% Telegram ChatOps:** Manage monitored accounts, route accounts to multiple channels or Forum Topics via Inline Keyboard (`/route`), filter by media type/keywords/NSFW, and archive single posts on demand (`/grab` or paste any X link).
+- **Flexible Polling & Quota Control:** Adjust global or per-account fixed polling intervals right from Telegram (`/poll`) with auto-staggering, zero-write idle ticks, and a live Cloudflare Free Tier budget calculator.
+- **Resilient & Zero Data Loss:** Multi-provider zero-auth fallbacks, per-chat deduplication, automatic retry queue, and Dead-Letter Queue (DLQ) so temporary failures never block newer posts.
+- **Fail-Closed Security:** Header-only API auth (`?key=` blocked), `ADMIN_USER_ID` lock, signed expiring download links restricted to `video.twimg.com`, and automatic secret redaction in logs.
 
 ---
 
-## Architecture Overview
+## How It Works
 
-1. **Scheduled Polling (every 5 minutes):** The Cloudflare Worker Cron Trigger (`*/5 * * * *`) acquires an atomic D1 lease lock (`poll_locks`), processes due retries in `retry_queue`, polls active monitored accounts (skipping `paused` or error-cooldown accounts), and advances any active `backfill_jobs` within the subrequest budget.
-2. **First-Run Baseline:** Adding or polling a new account for the first time records its current timeline in D1 without flooding your Telegram channel with old posts.
-3. **Per-Chat Deduplication & DLQ:** Tracks `(tweet_id, media_id, chat_id)` in `sent_media`. If one recipient chat fails while another succeeds, only the failed chat is retried — never duplicating to chats that already received the post. Persistent failures move to `dead_letter` so newer tweets are never blocked.
-4. **Zero-RAM URL Delivery + Automatic FormData Fallback:** Photos and small videos are passed by URL directly to Telegram's servers (0 bytes in Worker RAM). If Telegram rejects a URL (e.g., photos exceeding Telegram's `5 MB` URL-fetch cap), the Worker automatically downloads, validates magic bytes, and uploads via `FormData` (up to `10 MB` for photos / `45 MB` for documents) or sends a **`▶️ Play full video`** link card.
-
----
-
-## Project Structure
-
-```text
-tw-to-tg/
-├── .github/workflows/
-│   └── test.yml                  # GitHub Actions CI (Node 22 + D1 SQLite tests)
-├── cloudflare_worker/
-│   ├── migrations/
-│   │   ├── 0001_init.sql         # Cloudflare D1 SQLite schema (11 tables)
-│   │   └── 0002_topics_and_filters.sql # Forum Topics, /sensitive, and per-account filters
-│   ├── src/
-│   │   ├── providers/
-│   │   │   ├── contract.js       # NormalizedTweet schema, photo URL & video candidate helpers
-│   │   │   ├── fxtwitter.js      # FxTwitter v2 + FxEmbed mirrors (+ id:{x_user_id} recovery)
-│   │   │   ├── vxtwitter.js      # VxTwitter single-tweet hydration adapter
-│   │   │   ├── syndication.js    # Zero-auth X Syndication CDN + __NEXT_DATA__ timeline
-│   │   │   ├── rss.js            # Optional RSS/Atom fallback reader
-│   │   │   └── index.js          # Multi-provider router & per-provider circuit breakers
-│   │   ├── index.js              # Cron trigger, retry/backfill orchestration & HTTP endpoints
-│   │   ├── bot.js                # Interactive Telegram Bot commands (EN/VI)
-│   │   ├── fx.js                 # Backward-compatible re-export shim
-│   │   ├── storage.js            # Cloudflare D1 storage, locks, DLQ, backfill jobs & backups
-│   │   ├── telegram.js           # Telegram Bot API delivery, file_id reuse, spoiler & FormData
-│   │   ├── retry.js              # ErrorCodes, backoff+jitter, timeout & SubrequestBudget
-│   │   ├── logger.js             # Structured JSON logger & Admin Alert Digest (3 critical events)
-│   │   └── security.js           # Fail-closed auth, timingSafeEqual & secret redaction
-│   ├── tests/worker.test.mjs     # Unit & failure-injection tests (node:sqlite)
-│   ├── wrangler.toml.example     # Copy to wrangler.toml & set your D1 database_id
-│   ├── package.json
-│   └── README.md
-├── LICENSE
-└── README.md
+```mermaid
+flowchart LR
+    Cron["Cron Trigger / Telegram Bot"] --> Worker["Cloudflare Worker<br/>(Scheduler + Multi-Provider Fetch)"]
+    Worker <--> D1[("Cloudflare D1<br/>(State, Locks, Retry, DLQ)")]
+    Worker --> TG["Telegram Channels & Forum Topics<br/>(Photos, Albums, Videos <= 45 MB, GIFs)"]
+    Worker -. "Signed URL + Range" .-> DL["GET /dl Proxy<br/>(video.twimg.com)"]
 ```
 
----
-
-## 1. Create a Telegram Bot, Channel `CHAT_ID`, and `ADMIN_USER_ID`
-
-1. **Get `TELEGRAM_BOT_TOKEN`:**
-   - Message **`@BotFather`** on Telegram → send `/newbot` → follow prompts → copy the Bot Token (`123456789:AAH...`).
-2. **Create a Private Channel & get `TELEGRAM_CHAT_ID`:**
-   - Create a **Private Channel** on Telegram.
-   - Open **Channel Administrators → Add Admin** → add your bot with **Post Messages** permission.
-   - Send any message in the channel, then forward it to **`@userinfobot`** or **`@IDBot`** to get **`TELEGRAM_CHAT_ID`** (a negative number starting with `-100...`).
-3. **Get your personal `ADMIN_USER_ID`:**
-   - Message **`@userinfobot`** or **`@IDBot`** directly (not from a channel) to get your **personal Telegram User ID** (a positive integer, e.g., `123456789`).
-   - *(Alternatively, after deploying the Worker, open a private chat with your bot and send `/id` — `/id` works before `ADMIN_USER_ID` is set.)*
-4. **Generate a strong `TRIGGER_KEY`:**
-   - Create any random secret string (e.g., 24+ characters). In PowerShell:
-     ```powershell
-     -join ((48..57 + 65..90 + 97..122) | Get-Random -Count 32 | ForEach-Object { [char]$_ })
-     ```
+1. **Zero-Write Idle Fast Path & Smart Scheduling:** The cron trigger wakes up (default every 5 min), skips all D1 writes when no accounts, retries, or backfills are due, and otherwise polls due accounts in LRU order within the subrequest budget.
+2. **First-Run Baseline & Per-Chat Idempotency:** Adding a new account records its current timeline without flooding your channel; delivery is tracked per `(tweet_id, media_id, chat_id)` so retries never duplicate to chats that already received a post.
+3. **3-Tier Media Delivery:** Direct URL delivery (0 RAM) → zero-buffer `FixedLengthStream` multipart upload (19–45 MB for videos) or `FormData` upload (photos/documents) → signed `/dl` download button + `▶️ Play full video` card.
 
 ---
 
-## 2. Deploy on Cloudflare Workers + D1 (Free 24/7)
+## Quick Start (5-Minute Setup)
 
-Requires **Node.js 22+** (no external server or container runtime needed).
+Requires **Node.js 22+** and a free Cloudflare account.
 
-### Step 1: Configure `wrangler.toml` and create Cloudflare D1
+### Step 1: Prepare Telegram & Secrets
+
+1. **Create a Bot (`TELEGRAM_BOT_TOKEN`):** Message **`@BotFather`** → `/newbot` → copy the Bot Token (`123456789:AAH...`).
+2. **Create a Private Channel (`TELEGRAM_CHAT_ID`):** Create a Private Channel, add your bot as **Admin** with **Post Messages** permission, send a message, and forward it to **`@userinfobot`** or **`@IDBot`** to get the channel ID (starts with `-100...`).
+3. **Get your personal `ADMIN_USER_ID`:** Message **`@userinfobot`** or **`@IDBot`** directly to get your positive integer User ID (or send `/id` to your bot after deploying).
+4. **Generate a strong `TRIGGER_KEY`** (24+ random characters):
+   ```powershell
+   -join ((48..57 + 65..90 + 97..122) | Get-Random -Count 32 | ForEach-Object { [char]$_ })
+   ```
+
+### Step 2: Deploy to Cloudflare Workers + D1
 
 ```powershell
 cd cloudflare_worker
@@ -97,55 +59,106 @@ npx wrangler login
 npx wrangler d1 create tw-to-tg-db
 ```
 
-1. The `wrangler d1 create` command prints a `database_id` (a UUID like `93706d02-...`).
-2. Open `cloudflare_worker/wrangler.toml` (git-ignored) and paste that `database_id` under `[[d1_databases]]` (`binding = "STATE_DB"`).
+1. Paste the printed `database_id` into `cloudflare_worker/wrangler.toml` (git-ignored) under `[[d1_databases]]` (`binding = "STATE_DB"`).
+2. Apply the D1 schema (choose **one** method; do **not** mix both on the same database):
+   ```powershell
+   # Method A (Recommended for CLI & upgrades): apply versioned migrations
+   npx wrangler d1 migrations apply STATE_DB --remote
 
-### Step 2: Apply D1 database schema
+   # Method B (Fresh install with a single file, or paste schema.sql into D1 Console)
+   npx wrangler d1 execute STATE_DB --remote --file=schema.sql
+   ```
+3. Set required secrets (encrypted on Cloudflare, never committed to Git):
+   ```powershell
+   npx wrangler secret put TELEGRAM_BOT_TOKEN
+   npx wrangler secret put TELEGRAM_CHAT_ID
+   npx wrangler secret put TRIGGER_KEY
+   npx wrangler secret put ADMIN_USER_ID
+   # Optional: override SHA-256 webhook secret derived from TRIGGER_KEY
+   # npx wrangler secret put WEBHOOK_SECRET
+   ```
+4. Deploy, register the Telegram webhook (`POST` + header auth only), and verify:
+   ```powershell
+   npx wrangler deploy
+   Invoke-RestMethod "https://<your-worker>.<subdomain>.workers.dev/setup-webhook" -Method Post -Headers @{ "X-Trigger-Key" = "<TRIGGER_KEY>" }
+   Invoke-RestMethod "https://<your-worker>.<subdomain>.workers.dev/status" -Headers @{ "X-Trigger-Key" = "<TRIGGER_KEY>" }
+   ```
 
-Choose **one** method (do **not** mix both on the same database):
-
-```powershell
-# Method A (Recommended for CLI & upgrades): apply versioned migrations in order
-npx wrangler d1 migrations apply STATE_DB --remote
-
-# Method B (Fresh install with a single file, or paste schema.sql into Cloudflare D1 Console)
-npx wrangler d1 execute STATE_DB --remote --file=schema.sql
-```
-
-### Step 3: Set required Cloudflare Secrets
-
-Secrets are stored encrypted on Cloudflare (never committed to Git):
-
-```powershell
-npx wrangler secret put TELEGRAM_BOT_TOKEN
-npx wrangler secret put TELEGRAM_CHAT_ID
-npx wrangler secret put TRIGGER_KEY
-npx wrangler secret put ADMIN_USER_ID
-# Optional: override the SHA-256 webhook secret derived from TRIGGER_KEY
-# npx wrangler secret put WEBHOOK_SECRET
-```
-
-### Step 4: Deploy & register Telegram Webhook
-
-```powershell
-npx wrangler deploy
-```
-
-Register the webhook and bot command menu **once** using `POST` and the `X-Trigger-Key` header (do **not** pass `?key=` in the URL — query-string keys are blocked for security):
-
-```powershell
-Invoke-RestMethod "https://<your-worker>.<subdomain>.workers.dev/setup-webhook" -Method Post -Headers @{ "X-Trigger-Key" = "<TRIGGER_KEY>" }
-```
-
-Verify deployment:
-
-```powershell
-Invoke-RestMethod "https://<your-worker>.<subdomain>.workers.dev/status" -Headers @{ "X-Trigger-Key" = "<TRIGGER_KEY>" }
-```
+> **Tip:** Forward any post from a Telegram Channel to your bot in private chat to add it with one tap (**`➕ Add this chat`**) and jump straight into picking its X accounts (**`⚙️ Select accounts`**).
 
 ---
 
-## 3. Configuration (`[vars]` in `wrangler.toml`)
+## Everyday Telegram Commands
+
+Send commands in a **direct private chat with your bot** (restricted to `ADMIN_USER_ID`):
+
+| Command | Purpose |
+|---|---|
+| `/add @user1 [user2] [--force]` | Validate profile (deduped by username & X User ID) and start monitoring |
+| `/list` | Show monitored accounts, status icons, sent counts, `/doc`, and `/language` |
+| `/route` *(alias: `/listchat`)* | Choose which X accounts each chat/topic receives via Inline Keyboard |
+| `/grab <x_status_url>` | Archive a single X post immediately (or paste an X link directly) |
+| `/check [user]` | Poll immediately in fast interactive mode (20s soft guard, edits status in place) |
+| `/backfill @user [1-50]` | Backfill recent media posts (`N > 5` runs as a resumable cron job) |
+| `/poll [set <iv>\|@user fixed <iv>\|budget\|stats]` | Tune Global/Fixed intervals and check CF Free Tier quota |
+| `/video [mode best\|eco\|off\|max 20-45]` | Configure 3-tier streaming video upload & `/dl` link button |
+| `/sensitive [@user] [off\|on\|skip\|inherit]` | Control NSFW spoiler blur or skip globally or per account |
+| `/filter @user [media\|reposts\|quotes\|allow\|block\|reset]` | Set per-account media and keyword filters |
+| `/doc [on\|off]` / `/language [en\|vi]` | Toggle uncompressed photo documents / switch EN or VI |
+
+---
+
+## Engineering Highlights
+
+| Area | Implementation |
+|---|---|
+| **Multi-Provider Zero-Auth Fetch** | Pipeline A timeline (`FxTwitter` → optional `FXEMBED_MIRROR_URLS` → built-in `X Syndication` → optional RSS) & Pipeline B single-tweet hydration (`FxTwitter` → built-in `VxTwitter` → built-in `X Syndication CDN`), with per-provider circuit breakers, backoff+jitter, `id:{x_user_id}` rename recovery, and `/2/profile` verification (`protected` vs `suspended` vs transient `403`). |
+| **3-Tier Video & Media Pipeline** | Direct URL (`<= 19 MB`), zero-buffer `FixedLengthStream` multipart upload (`19–45 MB`, configurable `best` / `eco` / `off`), `file_id` reuse across chats, magic-byte validation, mixed album per-item fallback, and HMAC-signed `GET / HEAD /dl` streaming proxy with `Range` support & expired-URL refresh. |
+| **Polling Scheduler & Free Tier Guard** | Global + isolated per-account Fixed intervals, auto-staggering, Zero-Write Idle Tick Fast Path (`hasPendingCronWork`), live CF Free Tier budget simulator, and `SubrequestBudget` (`40/50`). |
+| **Reliability & Data-Loss Prevention** | Atomic D1 lease locks (`poll_locks`), per-chat `(tweet_id, media_id, chat_id)` dedup, `retry_queue`, `dead_letter` (DLQ), resumable `backfill_jobs`, structured JSON logs, and 6h-cooldown Admin Alert Digest. |
+| **Fail-Closed Security** | Mandatory `TRIGGER_KEY` & `ADMIN_USER_ID`, `?key=` disabled (`400`), header-only auth, `timingSafeEqual`, SHA-256 webhook secret, strict `video.twimg.com` allowlist on `/dl`, payload size caps (`1 MB` webhook, `10 MB` restore), and automatic secret redaction. |
+| **Testing & CI** | Automated unit & failure-injection suite (`node:sqlite`, `cloudflare_worker/tests/worker.test.mjs`) running on Node 22 via GitHub Actions. |
+
+---
+
+## Deep-Dive Reference
+
+<details>
+<summary><strong>All Telegram Bot Commands (26 commands &amp; aliases)</strong></summary>
+
+| Command | Aliases | Description |
+|---|---|---|
+| `/list` | `/accounts` | Show monitored accounts (`🟢` active, `⏸` paused, `⚠️` error, `🔒` protected, `🚫` suspended), sent counts, errors, `/doc`, `/language` |
+| `/add @user1 [user2] [--force]` | — | Validate profile via FxTwitter (deduped by both username & X User ID) and add to D1 |
+| `/remove @user1 [user2]` | `/del`, `/rm` | Stop monitoring account(s) |
+| `/pause @user` | — | Pause polling an account without losing its bookmark or history |
+| `/resume @user` | — | Resume polling a paused account |
+| `/account @user` | — | Inspect X User ID, username aliases, poll mode/interval, sensitive mode, error counts, next retry/schedule, last error, and subscribed channels |
+| `/route` | `/channels`, `/listchat`, `/listchats`, `/chats` | Open recipient chats & **Inline Keyboard routing menu** (`All` / `Custom` / `Muted`, 8/page) |
+| `/listchat` | `/route` | List recipient chats/topics and open the routing menu |
+| `/addchat <chat_id> [thread_id] [topic_name]` | — | Verify bot access via `getChat` and add a chat, channel, or Forum Topic (also accepts `<chat_id>:<thread_id>`) |
+| `/removechat <chat_id[:thread_id]>` | `/delchat` | Remove a recipient chat, channel, or Forum Topic target |
+| `/grab <x_status_url>` | — | Archive a single X post immediately (or paste an X status URL in private chat) |
+| `/poll [set <iv>\|@user fixed <iv>\|@user global\|budget\|stats]` | — | Configure Global/Fixed polling intervals, simulate CF Free Tier budget, and inspect poll stats |
+| `/video [mode best\|eco\|off\|max 20-45]` | — | Configure 3-tier video streaming upload & inspect `/dl` download button status |
+| `/sensitive [@user] [off\|on\|skip\|inherit]` | `/spoiler` | Toggle NSFW spoiler blur / skip globally or per account (default: `off`) |
+| `/filter @user [media\|reposts\|quotes\|allow\|block\|reset]` | — | Configure per-account media & keyword filters |
+| `/providers` | — | Inspect health/circuit breaker state of all zero-auth fallback providers |
+| `/check [user]` | — | Poll immediately in fast interactive mode (`1` attempt/provider, 20s soft time guard, edits status message in place with elapsed time) |
+| `/backfill @user [1-50]` | — | Backfill up to `N` media posts (`N > 5` runs as a resumable cron job); also supports `status`, `resume`, `cancel` |
+| `/dlq` | — | List tweets in the Dead-Letter Queue |
+| `/retry <tweet_id\|all>` | — | Move failed tweet(s) from DLQ back into `retry_queue` |
+| `/logs [errors\|runs] [@user] [limit]` | — | Query recent poll runs or error logs with Error Codes |
+| `/doc [on\|off]` | — | Toggle sending original uncompressed photo files (`sendDocument`) |
+| `/language [en\|vi]` | `/lang` | Switch bot replies & caption language (`en` default, or `vi`) |
+| `/backup` | — | Export a JSON backup (`version: 2`) of D1 state directly to your chat |
+| `/id` | — | Show your Telegram User ID & Chat ID (never hits D1; works before `ADMIN_USER_ID` is set) |
+| `/help` | `/start` | Show command reference |
+
+</details>
+
+<details>
+<summary><strong>Configuration Variables (<code>[vars]</code> in <code>wrangler.toml</code>)</strong></summary>
 
 | Variable | Default | Description |
 |---|---|---|
@@ -160,101 +173,112 @@ Invoke-RestMethod "https://<your-worker>.<subdomain>.workers.dev/status" -Header
 | `MAX_BACKFILL_COUNT` | `"50"` | Upper limit for `/backfill @user [1-50]` |
 | `SEND_DELAY_MS` | `"1200"` | Minimum pacing delay (ms) between Telegram sends to avoid rate limits |
 | `ENABLE_ADMIN_ALERTS` | `"true"` | Send 6h-cooldown admin alerts for account blocks/3×404, DLQ moves, and `TG_401`/`DB_WRITE_FAIL` |
+| `SENSITIVE_MODE` | `"off"` | Default NSFW handling: `off` (normal), `on` (Telegram spoiler blur), or `skip` |
+| `MAX_RECIPIENTS` | `"10"` | Maximum recipient chats/topics (`1–25`) |
+| `INCLUDE_QUOTE_MEDIA` | `"false"` | Also extract media attached to quoted tweets |
+| `INCLUDE_ALT_TEXT` | `"false"` | Include concise image `ALT` text inside captions |
+| `CRON_TICK_MINUTES` | `"5"` | Matches `crons = ["*/5 * * * *"]` (set `"1"` if using `*/1 * * * *`) |
+| `GLOBAL_POLL_INTERVAL_SEC` | `"300"` | Default Global polling interval (`60–86400s`, adjustable via `/poll set`) |
+| `VIDEO_UPLOAD_MODE` | `"best"` | Video strategy: `best` (stream up to `MAX_VIDEO_UPLOAD_MB`), `eco` (prefer `<= 19 MB` URL first), or `off` |
+| `MAX_VIDEO_UPLOAD_MB` | `"40"` | Streaming upload cap (`20–45 MB`; `api.telegram.org` hard cap is `50 MB`) |
+| `MAX_LARGE_VIDEO_UPLOADS_PER_RUN` | `"1"` | Max `19–45 MB` videos streamed per cron run (`1–2`; extra videos defer safely) |
+| `DOWNLOAD_LINK_TTL_DAYS` | `"7"` | Signed `/dl` download link lifetime (`1–30` days) |
+| `WORKER_PUBLIC_URL` | `""` | Optional override; auto-saved when running `POST /setup-webhook` |
+| `TELEGRAM_API_BASE_URL` | `""` | Optional self-hosted Telegram Bot API server base URL (empty = `api.telegram.org`) |
 | `FXTWITTER_BASE_URL` | `"https://api.fxtwitter.com"` | Primary FxTwitter API endpoint |
 | `FXEMBED_MIRROR_URLS` | `""` | Optional comma-separated **FxTwitter-v2-compatible** mirror endpoints (do **not** put `api.vxtwitter.com` here — it is built in for Pipeline B automatically) |
 | `ENABLE_VXTWITTER_FALLBACK` | `"true"` | Built-in zero-auth single-tweet fallback (`api.vxtwitter.com`) |
 | `ENABLE_SYNDICATION_FALLBACK` | `"true"` | Built-in zero-auth X Syndication fallback (single-tweet CDN + Tier 3 emergency timeline) |
 | `RSS_FALLBACK_URL_TEMPLATES` | `""` | Optional comma-separated RSS/Atom feed templates containing `{username}` |
-| `SENSITIVE_MODE` | `"off"` | Default NSFW handling: `off` (normal), `on` (Telegram spoiler blur), or `skip` |
-| `MAX_RECIPIENTS` | `"10"` | Maximum recipient chats/topics (1–25) |
-| `INCLUDE_QUOTE_MEDIA` | `"false"` | Also extract media attached to quoted tweets |
-| `INCLUDE_ALT_TEXT` | `"false"` | Include concise image `ALT` text inside captions |
-| `CRON_TICK_MINUTES` | `"5"` | Matches `crons = ["*/5 * * * *"]` (set `"1"` if using `*/1 * * * *`) |
-| `GLOBAL_POLL_INTERVAL_SEC` | `"300"` | Default Global polling interval (60–86400s, adjustable via `/poll set`) |
-| `VIDEO_UPLOAD_MODE` | `"best"` | Video strategy: `best` (stream up to 40 MB), `eco` (prefer <= 19 MB URL first), or `off` |
-| `MAX_VIDEO_UPLOAD_MB` | `"40"` | Streaming upload cap (20–45 MB; `api.telegram.org` hard cap is 50 MB) |
-| `MAX_LARGE_VIDEO_UPLOADS_PER_RUN` | `"1"` | Max 19–45 MB videos streamed per cron run (1–2; extra videos defer safely) |
-| `DOWNLOAD_LINK_TTL_DAYS` | `"7"` | Signed `/dl` download link lifetime (1–30 days) |
-| `WORKER_PUBLIC_URL` | `""` | Optional override; auto-saved when running `POST /setup-webhook` |
-| `TELEGRAM_API_BASE_URL` | `""` | Optional self-hosted Telegram Bot API server base URL (empty = `api.telegram.org`) |
 
----
+</details>
 
-## 4. Interactive Telegram Bot Commands
-
-Open a **direct private chat with your bot** (only User IDs listed in `ADMIN_USER_ID` can run management commands):
-
-| Command | Description |
-|---|---|
-| `/list` | Show monitored accounts (`🟢` active, `⏸` paused, `⚠️` error, `🔒` protected, `🚫` suspended), sent counts, errors, `/doc`, `/language` |
-| `/add @user1 [user2] [--force]` | Validate profile via FxTwitter (deduped by both username & X User ID) and add to D1 |
-| `/remove @user1 [user2]` | Stop monitoring account(s) |
-| `/pause @user` / `/resume @user` | Pause or resume polling an account without losing its bookmark or history |
-| `/account @user` | Inspect X User ID, username aliases, error counts, next retry time, and last error |
-| `/listchat` | Open recipient chats & **Inline Keyboard routing menu** (alias of `/route`) |
-| `/route` | Select which X accounts each chat receives via **Inline Keyboard** (`All` / `Custom` / `Muted`, 8/page) |
-| `/addchat <chat_id> [thread_id] [topic_name]` | Verify bot access via `getChat` and add a recipient chat, channel, or Forum Topic |
-| `/removechat <chat_id>` | Remove a recipient chat, channel, or topic target |
-| `/grab <x_status_url>` | Archive a single X post immediately (or paste an X status URL in private chat) |
-| `/poll [set <iv>\|@user fixed <iv>\|@user global\|budget\|stats]` | Configure Global/Fixed polling intervals, simulate CF Free Tier budget, and inspect poll stats |
-| `/video [mode best\|eco\|off\|max 20-45]` | Configure 3-tier video streaming upload & inspect `/dl` download button status |
-| `/sensitive [@user] [off\|on\|skip\|inherit]` | Toggle NSFW spoiler blur / skip globally or per account (default: `off`) |
-| `/filter @user [media\|reposts\|quotes\|allow\|block\|reset]` | Configure per-account media & keyword filters |
-| `/providers` | Inspect health/circuit breaker state of all zero-auth fallback providers |
-| `/check [user]` | Poll immediately in fast interactive mode (`1` attempt/provider, 20s soft time guard, edits status message in place with elapsed time) |
-| `/backfill @user [1-50]` | Backfill up to `N` media posts; `N > 5` runs as a resumable cron job |
-| `/backfill status\|resume\|cancel` | Inspect, resume, or cancel resumable backfill jobs |
-| `/dlq` | List tweets in the Dead-Letter Queue |
-| `/retry <tweet_id\|all>` | Move failed tweet(s) from DLQ back into `retry_queue` |
-| `/logs [errors\|runs] [@user] [limit]` | Query recent poll runs or error logs with Error Codes |
-| `/doc [on\|off]` | Toggle sending original uncompressed photo files (`sendDocument`) |
-| `/language [en\|vi]` | Switch bot replies & caption language (`en` default, or `vi`) |
-| `/backup` | Export a JSON backup (`version: 2`) of D1 state directly to your chat |
-| `/id` | Show your Telegram User ID & Chat ID (never hits D1) |
-| `/help` | Show command reference |
-
-> **Tip:** Forward any post from a Telegram Channel to your bot in private chat to add it with one tap (**`➕ Add this chat`**) and jump straight to selecting its X accounts (**`⚙️ Select accounts`**).
-
----
-
-## 5. HTTP Endpoints & Security
+<details>
+<summary><strong>HTTP Endpoints &amp; Security Model</strong></summary>
 
 All protected endpoints use **fail-closed authentication**: if `TRIGGER_KEY` is missing, they return `503`. Credentials must be passed via the **`X-Trigger-Key`** or **`Authorization: Bearer <key>`** header — passing `?key=` in the URL is disabled and returns **`400 Bad Request`**.
 
 | Method & Path | Auth | Purpose |
 |---|---|---|
 | `GET /health` | Public | Health check (`{"ok": true}`) |
-| `GET /dl?t=...&sig=...` | Signed HMAC | Zero-RAM streaming MP4 download proxy (`Content-Disposition: attachment`, `Range` support, strict `video.twimg.com` allowlist) |
-| `GET /status` | Header | D1 state, accounts, recipients, circuit breaker state, retry/DLQ/backfill counts |
+| `GET \| HEAD /dl?t=...&u=...&m=...&p=...&fn=...&exp=...&sig=...` | Signed HMAC-SHA256 | Zero-RAM streaming MP4 download proxy (`Content-Disposition: attachment`, `Range` support, strict `https://video.twimg.com` allowlist, auto-refreshes expired URLs via Pipeline B) |
+| `GET /status` | Header | D1 state, accounts, recipients, polling budget, video config, provider circuit breakers, retry/DLQ/backfill counts |
 | `GET /logs?type=errors\|runs&account=&code=&limit=20` | Header | Query structured poll runs or error history |
-| `GET /export` | Header | Download D1 state backup JSON (`version: 2`) |
+| `GET /export` *(optional `?full=1`)* | Header | Download D1 state backup JSON (`version: 2`) |
 | `POST /run?backfill=0&dry_run=0` | Header | Trigger a poll manually (`GET /run` returns `405`) |
-| `POST /restore?dry_run=1` | Header | Validate (`dry_run=1`) or restore a `version: 2` JSON backup (`GET` returns `405`) |
+| `POST /restore?dry_run=1` | Header | Validate (`dry_run=1`) or restore a `version: 2` JSON backup (`<= 10 MB`; acquires poll lock, `409` on conflict; `GET` returns `405`) |
 | `POST /setup-webhook` | Header | Register Telegram webhook (SHA-256 secret) & menu commands (`GET` returns `405`) |
-| `POST /webhook` | Telegram Secret Header | Receives Telegram Bot updates (`X-Telegram-Bot-Api-Secret-Token`, JSON `<= 1 MB`) |
+| `POST /webhook` | Telegram Secret Header | Receives Telegram Bot updates (`X-Telegram-Bot-Api-Secret-Token`, `application/json`, `<= 1 MB`) |
 
----
+See [SECURITY.md](SECURITY.md) for supported versions, vulnerability reporting, secret safety, and scope.
 
-## 6. Technical Limits, Reliability & Automatic Fallbacks
+</details>
+
+<details>
+<summary><strong>Technical Limits, Reliability &amp; Automatic Fallbacks</strong></summary>
 
 | Scenario | Behavior |
 |---|---|
 | Photo `width + height > 10000` or aspect ratio > `20:1` | Preview uses `?name=large`; original `?name=orig` is still sent when `/doc on` (`SEND_AS_DOCUMENT=true`) is enabled. |
-| Telegram rejects photo URL (`> 5 MB` URL-fetch limit) | Automatically downloads binary, checks magic bytes (JPEG/PNG/WEBP/GIF), uploads via `FormData` (`sendPhoto` <= 10 MB → `sendDocument` <= 45 MB → link card). |
+| Telegram rejects photo URL (`> 5 MB` URL-fetch limit) | Automatically downloads binary, checks magic bytes (JPEG/PNG/WEBP/GIF), uploads via `FormData` (`sendPhoto` `<= 10 MB` → `sendDocument` `<= 45 MB` → link card). |
 | Mixed album (`sendMediaGroup`) fails | Retries with `?name=large`, then falls back to sending each item individually so healthy media are never lost. |
-| Video `19–40 MB` (up to `45 MB`) | Streamed directly to Telegram via zero-buffer `FixedLengthStream` multipart upload (~1–2 MB RAM, <2 ms CPU) with thumbnail & `supports_streaming: true`. Recipients 2..N reuse `file_id`. |
-| Video `> 40 MB` (or `> 100 MB`) | In `best` mode, lazy-probes for a lower variant `<= 40 MB` and attaches **`⬇️ Download HD`**; if all variants exceed the limit, sends a Link Card with **`▶️ Play full video`** + **`⬇️ Download MP4`** (signed `/dl` streaming proxy supporting `Range`). |
-| Media URL expired (`403`/`404`/`410`) | Automatically refreshes the tweet once via `/{user}/status/{tweetId}` and retries delivery. |
+| Video `19 MB – MAX_VIDEO_UPLOAD_MB` (default `40 MB`, max `45 MB`) | Streamed directly to Telegram via zero-buffer `FixedLengthStream` multipart upload (~1–2 MB RAM, <2 ms CPU) with thumbnail & `supports_streaming: true`. Recipients 2..N reuse `file_id`. |
+| Video `> MAX_VIDEO_UPLOAD_MB` (default `40 MB`, max `45 MB`) | In `best` mode, lazy-probes for a lower variant `<= MAX_VIDEO_UPLOAD_MB` and attaches **`⬇️ Download HD`**; if all variants exceed the limit, sends a Link Card with **`▶️ Play full video`** + **`⬇️ Download MP4`** (signed `/dl` streaming proxy supporting `Range`). |
+| Media URL expired (`403` / `404` / `410`) | Automatically refreshes the tweet once via Pipeline B (`FxTwitter` → `VxTwitter` → `X Syndication CDN`) and retries delivery. `/dl` performs the same refresh on expired `video.twimg.com` links. |
 | Telegram HTTP `429` | If `retry_after <= 10s`, waits with jitter and retries; if `> 10s`, stops early and schedules retry in `retry_queue` without timing out the Worker. |
 | Telegram HTTP `403` / `chat not found` | Automatically marks only that recipient chat `disabled` so other chats continue receiving normally. |
 | FxTwitter HTTP `403` / `500` on `/media` | Cross-verifies via `/2/profile/<user>` (8s timeout, fast-fails before retries or `id:{x_user_id}` lookup): marks `protected` (`🔒`, `FX_403_PROTECTED`) only when `user.protected === true`, marks `suspended` (`🚫`, `FX_403_SUSPENDED`) only on confirmed suspension, and treats generic/public HTTP `403` as `FX_403_TRANSIENT` (failover-eligible, no false alert on first error). Empty X Syndication timelines (`entries: []`) are treated as `SYND_EMPTY_TIMELINE` (non-authoritative) so blocked accounts are never falsely reset to `active`. |
-| FxTwitter transient `404` / `5xx` / `429` | Retries with Exponential Backoff + Jitter and `Cache-Control: no-cache`, fails over across `FXTWITTER_BASE_URLS`, and opens Circuit Breaker after repeated upstream failures. |
-| Poison-pill tweet (repeated failures) | Retries up to 5 times in `retry_queue`, then moves to `dead_letter` (DLQ) and sends a 6h-cooldown Admin Alert without blocking newer posts. |
+| FxTwitter transient `404` / `5xx` / `429` | Retries with Exponential Backoff + Jitter and `Cache-Control: no-cache`, fails over across `FXEMBED_MIRROR_URLS`, `X Syndication`, and optional `RSS_FALLBACK_URL_TEMPLATES` (and optional multi-URL `FXTWITTER_BASE_URLS` if set), and opens the per-provider Circuit Breaker after repeated upstream failures. |
+| Poison-pill tweet (repeated failures) | Retries up to 5 times in `retry_queue` (configurable via `MAX_TWEET_RETRIES`), then moves to `dead_letter` (DLQ) and sends a 6h-cooldown Admin Alert without blocking newer posts. |
 | FxTwitter `/statuses` HTTP `500` | Defaults to `/media`; falls back to `/media` automatically when `INCLUDE_REPOSTS=true`. |
 
----
+</details>
 
-## 7. Local Development, Testing & Backup/Restore
+<details>
+<summary><strong>Project Structure</strong></summary>
+
+```text
+tw-to-tg/
+├── .github/
+│   ├── ISSUE_TEMPLATE/               # Bug report & feature request templates
+│   └── workflows/
+│       └── test.yml                  # GitHub Actions CI (Node 22 + D1 SQLite tests)
+├── cloudflare_worker/
+│   ├── migrations/
+│   │   ├── 0001_init.sql             # Cloudflare D1 SQLite schema (11 tables)
+│   │   ├── 0002_topics_and_filters.sql # Forum Topics, /sensitive, and per-account filters
+│   │   └── 0003_polling_scheduler.sql  # Global/Fixed polling scheduler columns & index
+│   ├── src/
+│   │   ├── providers/
+│   │   │   ├── contract.js           # NormalizedTweet schema, photo URL & video candidate helpers
+│   │   │   ├── fxtwitter.js          # FxTwitter v2 + FxEmbed mirrors (+ id:{x_user_id} recovery)
+│   │   │   ├── vxtwitter.js          # VxTwitter single-tweet hydration adapter
+│   │   │   ├── syndication.js        # Zero-auth X Syndication CDN + __NEXT_DATA__ timeline
+│   │   │   ├── rss.js                # Optional RSS/Atom fallback reader
+│   │   │   └── index.js              # Multi-provider router & per-provider circuit breakers
+│   │   ├── index.js                  # Cron trigger, retry/backfill orchestration & HTTP endpoints
+│   │   ├── bot.js                    # Interactive Telegram Bot commands (EN/VI)
+│   │   ├── fx.js                     # Backward-compatible re-export shim
+│   │   ├── scheduler.js              # Polling intervals, staggering & CF Free Tier budget calculator
+│   │   ├── storage.js                # Cloudflare D1 storage, locks, DLQ, backfill jobs & backups
+│   │   ├── telegram.js               # Telegram Bot API delivery, streaming upload, file_id reuse & FormData
+│   │   ├── retry.js                  # ErrorCodes, backoff+jitter, timeout & SubrequestBudget
+│   │   ├── logger.js                 # Structured JSON logger & Admin Alert Digest
+│   │   └── security.js               # Fail-closed auth, timingSafeEqual, /dl HMAC & secret redaction
+│   ├── tests/worker.test.mjs         # Unit & failure-injection tests (node:sqlite)
+│   ├── schema.sql                    # Consolidated D1 schema for fresh installs (v0.9.0)
+│   ├── wrangler.toml.example         # Copy to wrangler.toml & set your D1 database_id
+│   ├── package.json
+│   └── README.md
+├── LICENSE
+├── SECURITY.md
+└── README.md
+```
+
+</details>
+
+<details>
+<summary><strong>Local Development, Testing &amp; Backup/Restore</strong></summary>
 
 ### Run automated unit & failure-injection tests
 
@@ -299,7 +323,7 @@ Invoke-RestMethod "$base/run?dry_run=1" -Method Post -Headers $headers | Convert
 ### Backup & Restore D1 State
 
 ```powershell
-# Export backup to file
+# Export backup to file (append ?full=1 to include full sent_media history)
 Invoke-RestMethod "https://<your-worker>.workers.dev/export" -Headers @{ "X-Trigger-Key" = "<TRIGGER_KEY>" } |
   ConvertTo-Json -Depth 8 | Set-Content backup.json -Encoding UTF8
 
@@ -312,6 +336,8 @@ Get-Content backup.json -Raw |
   Invoke-RestMethod "https://<your-worker>.workers.dev/restore" -Method Post -Headers @{ "X-Trigger-Key" = "<TRIGGER_KEY>" } -ContentType "application/json"
 ```
 
+</details>
+
 ---
 
 ## Inspiration & Special Thanks
@@ -319,15 +345,16 @@ Get-Content backup.json -Raw |
 Special thanks to the open-source projects that inspired and power parts of this workflow:
 
 - [`Mehran/x-monitor`](https://github.com/Mehran/x-monitor) — for the Cloudflare Worker cron pattern, no-auth timeline polling ideas, and the inline **▶️ Play** card fallback for oversized videos.
-- [`FxEmbed / FixTweet`](https://github.com/FxEmbed/FxEmbed) (`api.fxtwitter.com`) — for providing the free, no-auth public API that makes fetching X media metadata possible without API keys.
+- [`FxEmbed / FixTweet`](https://github.com/FxEmbed/FxEmbed) (`api.fxtwitter.com`) — for providing the free, no-auth public API for X timelines and media metadata.
+- [`BetterTwitFix / VxTwitter`](https://github.com/dylanpdx/BetterTwitFix) (`api.vxtwitter.com`) — for providing the free, no-auth public API used as a built-in single-tweet fallback provider.
 
 ---
 
 ## Disclaimer
 
-- **Independent Project:** `tw-to-tg` is an independent open-source tool and is not affiliated with, endorsed by, or associated with X Corp. (Twitter), Telegram, or FxEmbed/FxTwitter.
-- **Responsible Use & Copyright:** Intended for personal media archiving and educational purposes only. Users are solely responsible for complying with X's Terms of Service, Telegram's Terms of Service, and all applicable copyright and privacy laws when archiving or redistributing media.
-- **Third-Party Availability:** This project relies on public third-party endpoints (such as `api.fxtwitter.com`) that may change, rate-limit, or experience downtime without notice.
+- **Independent Project:** `tw-to-tg` is an independent open-source tool and is not affiliated with, endorsed by, or associated with X Corp. (Twitter), Telegram, Cloudflare, FxEmbed/FxTwitter, or VxTwitter/BetterTwitFix.
+- **Responsible Use, Public Content & Copyright:** Intended for personal archiving of **public** posts and educational purposes only (it does not bypass protected/private account restrictions). Users are solely responsible for complying with X's Terms of Service, Telegram's Terms of Service, all applicable copyright and privacy laws, and how they share signed `/dl` download links.
+- **Third-Party Availability:** This project relies on public third-party endpoints (such as `api.fxtwitter.com`, `api.vxtwitter.com`, and X public syndication endpoints) that may change, rate-limit, or experience downtime without notice.
 
 ---
 

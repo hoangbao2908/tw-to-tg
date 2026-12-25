@@ -10,6 +10,7 @@ export {
 export {
   fetchProfile,
   fetchSingleStatus,
+  fetchSingleStatusDetailed,
   fetchUserMedia,
   fetchUserMediaWithCursor,
   getFxBaseUrls,

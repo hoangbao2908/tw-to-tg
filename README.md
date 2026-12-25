@@ -1,6 +1,6 @@
 # tw-to-tg
 
-[![Version](https://img.shields.io/badge/version-v1.0.1-blue)](https://github.com/hoangbao2908/tw-to-tg/releases)
+[![Version](https://img.shields.io/badge/version-v1.1.0-blue)](https://github.com/hoangbao2908/tw-to-tg/releases)
 [![CI Tests](https://github.com/hoangbao2908/tw-to-tg/actions/workflows/test.yml/badge.svg)](https://github.com/hoangbao2908/tw-to-tg/actions/workflows/test.yml)
 [![Cloudflare Workers + D1](https://img.shields.io/badge/Cloudflare-Workers_%2B_D1-F38020?logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/workers/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -112,10 +112,10 @@ Send commands in a **direct private chat with your bot** (restricted to `ADMIN_U
 
 | Area | Implementation |
 |---|---|
-| **Multi-Provider Zero-Auth Fetch** | Pipeline A timeline (`FxTwitter` → optional `FXEMBED_MIRROR_URLS` → built-in `X Syndication` → optional RSS) & Pipeline B single-tweet hydration (`FxTwitter` → built-in `VxTwitter` → built-in `X Syndication CDN`), with per-provider circuit breakers, backoff+jitter, `id:{x_user_id}` rename recovery, and `/2/profile` verification (`protected` vs `suspended` vs transient `403`). |
+| **Multi-Provider Zero-Auth Fetch** | Pipeline A timeline (`FxTwitter` → optional `FXEMBED_MIRROR_URLS` → built-in `X Syndication` → optional RSS) & Pipeline B single-tweet hydration (`FxTwitter` → built-in `VxTwitter` → built-in `X Syndication CDN`), with strict HTTP 200 validation (`FX_BAD_SCHEMA`, `VX_BAD_JSON`, `SYND_BOT_WALL`, `SYND_BAD_JSON`, `RSS_BAD_XML`, `UPSTREAM_404_ENDPOINT` separated from valid empty & `SYND_EMPTY_TIMELINE`), mirror fallback on `/add`, per-provider circuit breakers + metrics (`provider_metrics`), On-Demand Shadow Diff (`/providers shadow @user`), `id:{x_user_id}` rename recovery, and `/2/profile` verification. |
 | **3-Tier Video & Media Pipeline** | Direct URL (`<= 19 MB`), zero-buffer `FixedLengthStream` multipart upload (`19–45 MB`, configurable `best` / `eco` / `off`), `file_id` reuse across chats, magic-byte validation, mixed album per-item fallback, and HMAC-signed `GET / HEAD /dl` streaming proxy with `Range` support & expired-URL refresh. |
 | **Polling Scheduler & Free Tier Guard** | Global, isolated Fixed, and 5-tier **Adaptive** intervals (step-ladder + 7d activity cap + instant snap-back), auto-staggering, Zero-Write Idle Tick Fast Path (`hasPendingCronWork`), UTC daily account stats (`account_daily_stats`, 35d retention), live CF Free Tier budget simulator, and `SubrequestBudget` (`40/50`). |
-| **Reliability & Data-Loss Prevention** | Atomic D1 lease locks (`poll_locks`), per-chat `(tweet_id, media_id, chat_id)` dedup, `retry_queue`, `dead_letter` (DLQ), resumable `backfill_jobs`, structured JSON logs, and 6h-cooldown Admin Alert Digest. |
+| **Reliability & Data-Loss Prevention** | Atomic D1 lease locks (`poll_locks`), per-chat `(tweet_id, media_id, chat_id)` dedup, `retry_queue`, **Pending Hydration Queue** (`pending_tweets` with atomic claim, fail-closed *Persist-Before-Bookmark*, paused-account Idle Fast Path guard, and anti-starvation budget caps: `Retry 3/30% → Pending 3/25% → Live Polling ≥18/40` when accounts are due), `dead_letter` (DLQ with full hydration metadata restore on `/retry`), resumable `backfill_jobs`, structured JSON logs, and 6h-cooldown Admin Alerts. |
 | **Fail-Closed Security** | Mandatory `TRIGGER_KEY` & `ADMIN_USER_ID`, `?key=` disabled (`400`), header-only auth, `timingSafeEqual`, SHA-256 webhook secret, strict `video.twimg.com` allowlist on `/dl`, payload size caps (`1 MB` webhook, `10 MB` restore), and automatic secret redaction. |
 | **Testing & CI** | Automated unit & failure-injection suite (`node:sqlite`, `cloudflare_worker/tests/worker.test.mjs`) running on Node 22 via GitHub Actions. |
 
@@ -143,7 +143,7 @@ Send commands in a **direct private chat with your bot** (restricted to `ADMIN_U
 | `/video [mode best\|eco\|off\|max 20-45]` | — | Configure 3-tier video streaming upload & inspect `/dl` download button status |
 | `/sensitive [@user] [off\|on\|skip\|inherit]` | `/spoiler` | Toggle NSFW spoiler blur / skip globally or per account (default: `off`) |
 | `/filter @user [media\|reposts\|quotes\|allow\|block\|reset]` | — | Configure per-account media & keyword filters |
-| `/providers` | — | Inspect health/circuit breaker state of all zero-auth fallback providers |
+| `/providers [shadow @user]` | — | Inspect circuit breakers, per-provider metrics (`OK%`, avg latency, `bad_schema`/`empty_200`), pending hydration count, and run dry-run Shadow Diff against fallback providers |
 | `/check [user]` | — | Poll immediately in fast interactive mode (`1` attempt/provider, 20s soft time guard, edits status message in place with elapsed time) |
 | `/backfill @user [1-50]` | — | Backfill up to `N` media posts (`N > 5` runs as a resumable cron job); also supports `status`, `resume`, `cancel` |
 | `/dlq` | — | List tweets in the Dead-Letter Queue |
@@ -206,7 +206,7 @@ All protected endpoints use **fail-closed authentication**: if `TRIGGER_KEY` is 
 |---|---|---|
 | `GET /health` | Public | Health check (`{"ok": true}`) |
 | `GET \| HEAD /dl?t=...&u=...&m=...&p=...&fn=...&exp=...&sig=...` | Signed HMAC-SHA256 | Zero-RAM streaming MP4 download proxy (`Content-Disposition: attachment`, `Range` support, strict `https://video.twimg.com` allowlist, auto-refreshes expired URLs via Pipeline B) |
-| `GET /status` | Header | D1 state, accounts, recipients, polling budget, video config, provider circuit breakers, retry/DLQ/backfill counts |
+| `GET /status` | Header | D1 state, accounts, recipients, polling budget, video config, provider circuit breakers & metrics, pending hydration/retry/DLQ/backfill counts |
 | `GET /logs?type=errors\|runs&account=&code=&limit=20` | Header | Query structured poll runs or error history |
 | `GET /export` *(optional `?full=1`)* | Header | Download D1 state backup JSON (`version: 2`) |
 | `POST /run?backfill=0&dry_run=0` | Header | Trigger a poll manually (`GET /run` returns `405`) |

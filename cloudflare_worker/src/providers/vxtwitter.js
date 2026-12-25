@@ -63,7 +63,24 @@ export function parseVxTwitterStatus(
   });
 }
 
-export async function fetchVxTwitterStatus(
+function isPlainObject(v) {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
+function isEndpointMissing404Message(message) {
+  const msg = String(message || '').trim().toLowerCase();
+  if (!msg) return true;
+  return (
+    msg.includes('cannot get') ||
+    msg.includes('route not found') ||
+    msg.includes('endpoint not found') ||
+    msg.includes('no route') ||
+    msg.includes('<html') ||
+    msg.includes('<!doctype')
+  );
+}
+
+export async function fetchVxTwitterStatusDetailed(
   username,
   tweetId,
   {
@@ -82,7 +99,26 @@ export async function fetchVxTwitterStatus(
     { headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' } },
     { timeoutMs, fetchImpl }
   );
-  if (res.status === 404) return null;
+  if (res.status === 404) {
+    let parsed = null;
+    try {
+      const rawText = await res.text();
+      if (rawText && rawText.trim()) {
+        const candidate = JSON.parse(rawText);
+        if (isPlainObject(candidate)) parsed = candidate;
+      }
+    } catch {
+      parsed = null;
+    }
+    const errMsg = typeof parsed?.error === 'string' ? parsed.error.trim() : '';
+    if (parsed && errMsg && !isEndpointMissing404Message(errMsg)) {
+      return { status: 'not_found', tweet: null, provider: 'vxtwitter' };
+    }
+    const err = new Error(errMsg || `VxTwitter upstream endpoint HTTP 404 on ${url}`);
+    err.status = 404;
+    err.errorCode = ErrorCodes.UPSTREAM_404_ENDPOINT;
+    throw err;
+  }
   if (res.status >= 500) {
     const err = new Error(`VxTwitter HTTP ${res.status}`);
     err.status = res.status;
@@ -101,7 +137,44 @@ export async function fetchVxTwitterStatus(
     err.errorCode = `VX_${res.status}`;
     throw err;
   }
-  const data = await res.json();
-  if (data?.error) return null;
-  return parseVxTwitterStatus(data, username || data?.user_screen_name || 'i', allowedTypes);
+  let data;
+  try {
+    data = await res.json();
+  } catch (jsonErr) {
+    const err = new Error(`Invalid JSON from VxTwitter: ${jsonErr.message}`);
+    err.status = 200;
+    err.errorCode = ErrorCodes.VX_BAD_JSON;
+    throw err;
+  }
+  if (!isPlainObject(data)) {
+    const err = new Error('Unexpected non-object JSON payload from VxTwitter');
+    err.status = 200;
+    err.errorCode = ErrorCodes.VX_BAD_JSON;
+    throw err;
+  }
+  if (data.error) {
+    const errMsg = typeof data.error === 'string' ? data.error.trim() : String(data.error);
+    if (isEndpointMissing404Message(errMsg)) {
+      const err = new Error(`VxTwitter route error: ${errMsg}`);
+      err.status = 404;
+      err.errorCode = ErrorCodes.UPSTREAM_404_ENDPOINT;
+      throw err;
+    }
+    return { status: 'not_found', tweet: null, provider: 'vxtwitter' };
+  }
+  const rawId = String(data.tweetID || data.id || '').trim();
+  if (!rawId) {
+    const err = new Error('Malformed VxTwitter JSON: missing tweetID');
+    err.status = 200;
+    err.errorCode = ErrorCodes.VX_BAD_JSON;
+    throw err;
+  }
+  const parsed = parseVxTwitterStatus(data, username || data?.user_screen_name || 'i', allowedTypes);
+  if (!parsed) return { status: 'no_media', tweet: null, provider: 'vxtwitter' };
+  return { status: 'ok', tweet: parsed, provider: 'vxtwitter' };
+}
+
+export async function fetchVxTwitterStatus(username, tweetId, options = {}) {
+  const res = await fetchVxTwitterStatusDetailed(username, tweetId, options);
+  return res.tweet || null;
 }

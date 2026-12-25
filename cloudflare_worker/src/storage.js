@@ -153,6 +153,35 @@ export const SCHEMA_STATEMENTS = [
     alert_key TEXT PRIMARY KEY,
     last_sent_at TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS pending_tweets (
+    tweet_id TEXT PRIMARY KEY,
+    account_key TEXT NOT NULL,
+    username TEXT NOT NULL,
+    source_provider TEXT NOT NULL,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    next_retry_at TEXT,
+    claimed_by TEXT,
+    claimed_until TEXT,
+    last_error_code TEXT,
+    last_error TEXT,
+    discovered_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_pending_next_retry
+    ON pending_tweets (next_retry_at)`,
+  `CREATE TABLE IF NOT EXISTS provider_metrics (
+    provider_name TEXT PRIMARY KEY,
+    total_requests INTEGER NOT NULL DEFAULT 0,
+    success_count INTEGER NOT NULL DEFAULT 0,
+    failure_count INTEGER NOT NULL DEFAULT 0,
+    empty_200_count INTEGER NOT NULL DEFAULT 0,
+    bad_schema_count INTEGER NOT NULL DEFAULT 0,
+    total_latency_ms INTEGER NOT NULL DEFAULT 0,
+    last_success_at TEXT,
+    last_failure_at TEXT,
+    last_error_code TEXT,
+    updated_at TEXT NOT NULL
+  )`,
 ];
 
 function nowIso() {
@@ -409,6 +438,9 @@ async function ensureAdditiveColumns(db) {
     .run();
   await db
     .prepare('CREATE INDEX IF NOT EXISTS idx_ads_day ON account_daily_stats (day_utc DESC)')
+    .run();
+  await db
+    .prepare('CREATE INDEX IF NOT EXISTS idx_pending_next_retry ON pending_tweets (next_retry_at)')
     .run();
 }
 
@@ -719,7 +751,7 @@ export async function hasPendingCronWork(db) {
     return { idle: false, reason: 'not_seeded' };
   }
   const nowStr = nowIso();
-  const [dueAccount, dueRetry, activeBackfill] = await Promise.all([
+  const [dueAccount, dueRetry, duePending, activeBackfill] = await Promise.all([
     db
       .prepare(
         `SELECT 1 AS hit FROM accounts
@@ -741,17 +773,30 @@ export async function hasPendingCronWork(db) {
       .first(),
     db
       .prepare(
+        `SELECT 1 AS hit FROM pending_tweets p
+         JOIN accounts a ON a.account_key = p.account_key
+         WHERE a.is_monitored = 1
+           AND a.status != 'paused'
+           AND (p.next_retry_at IS NULL OR p.next_retry_at <= ?)
+           AND (p.claimed_until IS NULL OR p.claimed_until <= ?)
+         LIMIT 1`
+      )
+      .bind(nowStr, nowStr)
+      .first(),
+    db
+      .prepare(
         `SELECT 1 AS hit FROM backfill_jobs
          WHERE status IN ('queued', 'running')
          LIMIT 1`
       )
       .first(),
   ]);
-  if (dueAccount || dueRetry || activeBackfill) {
+  if (dueAccount || dueRetry || duePending || activeBackfill) {
     return {
       idle: false,
       dueAccount: Boolean(dueAccount),
       dueRetry: Boolean(dueRetry),
+      duePending: Boolean(duePending),
       activeBackfill: Boolean(activeBackfill),
     };
   }
@@ -2002,6 +2047,14 @@ export async function isMediaSeen(db, tweetId, mediaId, chatId = null) {
   return (await getMediaStatus(db, tweetId, mediaId, chatId)) !== null;
 }
 
+export async function isTweetSeen(db, tweetId) {
+  const row = await db
+    .prepare('SELECT 1 AS hit FROM sent_media WHERE tweet_id = ? LIMIT 1')
+    .bind(String(tweetId))
+    .first();
+  return Boolean(row);
+}
+
 export async function isMediaDelivered(db, tweetId, mediaId, chatId = null) {
   const status = await getMediaStatus(db, tweetId, mediaId, chatId);
   return status === 'sent' || status === 'link';
@@ -2241,20 +2294,305 @@ export async function requeueDeadLetter(db, tweetIdOrAll) {
 
   const stmts = [];
   for (const r of rows) {
-    stmts.push(
-      db
-        .prepare(
-          `INSERT INTO retry_queue (tweet_id, account_key, payload_json, retry_count, next_retry_at, last_error_code, last_error, updated_at)
-           VALUES (?, ?, ?, 0, ?, ?, ?, ?)
-           ON CONFLICT(tweet_id) DO UPDATE SET
-             retry_count = 0, next_retry_at = excluded.next_retry_at, updated_at = excluded.updated_at`
-        )
-        .bind(r.tweet_id, r.account_key, r.payload_json, ts, r.last_error_code, r.last_error, ts)
-    );
+    let parsedPayload = null;
+    try {
+      parsedPayload = JSON.parse(r.payload_json || '{}');
+    } catch {
+      parsedPayload = null;
+    }
+
+    if (parsedPayload?.needsHydration === true) {
+      const accKey = normUser(parsedPayload.accountKey || r.account_key);
+      const username = cleanUsername(parsedPayload.username || parsedPayload.accountKey || r.account_key);
+      const sourceProvider = String(parsedPayload.sourceProvider || 'rss');
+      const discoveredAt = String(parsedPayload.discoveredAt || r.failed_at || ts);
+      stmts.push(
+        db
+          .prepare(
+            `INSERT INTO pending_tweets (
+              tweet_id, account_key, username, source_provider,
+              retry_count, next_retry_at, claimed_by, claimed_until,
+              last_error_code, last_error, discovered_at, updated_at
+            ) VALUES (?, ?, ?, ?, 0, ?, NULL, NULL, ?, ?, ?, ?)
+            ON CONFLICT(tweet_id) DO UPDATE SET
+              account_key = excluded.account_key,
+              username = excluded.username,
+              source_provider = excluded.source_provider,
+              retry_count = 0,
+              next_retry_at = excluded.next_retry_at,
+              claimed_by = NULL,
+              claimed_until = NULL,
+              last_error_code = excluded.last_error_code,
+              last_error = excluded.last_error,
+              discovered_at = COALESCE(pending_tweets.discovered_at, excluded.discovered_at),
+              updated_at = excluded.updated_at`
+          )
+          .bind(
+            r.tweet_id,
+            accKey,
+            username,
+            sourceProvider,
+            ts,
+            r.last_error_code || null,
+            r.last_error || null,
+            discoveredAt,
+            ts
+          )
+      );
+    } else {
+      stmts.push(
+        db
+          .prepare(
+            `INSERT INTO retry_queue (tweet_id, account_key, payload_json, retry_count, next_retry_at, last_error_code, last_error, updated_at)
+             VALUES (?, ?, ?, 0, ?, ?, ?, ?)
+             ON CONFLICT(tweet_id) DO UPDATE SET
+               retry_count = 0, next_retry_at = excluded.next_retry_at, updated_at = excluded.updated_at`
+          )
+          .bind(r.tweet_id, r.account_key, r.payload_json, ts, r.last_error_code, r.last_error, ts)
+      );
+    }
     stmts.push(db.prepare('DELETE FROM dead_letter WHERE tweet_id = ?').bind(r.tweet_id));
   }
   await runBatchChunked(db, stmts);
   return rows.length;
+}
+
+// --- Pending Hydration Queue & Per-Provider Metrics (v1.1.0) ---
+
+export async function enqueuePendingTweets(db, items = []) {
+  if (!Array.isArray(items) || !items.length) return 0;
+  const ts = nowIso();
+  const stmts = [];
+  for (const item of items) {
+    const tid = String(item?.tweetId || '').trim();
+    if (!tid) continue;
+    const accKey = normUser(item.accountKey || item.username);
+    const username = cleanUsername(item.username || accKey);
+    const sourceProvider = String(item.sourceProvider || 'rss');
+    const errCode = item.errorCode ? String(item.errorCode) : null;
+    const errMsg = item.error ? String(item.error).slice(0, 400) : null;
+    const discoveredAt = String(item.discoveredAt || ts);
+    stmts.push(
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO pending_tweets (
+            tweet_id, account_key, username, source_provider,
+            retry_count, next_retry_at, claimed_by, claimed_until,
+            last_error_code, last_error, discovered_at, updated_at
+          ) VALUES (?, ?, ?, ?, 0, ?, NULL, NULL, ?, ?, ?, ?)`
+        )
+        .bind(tid, accKey, username, sourceProvider, ts, errCode, errMsg, discoveredAt, ts)
+    );
+  }
+  if (stmts.length) {
+    await runBatchChunked(db, stmts);
+  }
+  return stmts.length;
+}
+
+export async function getDuePendingTweets(db, limit = 3) {
+  const nowStr = nowIso();
+  const res = await db
+    .prepare(
+      `SELECT p.*
+       FROM pending_tweets p
+       JOIN accounts a ON a.account_key = p.account_key
+       WHERE a.is_monitored = 1
+         AND a.status != 'paused'
+         AND (p.next_retry_at IS NULL OR p.next_retry_at <= ?)
+         AND (p.claimed_until IS NULL OR p.claimed_until <= ?)
+       ORDER BY COALESCE(p.next_retry_at, '') ASC, p.discovered_at ASC
+       LIMIT ?`
+    )
+    .bind(nowStr, nowStr, Math.max(1, Number(limit) || 3))
+    .all();
+  return (res?.results || []).map((r) => ({
+    tweetId: String(r.tweet_id),
+    accountKey: normUser(r.account_key),
+    username: r.username,
+    sourceProvider: r.source_provider,
+    retryCount: Number(r.retry_count) || 0,
+    nextRetryAt: r.next_retry_at || null,
+    claimedBy: r.claimed_by || null,
+    claimedUntil: r.claimed_until || null,
+    lastErrorCode: r.last_error_code || null,
+    lastError: r.last_error || null,
+    discoveredAt: r.discovered_at,
+    updatedAt: r.updated_at,
+  }));
+}
+
+export async function claimPendingTweet(db, tweetId, claimOwner, leaseSeconds = 90) {
+  const now = new Date();
+  const nowStr = now.toISOString();
+  const expiresStr = new Date(now.getTime() + Math.max(10, Number(leaseSeconds) || 90) * 1000).toISOString();
+  const result = await db
+    .prepare(
+      `UPDATE pending_tweets
+       SET claimed_by = ?, claimed_until = ?, updated_at = ?
+       WHERE tweet_id = ?
+         AND (claimed_until IS NULL OR claimed_until <= ?)`
+    )
+    .bind(String(claimOwner), expiresStr, nowStr, String(tweetId), nowStr)
+    .run();
+  return Number(result?.meta?.changes || 0) === 1;
+}
+
+export async function releasePendingTweetClaim(db, tweetId, claimOwner = null) {
+  const tid = String(tweetId);
+  if (claimOwner) {
+    await db
+      .prepare(
+        `UPDATE pending_tweets
+         SET claimed_by = NULL, claimed_until = NULL, updated_at = ?
+         WHERE tweet_id = ? AND claimed_by = ?`
+      )
+      .bind(nowIso(), tid, String(claimOwner))
+      .run();
+    return;
+  }
+  await db
+    .prepare(
+      `UPDATE pending_tweets
+       SET claimed_by = NULL, claimed_until = NULL, updated_at = ?
+       WHERE tweet_id = ?`
+    )
+    .bind(nowIso(), tid)
+    .run();
+}
+
+export async function deletePendingTweet(db, tweetId) {
+  await db.prepare('DELETE FROM pending_tweets WHERE tweet_id = ?').bind(String(tweetId)).run();
+}
+
+export async function getPendingTweetsCount(db) {
+  const row = await db.prepare('SELECT COUNT(*) AS cnt FROM pending_tweets').first();
+  return Number(row?.cnt || 0);
+}
+
+export async function recordPendingTweetFailure(
+  db,
+  item,
+  { errorCode = 'PROVIDER_ALL_FAILED', error = '', maxRetries = 5 } = {}
+) {
+  const tid = String(item.tweetId);
+  const existing = await db.prepare('SELECT * FROM pending_tweets WHERE tweet_id = ?').bind(tid).first();
+  if (!existing) {
+    return { movedToDlq: false, retryCount: 0, nextRetryAt: null, missing: true };
+  }
+  const retryCount = (Number(existing.retry_count) || 0) + 1;
+  const safeErr = String(error || '').slice(0, 400);
+  const ts = nowIso();
+
+  if (retryCount >= maxRetries) {
+    const dlqPayload = {
+      needsHydration: true,
+      tweetId: tid,
+      accountKey: normUser(existing.account_key),
+      username: cleanUsername(existing.username || existing.account_key),
+      sourceProvider: String(existing.source_provider || 'rss'),
+      discoveredAt: String(existing.discovered_at || ts),
+    };
+    await db.batch([
+      db.prepare('DELETE FROM pending_tweets WHERE tweet_id = ?').bind(tid),
+      db
+        .prepare(
+          `INSERT INTO dead_letter (tweet_id, account_key, payload_json, retry_count, last_error_code, last_error, failed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(tweet_id) DO UPDATE SET
+             payload_json = excluded.payload_json,
+             retry_count = excluded.retry_count,
+             last_error_code = excluded.last_error_code,
+             last_error = excluded.last_error,
+             failed_at = excluded.failed_at`
+        )
+        .bind(
+          tid,
+          dlqPayload.accountKey,
+          JSON.stringify(dlqPayload),
+          retryCount,
+          String(errorCode),
+          safeErr,
+          ts
+        ),
+    ]);
+    return { movedToDlq: true, retryCount, nextRetryAt: null, dlqPayload };
+  }
+
+  const delayMs = RETRY_BACKOFF_MINUTES[Math.min(RETRY_BACKOFF_MINUTES.length - 1, retryCount - 1)] * 60 * 1000;
+  const nextRetryAt = new Date(Date.now() + delayMs).toISOString();
+  await db
+    .prepare(
+      `UPDATE pending_tweets
+       SET retry_count = ?, next_retry_at = ?, claimed_by = NULL, claimed_until = NULL,
+           last_error_code = ?, last_error = ?, updated_at = ?
+       WHERE tweet_id = ?`
+    )
+    .bind(retryCount, nextRetryAt, String(errorCode), safeErr, ts, tid)
+    .run();
+  return { movedToDlq: false, retryCount, nextRetryAt };
+}
+
+export async function recordProviderMetric(
+  db,
+  providerName,
+  { ok = true, empty200 = false, badSchema = false, latencyMs = 0, errorCode = null } = {}
+) {
+  const name = String(providerName || '').trim().toLowerCase();
+  if (!name) return;
+  const ts = nowIso();
+  const safeLatency = Math.max(0, Math.round(Number(latencyMs) || 0));
+  const okInc = ok ? 1 : 0;
+  const failInc = ok ? 0 : 1;
+  const emptyInc = empty200 ? 1 : 0;
+  const badSchemaInc = badSchema ? 1 : 0;
+  const lastOk = ok ? ts : null;
+  const lastFail = ok ? null : ts;
+  const safeErrCode = errorCode ? String(errorCode).slice(0, 64) : null;
+
+  await db
+    .prepare(
+      `INSERT INTO provider_metrics (
+        provider_name, total_requests, success_count, failure_count,
+        empty_200_count, bad_schema_count, total_latency_ms,
+        last_success_at, last_failure_at, last_error_code, updated_at
+      ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(provider_name) DO UPDATE SET
+        total_requests = provider_metrics.total_requests + 1,
+        success_count = provider_metrics.success_count + excluded.success_count,
+        failure_count = provider_metrics.failure_count + excluded.failure_count,
+        empty_200_count = provider_metrics.empty_200_count + excluded.empty_200_count,
+        bad_schema_count = provider_metrics.bad_schema_count + excluded.bad_schema_count,
+        total_latency_ms = provider_metrics.total_latency_ms + excluded.total_latency_ms,
+        last_success_at = COALESCE(excluded.last_success_at, provider_metrics.last_success_at),
+        last_failure_at = COALESCE(excluded.last_failure_at, provider_metrics.last_failure_at),
+        last_error_code = CASE WHEN excluded.failure_count = 1 THEN excluded.last_error_code ELSE provider_metrics.last_error_code END,
+        updated_at = excluded.updated_at`
+    )
+    .bind(name, okInc, failInc, emptyInc, badSchemaInc, safeLatency, lastOk, lastFail, safeErrCode, ts)
+    .run();
+}
+
+export async function getAllProviderMetrics(db) {
+  const res = await db.prepare('SELECT * FROM provider_metrics').all();
+  const out = {};
+  for (const r of res?.results || []) {
+    const total = Number(r.total_requests) || 0;
+    const totalLat = Number(r.total_latency_ms) || 0;
+    out[String(r.provider_name)] = {
+      totalRequests: total,
+      successCount: Number(r.success_count) || 0,
+      failureCount: Number(r.failure_count) || 0,
+      empty200Count: Number(r.empty_200_count) || 0,
+      badSchemaCount: Number(r.bad_schema_count) || 0,
+      totalLatencyMs: totalLat,
+      avgLatencyMs: total > 0 ? Math.round(totalLat / total) : 0,
+      lastSuccessAt: r.last_success_at || null,
+      lastFailureAt: r.last_failure_at || null,
+      lastErrorCode: r.last_error_code || null,
+    };
+  }
+  return out;
 }
 
 // --- Circuit Breaker (per-provider + backward-compatible alias stored in settings) ---
@@ -2518,6 +2856,7 @@ export async function pruneSentMedia(db, maxEntries = MAX_SENT_ENTRIES) {
          SELECT rowid FROM sent_media
          WHERE tweet_id NOT IN (SELECT tweet_id FROM retry_queue)
            AND tweet_id NOT IN (SELECT tweet_id FROM dead_letter)
+           AND tweet_id NOT IN (SELECT tweet_id FROM pending_tweets)
          ORDER BY created_at ASC
          LIMIT ?
        )`
@@ -2563,7 +2902,7 @@ export async function releasePollLock(db, lockName = 'poll', runId = 'manual') {
 
 export async function exportBackup(db, env, { full = false } = {}) {
   const sentLimit = full ? MAX_SENT_ENTRIES : EXPORT_DEFAULT_SENT_ENTRIES;
-  const [settingsRes, accountsRes, chatsRes, sentRes, retryRes, dlqRes, jobsRes] = await Promise.all([
+  const [settingsRes, accountsRes, chatsRes, sentRes, retryRes, dlqRes, jobsRes, pendingRes] = await Promise.all([
     db.prepare('SELECT key, value, updated_at FROM settings ORDER BY key ASC').all(),
     db.prepare('SELECT * FROM accounts ORDER BY account_key ASC').all(),
     db.prepare('SELECT * FROM recipient_chats ORDER BY chat_id ASC').all(),
@@ -2571,6 +2910,7 @@ export async function exportBackup(db, env, { full = false } = {}) {
     db.prepare('SELECT * FROM retry_queue ORDER BY updated_at ASC').all(),
     db.prepare('SELECT * FROM dead_letter ORDER BY failed_at DESC').all(),
     db.prepare('SELECT * FROM backfill_jobs ORDER BY updated_at DESC').all(),
+    db.prepare('SELECT * FROM pending_tweets ORDER BY discovered_at ASC').all(),
   ]);
 
   return {
@@ -2583,6 +2923,7 @@ export async function exportBackup(db, env, { full = false } = {}) {
     retryQueue: retryRes?.results || [],
     deadLetter: dlqRes?.results || [],
     backfillJobs: jobsRes?.results || [],
+    pendingTweets: pendingRes?.results || [],
     meta: {
       effectiveAccounts: await getEffectiveAccounts(db, env),
       effectiveRecipients: await getEffectiveRecipients(db, env),
@@ -2615,6 +2956,7 @@ export async function restoreBackup(db, payload, { dryRun = false } = {}) {
     retryQueue: Array.isArray(payload.retryQueue) ? payload.retryQueue.length : 0,
     deadLetter: Array.isArray(payload.deadLetter) ? payload.deadLetter.length : 0,
     backfillJobs: Array.isArray(payload.backfillJobs) ? payload.backfillJobs.length : 0,
+    pendingTweets: Array.isArray(payload.pendingTweets) ? payload.pendingTweets.length : 0,
   };
 
   if (dryRun) {
@@ -2630,6 +2972,7 @@ export async function restoreBackup(db, payload, { dryRun = false } = {}) {
     db.prepare('DELETE FROM retry_queue'),
     db.prepare('DELETE FROM dead_letter'),
     db.prepare('DELETE FROM backfill_jobs'),
+    db.prepare('DELETE FROM pending_tweets'),
   ];
 
   for (const row of payload.settings) {
@@ -2784,6 +3127,32 @@ export async function restoreBackup(db, payload, { dryRun = false } = {}) {
           String(row.status || 'queued'),
           row.last_error || null,
           row.created_at || ts,
+          row.updated_at || ts
+        )
+    );
+  }
+
+  for (const row of payload.pendingTweets || []) {
+    if (!row?.tweet_id) continue;
+    stmts.push(
+      db
+        .prepare(
+          `INSERT OR REPLACE INTO pending_tweets (
+            tweet_id, account_key, username, source_provider,
+            retry_count, next_retry_at, claimed_by, claimed_until,
+            last_error_code, last_error, discovered_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)`
+        )
+        .bind(
+          String(row.tweet_id),
+          normUser(row.account_key || row.username || ''),
+          cleanUsername(row.username || row.account_key || ''),
+          String(row.source_provider || 'rss'),
+          Number(row.retry_count) || 0,
+          row.next_retry_at || null,
+          row.last_error_code || null,
+          row.last_error || null,
+          row.discovered_at || ts,
           row.updated_at || ts
         )
     );

@@ -126,7 +126,11 @@ export function parseSyndicationTweet(
   });
 }
 
-export async function fetchSyndicationStatus(
+function isPlainObject(v) {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
+export async function fetchSyndicationStatusDetailed(
   tweetId,
   {
     username = '',
@@ -143,7 +147,30 @@ export async function fetchSyndicationStatus(
     { headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' } },
     { timeoutMs, fetchImpl }
   );
-  if (res.status === 404) return null;
+  if (res.status === 404) {
+    let parsed = null;
+    try {
+      const rawText = await res.text();
+      if (rawText && rawText.trim()) {
+        const candidate = JSON.parse(rawText);
+        if (isPlainObject(candidate)) parsed = candidate;
+      }
+    } catch {
+      parsed = null;
+    }
+    if (
+      parsed &&
+      (parsed.__typename === 'TweetTombstone' ||
+        parsed.tombstone ||
+        (typeof parsed.error === 'string' && parsed.error.trim()))
+    ) {
+      return { status: 'not_found', tweet: null, provider: 'syndication_tweet' };
+    }
+    const err = new Error(`Syndication tweet endpoint HTTP 404 on ${url}`);
+    err.status = 404;
+    err.errorCode = ErrorCodes.UPSTREAM_404_ENDPOINT;
+    throw err;
+  }
   if (res.status === 429) {
     const err = new Error('Syndication tweet HTTP 429');
     err.status = 429;
@@ -162,12 +189,42 @@ export async function fetchSyndicationStatus(
     err.errorCode = res.status >= 500 ? ErrorCodes.FX_5XX : `SYND_${res.status}`;
     throw err;
   }
-  const data = await res.json();
-  if (!data || data.__typename === 'TweetTombstone') return null;
-  return parseSyndicationTweet(data, username || data?.user?.screen_name || 'i', allowedTypes, {
+  let data;
+  try {
+    data = await res.json();
+  } catch (jsonErr) {
+    const err = new Error(`Invalid JSON from Syndication tweet: ${jsonErr.message}`);
+    err.status = 200;
+    err.errorCode = ErrorCodes.SYND_BAD_JSON;
+    throw err;
+  }
+  if (!isPlainObject(data)) {
+    const err = new Error('Unexpected non-object JSON from Syndication tweet');
+    err.status = 200;
+    err.errorCode = ErrorCodes.SYND_BAD_JSON;
+    throw err;
+  }
+  if (data.__typename === 'TweetTombstone' || data.tombstone) {
+    return { status: 'not_found', tweet: null, provider: 'syndication_tweet' };
+  }
+  const rawId = String(data.id_str || data.id || '').trim();
+  if (!rawId) {
+    const err = new Error('Malformed Syndication tweet JSON: missing id_str');
+    err.status = 200;
+    err.errorCode = ErrorCodes.SYND_BAD_JSON;
+    throw err;
+  }
+  const parsed = parseSyndicationTweet(data, username || data?.user?.screen_name || 'i', allowedTypes, {
     includeQuoteMedia,
     provider: 'syndication_tweet',
   });
+  if (!parsed) return { status: 'no_media', tweet: null, provider: 'syndication_tweet' };
+  return { status: 'ok', tweet: parsed, provider: 'syndication_tweet' };
+}
+
+export async function fetchSyndicationStatus(tweetId, options = {}) {
+  const res = await fetchSyndicationStatusDetailed(tweetId, options);
+  return res.tweet || null;
 }
 
 export function parseSyndicationTimelineHtml(
@@ -177,15 +234,17 @@ export function parseSyndicationTimelineHtml(
   { includeQuoteMedia = false } = {}
 ) {
   const match = /<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/i.exec(String(html || ''));
-  if (!match) return { hasEntries: false, entriesCount: 0, tweets: [] };
+  if (!match) return { validSchema: false, reason: 'missing_next_data', hasEntries: false, entriesCount: 0, tweets: [] };
   let nextData;
   try {
     nextData = JSON.parse(match[1]);
   } catch {
-    return { hasEntries: false, entriesCount: 0, tweets: [] };
+    return { validSchema: false, reason: 'bad_json', hasEntries: false, entriesCount: 0, tweets: [] };
   }
   const entries = nextData?.props?.pageProps?.timeline?.entries;
-  if (!Array.isArray(entries)) return { hasEntries: false, entriesCount: 0, tweets: [] };
+  if (!Array.isArray(entries)) {
+    return { validSchema: false, reason: 'bad_entries', hasEntries: false, entriesCount: 0, tweets: [] };
+  }
 
   const seen = new Set();
   const tweets = [];
@@ -202,7 +261,7 @@ export function parseSyndicationTimelineHtml(
     }
   }
   tweets.sort((a, b) => (tweetIdBigInt(b.tweetId) > tweetIdBigInt(a.tweetId) ? 1 : -1));
-  return { hasEntries: entries.length > 0, entriesCount: entries.length, tweets };
+  return { validSchema: true, reason: 'ok', hasEntries: entries.length > 0, entriesCount: entries.length, tweets };
 }
 
 export function extractSyndicationTimelineTweets(
@@ -249,6 +308,12 @@ export async function fetchSyndicationTimeline(
   }
   const html = await res.text();
   const parsed = parseSyndicationTimelineHtml(html, username, allowedTypes, { includeQuoteMedia });
+  if (!parsed.validSchema) {
+    const err = new Error(`Syndication timeline bot-wall/bad schema (${parsed.reason}) for @${username}`);
+    err.status = 200;
+    err.errorCode = ErrorCodes.SYND_BOT_WALL;
+    throw err;
+  }
   if (!parsed.hasEntries) {
     const err = new Error(`Syndication timeline returned empty entries for @${username}`);
     err.status = 200;

@@ -3,6 +3,7 @@ import { isNewerId, tweetIdBigInt, videoCandidates } from './fx.js';
 import { createLogger, sendAdminAlert } from './logger.js';
 import {
   areAllTimelineProvidersOpen,
+  fetchSingleTweetDetailed,
   fetchSingleTweetWithFallback,
   fetchTimelineWithFallback,
   getAllProviderStates,
@@ -24,14 +25,18 @@ import {
 } from './security.js';
 import {
   acquirePollLock,
+  claimPendingTweet,
   createOrUpdateBackfillJob,
+  deletePendingTweet,
   deleteRetryItem,
   disableRecipientChat,
+  enqueuePendingTweets,
   exportBackup,
   getAccountTweets7d,
   getActiveBackfillJobs,
   getCircuitState,
   getDeadLetterCount,
+  getDuePendingTweets,
   getDueRetryItems,
   getEffectiveAccounts,
   getEffectiveLanguage,
@@ -43,6 +48,7 @@ import {
   getGlobalPollIntervalSec,
   getLastTweetId,
   getPendingMediaByChat,
+  getPendingTweetsCount,
   getPollRunStats,
   getPollableAccounts,
   getRecipientsForAccount,
@@ -51,7 +57,7 @@ import {
   hasAccount,
   hasPendingCronWork,
   initStorage,
-  isMediaSeen,
+  isTweetSeen,
   listAccountsMap,
   listMonitoredAccountsForPolling,
   listRecipientChats,
@@ -62,7 +68,9 @@ import {
   recordAccountDailyStat,
   recordAccountFailure,
   recordAccountSuccess,
+  recordPendingTweetFailure,
   recordPollRun,
+  releasePendingTweetClaim,
   releasePollLock,
   resolveAccountRow,
   restoreBackup,
@@ -235,11 +243,14 @@ export async function processRetryQueue(
     videoConfig = null,
     runContext = null,
     workerPublicUrl = '',
+    maxItems = 5,
+    maxSubrequests = 0,
   } = {}
 ) {
-  const due = await getDueRetryItems(db, 5);
+  const due = await getDueRetryItems(db, Math.max(1, Number(maxItems) || 5));
   if (!due.length) return { processed: 0, succeeded: 0, failed: 0, rateLimited: false, authError: false, deferred: false };
 
+  const startUsed = budget ? budget.used : 0;
   const sendAsDocument = await getEffectiveSendAsDocument(db, env);
   const language = await getEffectiveLanguage(db, env);
   const effVideoConfig = videoConfig || (await getEffectiveVideoConfig(db, env));
@@ -261,6 +272,7 @@ export async function processRetryQueue(
 
   for (const item of due) {
     if (budget && !budget.canSpend(2)) break;
+    if (budget && maxSubrequests > 0 && budget.used - startUsed >= maxSubrequests) break;
     const tweet = item.payload;
     if (!tweet?.tweetId || !Array.isArray(tweet.media)) {
       await deleteRetryItem(db, item.tweetId);
@@ -356,6 +368,241 @@ export async function processRetryQueue(
   }
 
   return { processed, succeeded, failed, rateLimited, authError, deferred };
+}
+
+export async function processPendingHydrations(
+  db,
+  env,
+  {
+    fetchImpl = fetch,
+    budget = null,
+    logger = null,
+    sendDelayMs = undefined,
+    lastSendRef = { at: 0 },
+    videoConfig = null,
+    runContext = null,
+    workerPublicUrl = '',
+    maxItems = 3,
+    maxSubrequests = 0,
+    claimOwner = null,
+    leaseSeconds = 90,
+  } = {}
+) {
+  const due = await getDuePendingTweets(db, Math.max(1, Number(maxItems) || 3));
+  if (!due.length) {
+    return { processed: 0, hydrated: 0, delivered: 0, dropped: 0, failed: 0, rateLimited: false, authError: false, deferred: false };
+  }
+
+  const owner = claimOwner || `pending_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const startUsed = budget ? budget.used : 0;
+  const maxRetries = Math.max(1, Number(env?.MAX_PENDING_RETRIES) || 5);
+  const sendAsDocument = await getEffectiveSendAsDocument(db, env);
+  const language = await getEffectiveLanguage(db, env);
+  const effVideoConfig = videoConfig || (await getEffectiveVideoConfig(db, env));
+  const effPublicUrl = workerPublicUrl || (await getEffectiveWorkerPublicUrl(db, env));
+  const effRunContext = runContext || {
+    largeVideoUploads: 0,
+    maxLargeVideoUploads: effVideoConfig.maxLargeUploadsPerRun,
+  };
+  const includeAltText = parseBoolEnv(env.INCLUDE_ALT_TEXT, false);
+  const wrappedFetch = budget ? budget.wrapFetch(fetchImpl) : fetchImpl;
+
+  let processed = 0;
+  let hydrated = 0;
+  let delivered = 0;
+  let dropped = 0;
+  let failed = 0;
+  let rateLimited = false;
+  let authError = false;
+  let deferred = false;
+
+  for (const item of due) {
+    if (budget && !budget.canSpend(3)) break;
+    if (budget && maxSubrequests > 0 && budget.used - startUsed >= maxSubrequests) break;
+
+    const claimed = await claimPendingTweet(db, item.tweetId, owner, leaseSeconds);
+    if (!claimed) continue;
+
+    let shouldReleaseClaim = true;
+    try {
+      const accountRow = await resolveAccountRow(db, item.accountKey || item.username);
+      if (!accountRow || !accountRow.isMonitored) {
+        await deletePendingTweet(db, item.tweetId);
+        shouldReleaseClaim = false;
+        dropped++;
+        continue;
+      }
+      if (accountRow.status === 'paused') {
+        continue;
+      }
+
+      const recipients = await getRecipientsForAccount(db, env, accountRow.accountKey);
+      if (!recipients.length) {
+        continue;
+      }
+
+      const allowedTypes = parseMediaTypes(accountRow.mediaTypesOverride || env.MEDIA_TYPES);
+      const includeReposts =
+        accountRow.includeReposts !== null && accountRow.includeReposts !== undefined
+          ? accountRow.includeReposts
+          : parseBoolEnv(env.INCLUDE_REPOSTS, false);
+      const includeQuotes =
+        accountRow.includeQuotes !== null && accountRow.includeQuotes !== undefined
+          ? accountRow.includeQuotes
+          : parseBoolEnv(env.INCLUDE_QUOTE_MEDIA, false);
+      const sensitiveMode = await getEffectiveSensitiveMode(db, env, accountRow);
+
+      processed++;
+      const hydrateRes = await fetchSingleTweetDetailed(accountRow.username || item.username, item.tweetId, db, env, {
+        allowedTypes,
+        includeQuoteMedia: includeQuotes,
+        fetchImpl: wrappedFetch,
+      });
+
+      if (hydrateRes.status === 'no_media' || hydrateRes.status === 'not_found') {
+        await deletePendingTweet(db, item.tweetId);
+        shouldReleaseClaim = false;
+        dropped++;
+        continue;
+      }
+
+      if (hydrateRes.status !== 'ok' || !hydrateRes.tweet) {
+        failed++;
+        const failState = await recordPendingTweetFailure(db, item, {
+          errorCode: hydrateRes.errorCode || ErrorCodes.PROVIDER_ALL_FAILED,
+          error: hydrateRes.error || 'Pending hydration failed',
+          maxRetries,
+        });
+        shouldReleaseClaim = false;
+        if (failState.movedToDlq) {
+          await sendAdminAlert(db, env, {
+            alertKey: `dlq:${item.tweetId}`,
+            title: `Pending tweet moved to DLQ (@${accountRow.username})`,
+            detail: `Tweet ${item.tweetId} failed hydration ${failState.retryCount} times.\nLast error: ${hydrateRes.errorCode || 'ERR'} — ${hydrateRes.error || ''}\nUse /retry ${item.tweetId} to re-queue hydration.`,
+            fetchImpl,
+          });
+        }
+        continue;
+      }
+
+      hydrated++;
+      const tweet = filterTweetForAccount(hydrateRes.tweet, accountRow, allowedTypes, includeReposts, includeQuotes);
+      if (!tweet) {
+        await deletePendingTweet(db, item.tweetId);
+        shouldReleaseClaim = false;
+        dropped++;
+        continue;
+      }
+
+      const pendingByChat = await getPendingMediaByChat(db, tweet, recipients, { mode: 'poll' });
+      if (!Object.keys(pendingByChat).length) {
+        await deletePendingTweet(db, item.tweetId);
+        shouldReleaseClaim = false;
+        continue;
+      }
+
+      if (sensitiveMode === 'skip' && tweet.isSensitive) {
+        for (const cid of Object.keys(pendingByChat)) {
+          for (const m of pendingByChat[cid]) {
+            await markMedia(db, accountRow.accountKey, tweet.tweetId, m.mediaId, 'skipped_nsfw', cid);
+          }
+        }
+        await deletePendingTweet(db, item.tweetId);
+        shouldReleaseClaim = false;
+        continue;
+      }
+
+      const res = await deliverTweet(tweet, pendingByChat, env, {
+        dryRun: false,
+        fetchImpl: wrappedFetch,
+        sendAsDocument,
+        language,
+        sensitiveMode,
+        includeAltText,
+        sendDelayMs,
+        lastSendRef,
+        videoConfig: effVideoConfig,
+        runContext: effRunContext,
+        workerPublicUrl: effPublicUrl,
+        budget,
+        refreshTweetFn: () =>
+          fetchSingleTweetWithFallback(accountRow.username || item.username, tweet.tweetId, db, env, {
+            allowedTypes,
+            includeQuoteMedia: includeQuotes,
+            fetchImpl: wrappedFetch,
+          }),
+      });
+
+      if (res.deferred && !res.failed.length) {
+        deferred = true;
+        if (Object.keys(res.deliveredByChat || {}).length) {
+          const partialOutcome = await handleDeliveryOutcome(db, env, accountRow.accountKey, tweet, res, {
+            dryRun: false,
+            logger,
+            fetchImpl,
+          });
+          if (partialOutcome.deliveredMediaCount > 0) {
+            await recordAccountSuccess(db, accountRow.accountKey, {
+              incrementSent: partialOutcome.deliveredMediaCount,
+              canonicalUsername: accountRow.username,
+            });
+          }
+        }
+        // Keep pending_tweets row intact so deferred chats are processed on the next run.
+        break;
+      }
+
+      // Persist delivered chats and retry_queue entries BEFORE deleting pending_tweets.
+      // If handleDeliveryOutcome throws (e.g. D1 write error on retry_queue), pending_tweets is preserved!
+      const outcome = await handleDeliveryOutcome(db, env, accountRow.accountKey, tweet, res, {
+        dryRun: false,
+        logger,
+        fetchImpl,
+      });
+      if (outcome.deliveredMediaCount > 0) {
+        await recordAccountSuccess(db, accountRow.accountKey, {
+          incrementSent: outcome.deliveredMediaCount,
+          canonicalUsername: accountRow.username,
+        });
+      }
+      await deletePendingTweet(db, item.tweetId);
+      shouldReleaseClaim = false;
+
+      if (res.authError) {
+        authError = true;
+        break;
+      }
+      if (res.failed.length) {
+        failed++;
+      } else {
+        delivered++;
+      }
+      if (res.rateLimited) {
+        rateLimited = true;
+        break;
+      }
+    } catch (err) {
+      if (err?.isBudgetExceeded) {
+        break;
+      }
+      failed++;
+      if (logger) {
+        await logger.recordError({
+          component: 'pending',
+          accountKey: item.accountKey,
+          tweetId: item.tweetId,
+          errorCode: err?.errorCode || 'PENDING_ERROR',
+          reason: redactSecrets(err?.message || String(err), env),
+        });
+      }
+    } finally {
+      if (shouldReleaseClaim) {
+        await releasePendingTweetClaim(db, item.tweetId, owner).catch(() => {});
+      }
+    }
+  }
+
+  return { processed, hydrated, delivered, dropped, failed, rateLimited, authError, deferred };
 }
 
 export async function processBackfillJob(
@@ -461,7 +708,7 @@ export async function processBackfillJob(
       allowedTypes,
       fetchImpl: wrappedFetch,
       dryRun,
-      seenCheckFn: (tid) => isMediaSeen(db, tid, '0'),
+      seenCheckFn: (tid) => isTweetSeen(db, tid),
     }
   );
 
@@ -716,22 +963,41 @@ export async function pollAccount(
       allowedTypes,
       fetchImpl: wrappedFetch,
       dryRun,
-      seenCheckFn: (tid) => isMediaSeen(db, tid, '0'),
+      seenCheckFn: (tid) => isTweetSeen(db, tid),
       interactive,
     }
   );
   const tweets = pageRes.tweets;
   const providerUsed = pageRes.provider || 'fxtwitter';
+  const pendingIdsToEnqueue =
+    !dryRun && !isNew && backfill === 0 && Array.isArray(pageRes.pendingIds) ? pageRes.pendingIds : [];
+
+  // Persist-Before-Bookmark (fail-closed): enqueue pending RSS IDs BEFORE advancing last_tweet_id.
+  // If enqueuePendingTweets fails, throw so the bookmark is NOT advanced and IDs are never lost.
+  if (pendingIdsToEnqueue.length) {
+    await enqueuePendingTweets(
+      db,
+      pendingIdsToEnqueue.map((p) => ({
+        tweetId: typeof p === 'string' ? p : p.tweetId,
+        accountKey,
+        username,
+        sourceProvider: providerUsed,
+        errorCode: typeof p === 'object' ? p.errorCode || null : null,
+        error: typeof p === 'object' ? p.error || null : null,
+      }))
+    );
+  }
 
   if (!tweets.length) {
     if (!dryRun && !isNew && backfill === 0) {
-      const sched = await finalizePollSchedule({ hadNewTweets: false, deferredFlag: false });
+      const hadPending = pendingIdsToEnqueue.length > 0;
+      const sched = await finalizePollSchedule({ hadNewTweets: hadPending, deferredFlag: false });
       await recordAccountSuccess(db, accountKey, {
         nextScheduledPollAt: sched.nextScheduledPollAt,
         emptyPollsStreak: sched.emptyPollsStreak,
         adaptiveIntervalSec: sched.adaptiveIntervalSec,
       });
-      await recordAccountDailyStat(db, accountKey, { isEmpty: true });
+      await recordAccountDailyStat(db, accountKey, { isEmpty: !hadPending });
     }
     return {
       username,
@@ -741,6 +1007,7 @@ export async function pollAccount(
       deliveredTweets: 0,
       deliveredMedia: 0,
       failedTweets: 0,
+      pendingQueued: pendingIdsToEnqueue.length,
       baseline: false,
       deferred: false,
       noRecipients,
@@ -1101,9 +1368,22 @@ export async function runPoll(
       return { skipped: 'circuit_open', runId, openUntil: providerHealth.openUntil, results: [] };
     }
 
-    // 1) Process due retry_queue items first
+    // Pre-fetch due accounts so queue budgets prevent starvation of Live Polling (no extra D1 query).
+    const accounts = await getPollableAccounts(db, env, { ignoreSchedule: effIgnoreSchedule });
+    const hasDueAccounts = accounts.length > 0;
+    const retryMaxItems = hasDueAccounts ? 3 : 5;
+    const retryBudgetCap = hasDueAccounts
+      ? Math.max(4, Math.floor(budget.max * 0.3))
+      : Math.max(4, Math.floor(budget.max * 0.5));
+    const pendingMaxItems = hasDueAccounts ? 3 : 5;
+    const pendingBudgetCap = hasDueAccounts
+      ? Math.max(4, Math.floor(budget.max * 0.25))
+      : Math.max(4, Math.floor(budget.max * 0.4));
+
+    // 1) Process due retry_queue items first (capped to prevent starving pending & live polling)
+    let retryOut = null;
     if (!dryRun) {
-      const retryOut = await processRetryQueue(db, env, {
+      retryOut = await processRetryQueue(db, env, {
         fetchImpl,
         budget,
         logger,
@@ -1112,6 +1392,8 @@ export async function runPoll(
         videoConfig,
         runContext,
         workerPublicUrl,
+        maxItems: retryMaxItems,
+        maxSubrequests: retryBudgetCap,
       });
       summary.delivered += retryOut.succeeded;
       summary.failed += retryOut.failed;
@@ -1120,8 +1402,29 @@ export async function runPoll(
       }
     }
 
-    // 2) Poll active due accounts in LRU Round-Robin order (#4)
-    const accounts = await getPollableAccounts(db, env, { ignoreSchedule: effIgnoreSchedule });
+    // 2) Process due pending_tweets hydrations (skipped during interactive /check for snappy UX)
+    let pendingOut = null;
+    if (!dryRun && !effInteractive && backfill === 0 && budget.canSpend(3)) {
+      pendingOut = await processPendingHydrations(db, env, {
+        fetchImpl,
+        budget,
+        logger,
+        sendDelayMs,
+        lastSendRef,
+        videoConfig,
+        runContext,
+        workerPublicUrl,
+        maxItems: pendingMaxItems,
+        maxSubrequests: pendingBudgetCap,
+      });
+      summary.delivered += pendingOut.delivered;
+      summary.failed += pendingOut.failed;
+      if (pendingOut.authError || pendingOut.rateLimited) {
+        return { skipped: null, runId, retryOut, pendingOut, results: [] };
+      }
+    }
+
+    // 3) Poll active due accounts in LRU Round-Robin order (#4)
     summary.accountsTotal = accounts.length;
     const results = [];
 
@@ -1243,7 +1546,7 @@ export async function runPoll(
       await runPeriodicMaintenance(db, { intervalMinutes: 120 });
     }
 
-    return { skipped: null, runId, results, backfillResults, subrequestsUsed: budget.used };
+    return { skipped: null, runId, retryOut, pendingOut, results, backfillResults, subrequestsUsed: budget.used };
   } finally {
     summary.finishedAt = new Date().toISOString();
     summary.durationMs = Date.now() - startMs;
@@ -1435,6 +1738,7 @@ export default {
         trackedMediaCount: await getTrackedMediaCount(db),
         circuitBreaker: await getCircuitState(db, 'fx'),
         providers,
+        pendingHydrationCount: await getPendingTweetsCount(db),
         retryQueueCount: await getRetryQueueCount(db),
         deadLetterCount: await getDeadLetterCount(db),
         activeBackfillJobs: (await getActiveBackfillJobs(db, 10)).length,

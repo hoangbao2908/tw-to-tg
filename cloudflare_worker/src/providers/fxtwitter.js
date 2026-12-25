@@ -14,6 +14,34 @@ const USER_AGENT = 'Mozilla/5.0 (compatible; TwitterHarvestWorker/2.0)';
 const DEFAULT_BASE_URL = 'https://api.fxtwitter.com';
 const MAX_INLINE_RETRY_AFTER_SEC = 10;
 
+function isPlainObject(v) {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
+function isEndpointMissing404Message(message) {
+  const msg = String(message || '').trim().toLowerCase();
+  if (!msg) return true;
+  return (
+    msg.includes('cannot get') ||
+    msg.includes('route not found') ||
+    msg.includes('endpoint not found') ||
+    msg.includes('no route') ||
+    msg.includes('<html') ||
+    msg.includes('<!doctype')
+  );
+}
+
+function parseJsonObjectText(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text);
+    return isPlainObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 export function getFxBaseUrls(env) {
   const multi = String(env?.FXTWITTER_BASE_URLS || '')
     .split(',')
@@ -164,6 +192,21 @@ async function getJsonWithRetry(
       } else if (res.status === 404 && retryOn404) {
         lastError = classifyHttpError(404, `HTTP 404 on ${url}`, url);
         lastError.errorCode = attempt + 1 < maxAttempts ? ErrorCodes.FX_404_TRANSIENT : ErrorCodes.FX_404_NOT_FOUND;
+      } else if (res.status === 404 && !retryOn404) {
+        const rawText = await res.text();
+        const parsed = parseJsonObjectText(rawText);
+        const bodyMsg = typeof parsed?.message === 'string' ? parsed.message.trim() : '';
+        if (!parsed || (parsed.code !== 404 && !bodyMsg) || isEndpointMissing404Message(bodyMsg)) {
+          const err = new Error(bodyMsg || `Upstream endpoint HTTP 404 on ${url}`);
+          err.status = 404;
+          err.errorCode = ErrorCodes.UPSTREAM_404_ENDPOINT;
+          err.noRetry = true;
+          throw err;
+        }
+        const err = classifyHttpError(404, bodyMsg || `HTTP 404 on ${url}`, url);
+        err.confirmedNotFound = err.errorCode === ErrorCodes.FX_404_NOT_FOUND;
+        err.noRetry = true;
+        throw err;
       } else if (res.status >= 400) {
         let bodyMsg = '';
         try {
@@ -182,6 +225,14 @@ async function getJsonWithRetry(
         } catch (jsonErr) {
           const err = new Error(`Invalid JSON from ${url}: ${jsonErr.message}`);
           err.errorCode = ErrorCodes.FX_BAD_JSON;
+          err.status = 200;
+          lastError = err;
+          data = null;
+        }
+        if (data !== null && !isPlainObject(data)) {
+          const err = new Error(`Unexpected non-object JSON payload from ${url}`);
+          err.errorCode = ErrorCodes.FX_BAD_SCHEMA;
+          err.status = 200;
           lastError = err;
           data = null;
         }
@@ -189,6 +240,12 @@ async function getJsonWithRetry(
           if (data?.code && data.code !== 200) {
             const err = classifyHttpError(data.code, data.message || `API code ${data.code}`, url);
             if (data.code === 404 && !retryOn404) {
+              const msg = typeof data.message === 'string' ? data.message.trim() : '';
+              if (isEndpointMissing404Message(msg)) {
+                err.errorCode = ErrorCodes.UPSTREAM_404_ENDPOINT;
+              } else {
+                err.confirmedNotFound = err.errorCode === ErrorCodes.FX_404_NOT_FOUND;
+              }
               err.noRetry = true;
               throw err;
             }
@@ -236,6 +293,15 @@ export function isFailoverEligible(err) {
     err.errorCode === ErrorCodes.FX_NETWORK ||
     err.errorCode === ErrorCodes.FX_429_RATE_LIMIT ||
     err.errorCode === ErrorCodes.FX_BAD_JSON ||
+    err.errorCode === ErrorCodes.FX_BAD_SCHEMA ||
+    err.errorCode === ErrorCodes.UPSTREAM_404_ENDPOINT ||
+    err.errorCode === ErrorCodes.VX_5XX ||
+    err.errorCode === ErrorCodes.VX_BAD_JSON ||
+    err.errorCode === ErrorCodes.SYND_429 ||
+    err.errorCode === ErrorCodes.SYND_BOT_WALL ||
+    err.errorCode === ErrorCodes.SYND_BAD_JSON ||
+    err.errorCode === ErrorCodes.RSS_PARSE_ERROR ||
+    err.errorCode === ErrorCodes.RSS_BAD_XML ||
     err.status >= 500 ||
     err.status === 429
   );
@@ -315,10 +381,16 @@ async function fetchEndpointWithCursor(
     });
     pagesFetched++;
 
-    const results = Array.isArray(data?.results) ? data.results : [];
+    if (!isPlainObject(data) || !Array.isArray(data.results)) {
+      const err = new Error(`Malformed FxTwitter timeline schema (missing results array) from ${url}`);
+      err.status = 200;
+      err.errorCode = ErrorCodes.FX_BAD_SCHEMA;
+      throw err;
+    }
+    const results = data.results;
     if (!results.length) {
       lastNextCursor = null;
-      break;
+      return { tweets: [], nextCursor: null, pagesFetched, baseUrl, provider, isEmpty200: page === 0 };
     }
 
     // Pinned tweet guard (#7): on page 0 (without cursor), if the first entry is older than the second, treat it as pinned.
@@ -523,7 +595,7 @@ export async function fetchUserMedia(username, options = {}) {
   return res.tweets;
 }
 
-export async function fetchSingleStatus(
+export async function fetchSingleStatusDetailed(
   username,
   tweetId,
   {
@@ -544,7 +616,9 @@ export async function fetchSingleStatus(
       : [String(baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, '')];
 
   const safeUser = username || 'i';
-  for (const upstream of upstreams) {
+  let lastErr = null;
+  for (let idx = 0; idx < upstreams.length; idx++) {
+    const upstream = upstreams[idx];
     const url = `${upstream}/${encodeURIComponent(safeUser)}/status/${encodeURIComponent(tweetId)}`;
     try {
       const data = await getJsonWithRetry(url, fetchImpl, maxAttempts, {
@@ -552,17 +626,57 @@ export async function fetchSingleStatus(
         baseDelayMs,
         timeoutMs,
       });
-      if (!data?.tweet) return null;
-      return parseFxTwitterStatus(data.tweet, username || data.tweet?.author?.screen_name || 'i', allowedTypes, {
-        includeQuoteMedia,
-        provider,
-      });
+      if (!isPlainObject(data) || !isPlainObject(data.tweet)) {
+        const err = new Error(`Malformed FxTwitter status schema (missing tweet object) from ${url}`);
+        err.status = 200;
+        err.errorCode = ErrorCodes.FX_BAD_SCHEMA;
+        throw err;
+      }
+      const rawTweet = data.tweet;
+      const rawId = String(rawTweet.id || '').trim();
+      if (!rawId) {
+        const err = new Error(`Malformed FxTwitter status schema (missing tweet id) from ${url}`);
+        err.status = 200;
+        err.errorCode = ErrorCodes.FX_BAD_SCHEMA;
+        throw err;
+      }
+      const parsed = parseFxTwitterStatus(
+        rawTweet,
+        username || rawTweet?.author?.screen_name || 'i',
+        allowedTypes,
+        {
+          includeQuoteMedia,
+          provider,
+        }
+      );
+      if (!parsed) return { status: 'no_media', tweet: null, provider };
+      return { status: 'ok', tweet: parsed, provider };
     } catch (err) {
       if (err?.isBudgetExceeded) throw err;
-      if (!isFailoverEligible(err)) return null;
+      if (
+        (err?.errorCode === ErrorCodes.FX_404_NOT_FOUND && err?.confirmedNotFound) ||
+        err?.errorCode === ErrorCodes.FX_403_PROTECTED ||
+        err?.errorCode === ErrorCodes.FX_403_SUSPENDED
+      ) {
+        return { status: 'not_found', tweet: null, errorCode: err.errorCode, provider };
+      }
+      lastErr = err;
+      if (idx + 1 < upstreams.length && isFailoverEligible(err)) continue;
+      throw err;
     }
   }
-  return null;
+  if (lastErr) throw lastErr;
+  return { status: 'not_found', tweet: null, provider };
+}
+
+export async function fetchSingleStatus(username, tweetId, options = {}) {
+  try {
+    const res = await fetchSingleStatusDetailed(username, tweetId, options);
+    return res.tweet || null;
+  } catch (err) {
+    if (err?.isBudgetExceeded) throw err;
+    return null;
+  }
 }
 
 export async function lookupProfileDetailed(
@@ -617,7 +731,13 @@ export async function lookupProfileDetailed(
         baseDelayMs,
         timeoutMs,
       });
-      const results = Array.isArray(mediaData?.results) ? mediaData.results : [];
+      if (!isPlainObject(mediaData) || !Array.isArray(mediaData.results)) {
+        const schemaErr = new Error(`Malformed FxTwitter profile media schema (missing results array) from ${mediaUrl}`);
+        schemaErr.status = 200;
+        schemaErr.errorCode = ErrorCodes.FX_BAD_SCHEMA;
+        throw schemaErr;
+      }
+      const results = mediaData.results;
       const picked = results.find((r) => r && !r.reposted_by && r.author) || results.find((r) => r && r.author);
       if (picked?.author) {
         return {

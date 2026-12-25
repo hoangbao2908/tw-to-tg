@@ -1,6 +1,6 @@
-# tw-to-tg — Cloudflare Worker (`v1.0.1`)
+# tw-to-tg — Cloudflare Worker (`v1.1.0`)
 
-Standalone **ES modules Cloudflare Worker + Cloudflare D1** package powering `tw-to-tg`: monitors X (Twitter) accounts without API keys, login, or cookies and archives original-quality photos, mixed albums, GIFs, and MP4 videos (up to 45 MB streaming upload + signed `/dl` links) to Telegram channels and Forum Topics with **Adaptive Polling & daily account analytics**.
+Standalone **ES modules Cloudflare Worker + Cloudflare D1** package powering `tw-to-tg`: monitors X (Twitter) accounts without API keys, login, or cookies and archives original-quality photos, mixed albums, GIFs, and MP4 videos (up to 45 MB streaming upload + signed `/dl` links) to Telegram channels and Forum Topics with **Adaptive Polling, HTTP 200 schema validation, Pending Hydration Queue, per-provider metrics, and On-Demand Shadow Mode**.
 
 > For the full feature overview, all 26 Telegram Bot commands & aliases, 30 `[vars]` configuration variables, and technical limits, see the root [README.md](../README.md). For security reporting and scope, see [SECURITY.md](../SECURITY.md).
 
@@ -18,9 +18,9 @@ npx wrangler d1 create tw-to-tg-db
 ```
 
 1. Paste the returned `database_id` into `wrangler.toml` (git-ignored) under `[[d1_databases]]` (`binding = "STATE_DB"`).
-2. Initialize the 12-table D1 schema (choose **one** method; do **not** mix both on the same database):
+2. Initialize the 14-table D1 schema (choose **one** method; do **not** mix both on the same database):
    ```powershell
-   # Method A (Recommended for CLI & upgrades): apply migrations 0001-0004 in order
+   # Method A (Recommended for CLI & upgrades): apply migrations 0001-0005 in order
    npx wrangler d1 migrations apply STATE_DB --remote
 
    # Method B (Fresh install with 1 file, or paste schema.sql into Cloudflare D1 Console)
@@ -54,7 +54,7 @@ All protected endpoints require `X-Trigger-Key: <TRIGGER_KEY>` or `Authorization
 
 - `GET /health` — public health check
 - `GET | HEAD /dl?t=...&u=...&m=...&p=...&fn=...&exp=...&sig=...` — signed HMAC-SHA256 zero-RAM streaming MP4 download proxy (`Range` support, strict `https://video.twimg.com` allowlist, expired-URL refresh)
-- `GET /status` — D1 state, polling budget, video config, provider circuits, retry/DLQ/backfill counts
+- `GET /status` — D1 state, polling budget, video config, provider circuits + metrics, pending hydration/retry/DLQ/backfill counts
 - `GET /logs?type=errors|runs&account=&code=&limit=20` — query structured poll runs or error history
 - `GET /export` *(optional `?full=1`)* — download JSON backup (`version: 2`)
 - `POST /run?backfill=0&dry_run=0` — trigger a manual poll
@@ -70,6 +70,9 @@ All protected endpoints require `X-Trigger-Key: <TRIGGER_KEY>` or `Authorization
 # Unit & failure-injection tests (Node 22+ built-in SQLite)
 npm test
 # or: node --experimental-sqlite --test tests\worker.test.mjs
+
+# Optional manual live check against public zero-auth providers (NOT run in CI)
+npm run smoke:providers
 
 # Apply migrations locally & start dev server (create .dev.vars with test secrets first)
 npx wrangler d1 migrations apply STATE_DB --local

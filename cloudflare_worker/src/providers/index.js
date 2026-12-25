@@ -1,19 +1,21 @@
 import { ErrorCodes } from '../retry.js';
 import {
+  getAllProviderMetrics,
   getProviderCircuitState,
   recordProviderCircuitFailure,
   recordProviderCircuitSuccess,
+  recordProviderMetric,
 } from '../storage.js';
 import {
-  fetchSingleStatus,
+  fetchSingleStatusDetailed,
   fetchUserMediaWithCursor,
   getFxBaseUrls,
   getFxMirrorUrls,
   isFailoverEligible,
 } from './fxtwitter.js';
 import { fetchRssTimeline, getRssTemplates } from './rss.js';
-import { fetchSyndicationStatus, fetchSyndicationTimeline } from './syndication.js';
-import { fetchVxTwitterStatus } from './vxtwitter.js';
+import { fetchSyndicationStatusDetailed, fetchSyndicationTimeline } from './syndication.js';
+import { fetchVxTwitterStatusDetailed } from './vxtwitter.js';
 
 export const PROVIDER_NAMES = Object.freeze([
   'fxtwitter',
@@ -28,6 +30,27 @@ function envBool(env, key, defaultVal = true) {
   const raw = env?.[key];
   if (raw === undefined || raw === null || raw === '') return defaultVal;
   return String(raw).trim().toLowerCase() !== 'false';
+}
+
+function isBadSchemaError(err) {
+  if (!err?.errorCode) return false;
+  return (
+    err.errorCode === ErrorCodes.FX_BAD_SCHEMA ||
+    err.errorCode === ErrorCodes.FX_BAD_JSON ||
+    err.errorCode === ErrorCodes.VX_BAD_JSON ||
+    err.errorCode === ErrorCodes.SYND_BOT_WALL ||
+    err.errorCode === ErrorCodes.SYND_BAD_JSON ||
+    err.errorCode === ErrorCodes.RSS_BAD_XML
+  );
+}
+
+async function safeRecordProviderMetric(db, dryRun, name, data) {
+  if (!db || dryRun) return;
+  try {
+    await recordProviderMetric(db, name, data);
+  } catch (err) {
+    console.warn(`Failed recording provider metric for ${name}: ${err?.message || err}`);
+  }
 }
 
 function getProviderCircuitPolicy(env, name) {
@@ -62,12 +85,33 @@ export async function getAllProviderStates(db, env) {
     syndication_tweet: envBool(env, 'ENABLE_SYNDICATION_FALLBACK', true),
   };
 
+  let metricsMap = {};
+  if (db) {
+    try {
+      metricsMap = await getAllProviderMetrics(db);
+    } catch {
+      metricsMap = {};
+    }
+  }
+
   const out = {};
   for (const name of PROVIDER_NAMES) {
     const state = db ? await getProviderCircuitState(db, name) : { state: 'closed', failures: 0, openUntil: null };
     out[name] = {
       enabled: enabledMap[name],
       ...state,
+      metrics: metricsMap[name] || {
+        totalRequests: 0,
+        successCount: 0,
+        failureCount: 0,
+        empty200Count: 0,
+        badSchemaCount: 0,
+        totalLatencyMs: 0,
+        avgLatencyMs: 0,
+        lastSuccessAt: null,
+        lastFailureAt: null,
+        lastErrorCode: null,
+      },
     };
   }
   return out;
@@ -93,7 +137,7 @@ export async function areAllTimelineProvidersOpen(db, env) {
   };
 }
 
-export async function fetchSingleTweetWithFallback(
+export async function fetchSingleTweetDetailed(
   username,
   tweetId,
   db,
@@ -113,16 +157,22 @@ export async function fetchSingleTweetWithFallback(
     candidates.push({ name: 'syndication_tweet', enabled: true });
   }
 
+  let sawConfirmedNotFound = false;
+  let lastTransientErr = null;
+  let triedAny = false;
+
   for (const p of candidates) {
     if (db) {
       const circuit = await getProviderCircuitState(db, p.name);
       if (circuit.state === 'open') continue;
     }
+    triedAny = true;
+    const t0 = Date.now();
     try {
-      let tweet = null;
+      let res = null;
       if (p.name === 'fxtwitter') {
         const baseUrls = [...getFxBaseUrls(env), ...getFxMirrorUrls(env)];
-        tweet = await fetchSingleStatus(username, tweetId, {
+        res = await fetchSingleStatusDetailed(username, tweetId, {
           baseUrls,
           allowedTypes,
           includeQuoteMedia,
@@ -131,12 +181,12 @@ export async function fetchSingleTweetWithFallback(
           maxAttempts: 1,
         });
       } else if (p.name === 'vxtwitter') {
-        tweet = await fetchVxTwitterStatus(username, tweetId, {
+        res = await fetchVxTwitterStatusDetailed(username, tweetId, {
           allowedTypes,
           fetchImpl,
         });
       } else if (p.name === 'syndication_tweet') {
-        tweet = await fetchSyndicationStatus(tweetId, {
+        res = await fetchSyndicationStatusDetailed(tweetId, {
           username,
           allowedTypes,
           includeQuoteMedia,
@@ -144,18 +194,64 @@ export async function fetchSingleTweetWithFallback(
         });
       }
 
+      const latencyMs = Math.max(0, Date.now() - t0);
       if (db && !dryRun) {
         await recordProviderCircuitSuccess(db, p.name);
       }
-      if (tweet) return tweet;
+      await safeRecordProviderMetric(db, dryRun, p.name, { ok: true, latencyMs });
+
+      if (res?.status === 'ok' && res.tweet) {
+        return { status: 'ok', tweet: res.tweet, provider: p.name };
+      }
+      if (res?.status === 'no_media') {
+        return { status: 'no_media', tweet: null, provider: p.name };
+      }
+      if (res?.status === 'not_found') {
+        sawConfirmedNotFound = true;
+      }
     } catch (err) {
       if (err?.isBudgetExceeded) throw err;
-      if (db && !dryRun && (isFailoverEligible(err) || err?.status === 403)) {
+      const latencyMs = Math.max(0, Date.now() - t0);
+      const badSchema = isBadSchemaError(err);
+      lastTransientErr = err;
+      if (db && !dryRun && (isFailoverEligible(err) || err?.status === 403 || err?.errorCode === ErrorCodes.SYND_403)) {
         await recordProviderCircuitFailure(db, p.name, getProviderCircuitPolicy(env, p.name));
       }
+      await safeRecordProviderMetric(db, dryRun, p.name, {
+        ok: false,
+        badSchema,
+        latencyMs,
+        errorCode: err?.errorCode || 'FETCH_ERROR',
+      });
     }
   }
-  return null;
+
+  // Only treat tweet as deleted when confirmed and no upstream/endpoint error obscured another provider.
+  if (sawConfirmedNotFound && !lastTransientErr) {
+    return { status: 'not_found', tweet: null };
+  }
+  if (!triedAny) {
+    return {
+      status: 'transient_error',
+      tweet: null,
+      errorCode: ErrorCodes.CIRCUIT_OPEN,
+      error: 'All single-tweet providers are in open circuit state',
+    };
+  }
+  if (lastTransientErr) {
+    return {
+      status: 'transient_error',
+      tweet: null,
+      errorCode: lastTransientErr.errorCode || ErrorCodes.PROVIDER_ALL_FAILED,
+      error: lastTransientErr.message || 'Single-tweet hydration failed',
+    };
+  }
+  return { status: 'not_found', tweet: null };
+}
+
+export async function fetchSingleTweetWithFallback(username, tweetId, db, env, options = {}) {
+  const res = await fetchSingleTweetDetailed(username, tweetId, db, env, options);
+  return res.status === 'ok' ? res.tweet : null;
 }
 
 export async function fetchTimelineWithFallback(
@@ -174,6 +270,7 @@ export async function fetchTimelineWithFallback(
     dryRun = false,
     seenCheckFn = null,
     interactive = false,
+    maxRssHydrate = 5,
   } = {}
 ) {
   const username = typeof accountOrUsername === 'string' ? accountOrUsername : accountOrUsername.username;
@@ -205,6 +302,7 @@ export async function fetchTimelineWithFallback(
 
     const hasNextProvider = i + 1 < pipeline.length;
     const perProviderAttempts = interactive ? 1 : hasMultiple && hasNextProvider ? 2 : 3;
+    const t0 = Date.now();
 
     try {
       let res;
@@ -250,9 +348,11 @@ export async function fetchTimelineWithFallback(
       } else if (name === 'rss') {
         res = await fetchRssTimeline(username, rssTemplates, {
           fetchImpl,
+          maxHydrate: maxRssHydrate,
+          stopBeforeId,
           seenCheckFn,
           hydrateFn: (u, tid) =>
-            fetchSingleTweetWithFallback(u, tid, db, env, {
+            fetchSingleTweetDetailed(u, tid, db, env, {
               allowedTypes,
               includeQuoteMedia,
               fetchImpl,
@@ -261,21 +361,43 @@ export async function fetchTimelineWithFallback(
         });
       }
 
+      const latencyMs = Math.max(0, Date.now() - t0);
       if (db && !dryRun) {
         await recordProviderCircuitSuccess(db, name);
       }
+      await safeRecordProviderMetric(db, dryRun, name, {
+        ok: true,
+        empty200: Boolean(res?.isEmpty200 || (Array.isArray(res?.tweets) && res.tweets.length === 0 && !res?.pendingIds?.length)),
+        latencyMs,
+      });
       return res;
     } catch (err) {
       if (err?.isBudgetExceeded) throw err;
+      const latencyMs = Math.max(0, Date.now() - t0);
+      const isEmptyGuard = err?.errorCode === ErrorCodes.SYND_EMPTY_TIMELINE;
+      const badSchema = isBadSchemaError(err);
+
       if (name === 'fxtwitter' && !primaryErr) primaryErr = err;
-      lastErr = err?.errorCode === ErrorCodes.SYND_EMPTY_TIMELINE && primaryErr ? primaryErr : err;
+      lastErr = isEmptyGuard && primaryErr ? primaryErr : err;
+
       if (
         db &&
         !dryRun &&
-        (isFailoverEligible(err) || err?.errorCode === ErrorCodes.SYND_403 || err?.errorCode === ErrorCodes.RSS_PARSE_ERROR)
+        !isEmptyGuard &&
+        (isFailoverEligible(err) ||
+          err?.errorCode === ErrorCodes.SYND_403 ||
+          err?.errorCode === ErrorCodes.RSS_PARSE_ERROR)
       ) {
         await recordProviderCircuitFailure(db, name, getProviderCircuitPolicy(env, name));
       }
+      await safeRecordProviderMetric(db, dryRun, name, {
+        ok: false,
+        empty200: isEmptyGuard,
+        badSchema,
+        latencyMs,
+        errorCode: err?.errorCode || 'FETCH_ERROR',
+      });
+
       if (hasNextProvider && (isFailoverEligible(err) || name === 'syndication_tl')) {
         console.warn(`@${username} timeline failed on ${name} (${err.message}), trying next fallback provider`);
         continue;
@@ -291,4 +413,138 @@ export async function fetchTimelineWithFallback(
     throw err;
   }
   throw lastErr || new Error(`All providers failed for @${username}`);
+}
+
+export async function runProviderShadowDiff(
+  username,
+  db,
+  env,
+  {
+    shadowProvider = null,
+    allowedTypes = new Set(['photo', 'video', 'gif']),
+    includeQuoteMedia = false,
+    fetchImpl = fetch,
+    timeoutMs = 8000,
+  } = {}
+) {
+  const cleanUser = String(username || '').trim().replace(/^@+/, '');
+  const mirrorUrls = getFxMirrorUrls(env);
+  const rssTemplates = getRssTemplates(env);
+
+  let chosenShadow = String(shadowProvider || '').trim().toLowerCase();
+  if (!chosenShadow) {
+    if (mirrorUrls.length) chosenShadow = 'fxembed_mirror';
+    else if (envBool(env, 'ENABLE_SYNDICATION_FALLBACK', true)) chosenShadow = 'syndication_tl';
+    else if (rssTemplates.length) chosenShadow = 'rss';
+    else chosenShadow = 'syndication_tl';
+  }
+
+  const runSide = async (providerName) => {
+    const t0 = Date.now();
+    let res;
+    if (providerName === 'fxtwitter') {
+      res = await fetchUserMediaWithCursor(cleanUser, {
+        baseUrls: getFxBaseUrls(env),
+        includeQuoteMedia,
+        provider: 'fxtwitter',
+        maxPages: 1,
+        allowedTypes,
+        fetchImpl,
+        maxAttempts: 1,
+        timeoutMs,
+      });
+    } else if (providerName === 'fxembed_mirror') {
+      if (!mirrorUrls.length) {
+        const err = new Error('FXEMBED_MIRROR_URLS is not configured');
+        err.errorCode = 'NOT_CONFIGURED';
+        throw err;
+      }
+      res = await fetchUserMediaWithCursor(cleanUser, {
+        baseUrls: mirrorUrls,
+        includeQuoteMedia,
+        provider: 'fxembed_mirror',
+        maxPages: 1,
+        allowedTypes,
+        fetchImpl,
+        maxAttempts: 1,
+        timeoutMs,
+      });
+    } else if (providerName === 'syndication_tl') {
+      res = await fetchSyndicationTimeline(cleanUser, {
+        allowedTypes,
+        includeQuoteMedia,
+        fetchImpl,
+        timeoutMs,
+      });
+    } else if (providerName === 'rss') {
+      if (!rssTemplates.length) {
+        const err = new Error('RSS_FALLBACK_URL_TEMPLATES is not configured');
+        err.errorCode = 'NOT_CONFIGURED';
+        throw err;
+      }
+      res = await fetchRssTimeline(cleanUser, rssTemplates, {
+        fetchImpl,
+        timeoutMs,
+        maxHydrate: 5,
+        hydrateFn: (u, tid) =>
+          fetchSingleTweetDetailed(u, tid, db, env, {
+            allowedTypes,
+            includeQuoteMedia,
+            fetchImpl,
+            dryRun: true,
+          }),
+      });
+    } else {
+      const err = new Error(`Unsupported shadow provider: ${providerName}`);
+      err.errorCode = 'UNSUPPORTED_PROVIDER';
+      throw err;
+    }
+    const ids = (res?.tweets || []).map((t) => String(t.tweetId));
+    return {
+      ok: true,
+      provider: providerName,
+      ids,
+      count: ids.length,
+      latencyMs: Math.max(0, Date.now() - t0),
+      errorCode: null,
+      error: null,
+    };
+  };
+
+  // Run both sides concurrently in strict dry-run mode (no DB writes, no Telegram sends, no CB changes).
+  const [primarySettled, shadowSettled] = await Promise.allSettled([
+    runSide('fxtwitter'),
+    runSide(chosenShadow),
+  ]);
+
+  const toResult = (settled, providerName) => {
+    if (settled.status === 'fulfilled') return settled.value;
+    const err = settled.reason;
+    return {
+      ok: false,
+      provider: providerName,
+      ids: [],
+      count: 0,
+      latencyMs: null,
+      errorCode: err?.errorCode || (err?.isTimeout ? ErrorCodes.FX_TIMEOUT : 'SHADOW_ERROR'),
+      error: String(err?.message || err || 'Unknown error').slice(0, 200),
+    };
+  };
+
+  const primary = toResult(primarySettled, 'fxtwitter');
+  const shadow = toResult(shadowSettled, chosenShadow);
+  const primarySet = new Set(primary.ids);
+  const shadowSet = new Set(shadow.ids);
+  const matched = primary.ids.filter((id) => shadowSet.has(id));
+  const missingInShadow = primary.ids.filter((id) => !shadowSet.has(id));
+  const missingInPrimary = shadow.ids.filter((id) => !primarySet.has(id));
+
+  return {
+    username: cleanUser,
+    primary,
+    shadow,
+    matchedCount: matched.length,
+    missingInShadow,
+    missingInPrimary,
+  };
 }

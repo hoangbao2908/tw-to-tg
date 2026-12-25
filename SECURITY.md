@@ -6,8 +6,8 @@ Security fixes are applied to the latest release line running on Cloudflare Work
 
 | Version | Supported |
 |---|---|
-| `1.0.x` | ✅ Yes |
-| `< 1.0.0` | ❌ No — please upgrade to the latest release |
+| `1.1.x` | ✅ Yes |
+| `< 1.1.0` | ❌ No — please upgrade to the latest release |
 
 ## Reporting a Vulnerability
 
@@ -43,3 +43,4 @@ In scope:
 - Signed download proxy (`GET /dl` and `HEAD /dl`) vulnerabilities: HMAC-SHA256 signature verification bypass, expiration (`exp`) bypass, open-proxy/SSRF bypass outside `https://video.twimg.com`, path traversal, or `Content-Disposition` filename injection.
 - Unauthorized execution of Telegram Bot admin commands or inline keyboard callbacks.
 - Secret leakage in logs, error messages, or API responses.
+- Violation of the strict Zero-Auth policy (no X cookies, guest tokens, login credentials, or paid X API keys).

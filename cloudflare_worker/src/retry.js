@@ -9,6 +9,7 @@ export const ErrorCodes = Object.freeze({
   FX_5XX: 'FX_5XX',
   FX_TIMEOUT: 'FX_TIMEOUT',
   FX_BAD_JSON: 'FX_BAD_JSON',
+  FX_BAD_SCHEMA: 'FX_BAD_SCHEMA',
   FX_NETWORK: 'FX_NETWORK',
 
   // Telegram Bot API
@@ -37,11 +38,16 @@ export const ErrorCodes = Object.freeze({
 
   // Multi-provider fallbacks
   PROVIDER_ALL_FAILED: 'PROVIDER_ALL_FAILED',
+  UPSTREAM_404_ENDPOINT: 'UPSTREAM_404_ENDPOINT',
   VX_5XX: 'VX_5XX',
+  VX_BAD_JSON: 'VX_BAD_JSON',
   SYND_429: 'SYND_429',
   SYND_403: 'SYND_403',
   SYND_EMPTY_TIMELINE: 'SYND_EMPTY_TIMELINE',
+  SYND_BOT_WALL: 'SYND_BOT_WALL',
+  SYND_BAD_JSON: 'SYND_BAD_JSON',
   RSS_PARSE_ERROR: 'RSS_PARSE_ERROR',
+  RSS_BAD_XML: 'RSS_BAD_XML',
 });
 
 export function computeBackoffMs(

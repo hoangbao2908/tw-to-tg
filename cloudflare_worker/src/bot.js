@@ -1,6 +1,10 @@
-import { getFxBaseUrls, lookupProfileDetailed } from './fx.js';
+import { getFxBaseUrls, getFxMirrorUrls, lookupProfileDetailed } from './fx.js';
 import { createLogger } from './logger.js';
-import { fetchSingleTweetWithFallback, getAllProviderStates } from './providers/index.js';
+import {
+  fetchSingleTweetWithFallback,
+  getAllProviderStates,
+  runProviderShadowDiff,
+} from './providers/index.js';
 import { ErrorCodes, SubrequestBudget } from './retry.js';
 import {
   calculateResourceBudget,
@@ -30,6 +34,7 @@ import {
   getEffectiveVideoConfig,
   getEffectiveWorkerPublicUrl,
   getGlobalPollIntervalSec,
+  getPendingTweetsCount,
   getPollRunStats,
   getRecipientChat,
   getRecipientCountsByAccount,
@@ -151,7 +156,7 @@ const BOT_STRINGS = {
       '/video <code>[mode best|eco|off|max 20-45]</code> — Streaming video upload settings',
       '/sensitive <code>[@user] [off|on|skip|inherit]</code> — NSFW spoiler/skip mode (default: off)',
       '/filter <code>@user [media|reposts|quotes|allow|block|reset]</code> — Per-account filters',
-      '/providers — Show zero-auth fallback provider health',
+      '/providers <code>[shadow @user]</code> — Show provider health/metrics &amp; dry-run shadow diff',
       '/dlq — View Dead-Letter Queue',
       '/retry <code>&lt;tweet_id|all&gt;</code> — Requeue failed tweet(s) from DLQ',
       '/logs <code>[errors|runs] [@user] [limit]</code> — Query recent logs',
@@ -338,7 +343,7 @@ const BOT_STRINGS = {
       '/video <code>[mode best|eco|off|max 20-45]</code> — Cấu hình upload video streaming',
       '/sensitive <code>[@user] [off|on|skip|inherit]</code> — Làm mờ/bỏ qua bài nhạy cảm (mặc định: off)',
       '/filter <code>@user [media|reposts|quotes|allow|block|reset]</code> — Bộ lọc riêng theo tài khoản',
-      '/providers — Xem sức khỏe các nguồn fallback zero-auth',
+      '/providers <code>[shadow @user]</code> — Xem sức khỏe/metrics &amp; so sánh shadow (dry-run)',
       '/dlq — Xem danh sách bài lỗi trong DLQ',
       '/retry <code>&lt;tweet_id|all&gt;</code> — Thử gửi lại bài từ DLQ',
       '/logs <code>[errors|runs] [@user] [limit]</code> — Truy vấn lịch sử log &amp; lỗi',
@@ -1399,7 +1404,7 @@ export async function handleTelegramUpdate(
       return { handled: true, command: cmd };
     }
 
-    const baseUrls = getFxBaseUrls(env);
+    const baseUrls = [...getFxBaseUrls(env), ...getFxMirrorUrls(env)];
     const notes = [];
     const rejectedUsers = [];
 
@@ -1924,15 +1929,70 @@ export async function handleTelegramUpdate(
   }
 
   if (cmd === 'providers') {
-    const states = await getAllProviderStates(db, env);
+    const sub = String(args[0] || '').trim().toLowerCase();
+    if (sub === 'shadow') {
+      const targetUser = String(args[1] || '').trim().replace(/^@+/, '');
+      const shadowArg = args[2] ? String(args[2]).trim().toLowerCase() : null;
+      if (!targetUser || !/^[A-Za-z0-9_]{1,15}$/.test(targetUser)) {
+        await replyText(
+          env,
+          chatId,
+          lang === 'vi'
+            ? 'Cách dùng: <code>/providers shadow @user [fxembed_mirror|syndication_tl|rss]</code>'
+            : 'Usage: <code>/providers shadow @user [fxembed_mirror|syndication_tl|rss]</code>',
+          fetchImpl
+        );
+        return { handled: true, command: 'providers_shadow', ok: false };
+      }
+
+      const diff = await runProviderShadowDiff(targetUser, db, env, {
+        shadowProvider: shadowArg,
+        fetchImpl,
+      });
+      const fmtSide = (side) =>
+        side.ok
+          ? `OK (${side.count} tweets, ${side.latencyMs}ms)`
+          : `ERR ${escapeHtml(side.errorCode || 'ERR')} (${escapeHtml(String(side.error || '').slice(0, 80))})`;
+      const fmtIds = (ids) => (ids.length ? ids.slice(0, 5).map((id) => `<code>${escapeHtml(id)}</code>`).join(', ') + (ids.length > 5 ? ` (+${ids.length - 5})` : '') : '-');
+
+      const lines = [
+        `<b>🔍 Shadow Diff: @${escapeHtml(diff.username)}</b> <i>(dry-run)</i>`,
+        `• Primary (<b>${escapeHtml(diff.primary.provider)}</b>): ${fmtSide(diff.primary)}`,
+        `• Shadow (<b>${escapeHtml(diff.shadow.provider)}</b>): ${fmtSide(diff.shadow)}`,
+        `• Matched: <b>${diff.matchedCount}</b>`,
+        `• Only in Primary: ${fmtIds(diff.missingInShadow)}`,
+        `• Only in Shadow: ${fmtIds(diff.missingInPrimary)}`,
+      ];
+      await replyText(env, chatId, lines.join('\n'), fetchImpl);
+      return { handled: true, command: 'providers_shadow', ok: true, diff };
+    }
+
+    const [states, pendingCount] = await Promise.all([
+      getAllProviderStates(db, env),
+      getPendingTweetsCount(db),
+    ]);
     const lines = [s.providersHeader, ''];
     for (const [name, st] of Object.entries(states)) {
       const icon = !st.enabled ? '⚪' : st.state === 'open' ? '🔴' : st.state === 'half-open' ? '🟡' : '🟢';
       const detail = !st.enabled
         ? 'disabled'
         : `${st.state}${st.failures ? ` (fail=${st.failures})` : ''}${st.openUntil ? ` until ${st.openUntil.slice(11, 19)}Z` : ''}`;
-      lines.push(`${icon} <b>${escapeHtml(name)}</b> — ${escapeHtml(detail)}`);
+      const m = st.metrics;
+      let metricsSuffix = '';
+      if (m && m.totalRequests > 0) {
+        const okPct = Math.round((m.successCount / m.totalRequests) * 100);
+        const extras = [];
+        if (m.badSchemaCount > 0) extras.push(`bad=${m.badSchemaCount}`);
+        if (m.empty200Count > 0) extras.push(`empty=${m.empty200Count}`);
+        metricsSuffix = ` · ${okPct}% OK (${m.avgLatencyMs}ms${extras.length ? ', ' + extras.join(', ') : ''})`;
+      }
+      lines.push(`${icon} <b>${escapeHtml(name)}</b> — ${escapeHtml(detail)}${metricsSuffix}`);
     }
+    lines.push(
+      '',
+      `📥 Pending hydration: <b>${pendingCount}</b>`,
+      `<i>Shadow diff: <code>/providers shadow @user</code></i>`
+    );
     await replyText(env, chatId, lines.join('\n'), fetchImpl);
     return { handled: true, command: 'providers' };
   }

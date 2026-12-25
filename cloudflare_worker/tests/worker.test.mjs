@@ -15,12 +15,38 @@ import {
   isAuthorizedMessage,
   setupTelegramWebhook,
 } from '../src/bot.js';
-import { fetchProfile, fetchUserMedia, fetchUserMediaWithCursor, normalizePhotoUrl, parseFxTwitterStatus } from '../src/fx.js';
-import { fetchSingleTweetWithFallback, fetchTimelineWithFallback, getAllProviderStates } from '../src/providers/index.js';
+import {
+  fetchProfile,
+  fetchSingleStatusDetailed,
+  fetchUserMedia,
+  fetchUserMediaWithCursor,
+  lookupProfileDetailed,
+  normalizePhotoUrl,
+  parseFxTwitterStatus,
+} from '../src/fx.js';
+import {
+  fetchSingleTweetDetailed,
+  fetchSingleTweetWithFallback,
+  fetchTimelineWithFallback,
+  getAllProviderStates,
+  runProviderShadowDiff,
+} from '../src/providers/index.js';
 import { parseRssTweetIds, fetchRssTimeline } from '../src/providers/rss.js';
-import { computeSyndicationToken, extractSyndicationTimelineTweets, parseSyndicationTweet } from '../src/providers/syndication.js';
-import { parseVxTwitterStatus } from '../src/providers/vxtwitter.js';
-import worker, { handleDownloadRequest, pollAccount, processBackfillJob, runPoll } from '../src/index.js';
+import {
+  computeSyndicationToken,
+  extractSyndicationTimelineTweets,
+  fetchSyndicationStatusDetailed,
+  fetchSyndicationTimeline,
+  parseSyndicationTweet,
+} from '../src/providers/syndication.js';
+import { fetchVxTwitterStatusDetailed, parseVxTwitterStatus } from '../src/providers/vxtwitter.js';
+import worker, {
+  handleDownloadRequest,
+  pollAccount,
+  processBackfillJob,
+  processPendingHydrations,
+  runPoll,
+} from '../src/index.js';
 import { sendAdminAlert } from '../src/logger.js';
 import { ErrorCodes, SubrequestBudget, computeBackoffMs, parseRetryAfterSeconds } from '../src/retry.js';
 import {
@@ -43,15 +69,20 @@ import {
   addRecipientChat,
   addTargetAccount,
   applyGlobalPollInterval,
+  claimPendingTweet,
+  enqueuePendingTweets,
   exportBackup,
   getAccountDailyStats,
   getAccountDailyStatsSummary,
   getAccountTweets7d,
+  getAllProviderMetrics,
+  getDuePendingTweets,
   getEffectiveAccounts,
   getEffectiveSensitiveMode,
   getEffectiveVideoConfig,
   getEffectiveWorkerPublicUrl,
   getGlobalPollIntervalSec,
+  getPendingTweetsCount,
   getPollableAccounts,
   getProviderCircuitState,
   getRecipientChat,
@@ -63,9 +94,11 @@ import {
   recordAccountDailyStat,
   recordAccountFailure,
   recordAccountSuccess,
+  recordPendingTweetFailure,
   recordProviderCircuitFailure,
   releasePollLock,
   removeTargetAccount,
+  requeueDeadLetter,
   restoreBackup,
   runPeriodicMaintenance,
   setAccountPollMode,
@@ -1613,7 +1646,7 @@ test('v0.8.0 features: /sensitive off|on|skip & override, spoiler skips sendDocu
   assert.equal(accAfterGrab.last_tweet_id, '999');
 });
 
-test('v1.0.0 schema parity: consolidated schema.sql matches sequential migrations 0001 -> 0002 -> 0003 -> 0004', () => {
+test('v1.1.0 schema parity: consolidated schema.sql matches sequential migrations 0001 -> 0002 -> 0003 -> 0004 -> 0005', () => {
   const dbA = new DatabaseSync(':memory:');
   const dbB = new DatabaseSync(':memory:');
 
@@ -1625,6 +1658,7 @@ test('v1.0.0 schema parity: consolidated schema.sql matches sequential migration
     '0002_topics_and_filters.sql',
     '0003_polling_scheduler.sql',
     '0004_adaptive_polling.sql',
+    '0005_pending_hydration_and_providers.sql',
   ]) {
     dbB.exec(fs.readFileSync(path.join(WORKER_ROOT, 'migrations', mig), 'utf8'));
   }
@@ -3107,4 +3141,841 @@ test('v1.0.1 regressions: total failed delivery, duplicate tweets, multi-tick de
   const summary = await getAccountDailyStatsSummary(dbUtc, 7, afterMid);
   assert.ok(summary.quietest.every((a) => a.accountKey !== 'erronly'));
   assert.ok(summary.quietest.some((a) => a.accountKey === 'rollacc'));
+});
+
+test('v1.1.0 HTTP 200 validation: valid empty vs bad schema, bot-wall, and lookupProfileDetailed mirror fallback', async () => {
+  const db = createMemoryD1();
+  const env = {
+    STATE_DB: db,
+    TARGET_ACCOUNTS: 'NASA',
+    TELEGRAM_BOT_TOKEN: '123:TEST',
+    TELEGRAM_CHAT_ID: '-100111',
+    ADMIN_USER_ID: '42',
+    FXTWITTER_BASE_URL: 'https://primary.fx.test',
+    FXEMBED_MIRROR_URLS: 'https://mirror.fx.test',
+    ENABLE_SYNDICATION_FALLBACK: 'true',
+    ENABLE_VXTWITTER_FALLBACK: 'true',
+    RSS_FALLBACK_URL_TEMPLATES: 'https://rss.test/{username}/rss',
+  };
+  await initStorage(env);
+
+  // 1) Valid empty fxtwitter ({ code: 200, results: [] }) must NOT failover and must NOT trip CB
+  let mirrorCalled = false;
+  const emptyFx = await fetchTimelineWithFallback('NASA', db, env, {
+    fetchImpl: async (url) => {
+      if (String(url).includes('mirror.fx.test')) mirrorCalled = true;
+      return new Response(JSON.stringify({ code: 200, results: [] }), { status: 200 });
+    },
+  });
+  assert.deepEqual(emptyFx.tweets, []);
+  assert.equal(mirrorCalled, false);
+  assert.equal((await getProviderCircuitState(db, 'fxtwitter')).failures, 0);
+  const fxMetricsAfterEmpty = (await getAllProviderMetrics(db)).fxtwitter;
+  assert.equal(fxMetricsAfterEmpty.empty200Count, 1);
+  assert.equal(fxMetricsAfterEmpty.badSchemaCount, 0);
+
+  // 2) Valid empty RSS (<rss><channel/></rss>) returns empty without error
+  const emptyRss = await fetchRssTimeline('NASA', ['https://rss.test/{username}/rss'], {
+    fetchImpl: async () => new Response('<rss version="2.0"><channel></channel></rss>', { status: 200 }),
+  });
+  assert.deepEqual(emptyRss.tweets, []);
+  assert.equal(emptyRss.isEmpty200, true);
+
+  // 3) FxTwitter HTTP 200 bad schema ({} and { code: 200, results: null }) -> FX_BAD_SCHEMA + failover + bad_schema_count
+  const validMirrorTweet = {
+    code: 200,
+    results: [
+      {
+        id: '9001',
+        text: 'ok from mirror',
+        author: { screen_name: 'NASA', id: '11348282' },
+        media: { photos: [{ id: 'p1', type: 'photo', url: 'https://pbs.twimg.com/media/abc.jpg' }] },
+      },
+    ],
+  };
+  const badSchemaFallback = await fetchTimelineWithFallback('NASA', db, env, {
+    fetchImpl: async (url) => {
+      if (String(url).includes('primary.fx.test')) {
+        return new Response(JSON.stringify({ code: 200, results: null }), { status: 200 });
+      }
+      return new Response(JSON.stringify(validMirrorTweet), { status: 200 });
+    },
+  });
+  assert.equal(badSchemaFallback.provider, 'fxembed_mirror');
+  assert.equal(badSchemaFallback.tweets.length, 1);
+  assert.equal((await getProviderCircuitState(db, 'fxtwitter')).failures, 1);
+  assert.equal((await getAllProviderMetrics(db)).fxtwitter.badSchemaCount, 1);
+
+  // 4) lookupProfileDetailed rejects bad schema and falls over to mirror
+  const lookup = await lookupProfileDetailed('NASA', {
+    baseUrls: ['https://primary.fx.test', 'https://mirror.fx.test'],
+    maxAttempts: 1,
+    baseDelayMs: 0,
+    fetchImpl: async (url) => {
+      if (String(url).includes('primary.fx.test')) {
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+      return new Response(JSON.stringify(validMirrorTweet), { status: 200 });
+    },
+  });
+  assert.equal(lookup.status, 'ok');
+  assert.equal(lookup.user.screen_name, 'NASA');
+
+  // 5) syndication_tl bot-wall (missing __NEXT_DATA__) -> SYND_BOT_WALL & opens CB (threshold=2, cooldown >= 30m)
+  await assert.rejects(
+    () => fetchSyndicationTimeline('NASA', { fetchImpl: async () => new Response('<html>bot wall</html>', { status: 200 }) }),
+    (err) => err.errorCode === ErrorCodes.SYND_BOT_WALL
+  );
+  for (let i = 0; i < 2; i++) {
+    await fetchTimelineWithFallback('NASA', db, { ...env, FXEMBED_MIRROR_URLS: '', RSS_FALLBACK_URL_TEMPLATES: '' }, {
+      fetchImpl: async (url) => {
+        if (String(url).includes('syndication.twitter.com')) {
+          return new Response('<html>challenge</html>', { status: 200 });
+        }
+        return new Response('err', { status: 503 });
+      },
+    }).catch(() => {});
+  }
+  const syndCb = await getProviderCircuitState(db, 'syndication_tl');
+  assert.equal(syndCb.state, 'open');
+  assert.ok(Date.parse(syndCb.openUntil) - Date.now() >= 29 * 60 * 1000);
+
+  // 6) vxtwitter & syndication_tweet bad JSON / missing ID -> VX_BAD_JSON / SYND_BAD_JSON, while text-only & tombstone are clean
+  await assert.rejects(
+    () => fetchVxTwitterStatusDetailed('NASA', '123', { fetchImpl: async () => new Response('not-json', { status: 200 }) }),
+    (err) => err.errorCode === ErrorCodes.VX_BAD_JSON
+  );
+  await assert.rejects(
+    () => fetchVxTwitterStatusDetailed('NASA', '123', { fetchImpl: async () => new Response('{}', { status: 200 }) }),
+    (err) => err.errorCode === ErrorCodes.VX_BAD_JSON
+  );
+  const vxTextOnly = await fetchVxTwitterStatusDetailed('NASA', '123', {
+    fetchImpl: async () => new Response(JSON.stringify({ tweetID: '123', text: 'no media', media_extended: [] }), { status: 200 }),
+  });
+  assert.equal(vxTextOnly.status, 'no_media');
+
+  await assert.rejects(
+    () => fetchSyndicationStatusDetailed('123', { fetchImpl: async () => new Response('<html>nope</html>', { status: 200 }) }),
+    (err) => err.errorCode === ErrorCodes.SYND_BAD_JSON
+  );
+  const syndTombstone = await fetchSyndicationStatusDetailed('123', {
+    fetchImpl: async () => new Response(JSON.stringify({ __typename: 'TweetTombstone' }), { status: 200 }),
+  });
+  assert.equal(syndTombstone.status, 'not_found');
+
+  // 7) Invalid RSS XML throws RSS_BAD_XML
+  await assert.rejects(
+    () => fetchRssTimeline('NASA', ['https://rss.test/{username}/rss'], { fetchImpl: async () => new Response('<html>blocked</html>', { status: 200 }) }),
+    (err) => err.errorCode === ErrorCodes.RSS_BAD_XML
+  );
+
+  // 8) Single tweet failover: fxtwitter bad schema -> vxtwitter bad JSON -> syndication_tweet ok
+  const db2 = createMemoryD1();
+  await initStorage({ STATE_DB: db2 });
+  const env2 = { ...env, STATE_DB: db2, FXEMBED_MIRROR_URLS: '' };
+  const singleRes = await fetchSingleTweetDetailed('NASA', '555', db2, env2, {
+    fetchImpl: async (url) => {
+      const s = String(url);
+      if (s.includes('primary.fx.test')) return new Response(JSON.stringify({ code: 200 }), { status: 200 });
+      if (s.includes('vxtwitter.com')) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      return new Response(
+        JSON.stringify({
+          id_str: '555',
+          text: 'from synd',
+          user: { screen_name: 'NASA', id_str: '1' },
+          mediaDetails: [{ id_str: 'm1', type: 'photo', media_url_https: 'https://pbs.twimg.com/media/synd.jpg' }],
+        }),
+        { status: 200 }
+      );
+    },
+  });
+  assert.equal(singleRes.status, 'ok');
+  assert.equal(singleRes.provider, 'syndication_tweet');
+  assert.equal((await getAllProviderMetrics(db2)).fxtwitter.badSchemaCount, 1);
+  assert.equal((await getAllProviderMetrics(db2)).vxtwitter.badSchemaCount, 1);
+});
+
+test('v1.1.0 RSS pending hydration, Persist-Before-Bookmark (P0), text-only exclusion & anti-starvation budget (P1)', async () => {
+  const db = createMemoryD1();
+  const env = {
+    STATE_DB: db,
+    TARGET_ACCOUNTS: 'NASA',
+    TELEGRAM_BOT_TOKEN: '123:TEST',
+    TELEGRAM_CHAT_ID: '-100111',
+    ADMIN_USER_ID: '42',
+    FXTWITTER_BASE_URL: 'https://fx.test',
+    ENABLE_SYNDICATION_FALLBACK: 'false',
+    ENABLE_VXTWITTER_FALLBACK: 'false',
+    RSS_FALLBACK_URL_TEMPLATES: 'https://rss.test/{username}',
+    MAX_SUBREQUESTS_PER_RUN: '40',
+    SEND_DELAY_MS: '0',
+  };
+  await initStorage(env);
+  await addTargetAccount(db, env, 'NASA');
+  await recordAccountSuccess(db, 'NASA', { lastTweetId: '100' });
+
+  // 1) RSS returns 8 newer IDs (101..108) with maxHydrate=2 -> 2 hydrated, 6 queued to pendingIds; text-only not queued
+  const rssXml = `<rss><channel>${[108, 107, 106, 105, 104, 103, 102, 101, 99]
+    .map((id) => `<item><link>https://x.com/NASA/status/${id}</link></item>`)
+    .join('')}</channel></rss>`;
+  const rssRes = await fetchRssTimeline('NASA', ['https://rss.test/{username}'], {
+    maxHydrate: 2,
+    stopBeforeId: '100',
+    fetchImpl: async () => new Response(rssXml, { status: 200 }),
+    hydrateFn: async (_u, id) => {
+      if (id === '108') {
+        return {
+          status: 'ok',
+          tweet: {
+            tweetId: '108',
+            username: 'NASA',
+            authorUsername: 'NASA',
+            text: 'photo',
+            url: 'https://x.com/NASA/status/108',
+            media: [{ mediaId: 'm108', type: 'photo', url: 'https://pbs.twimg.com/media/108.jpg' }],
+          },
+        };
+      }
+      if (id === '107') return { status: 'no_media', tweet: null };
+      return { status: 'transient_error', errorCode: ErrorCodes.FX_5XX, error: 'boom' };
+    },
+  });
+  assert.equal(rssRes.tweets.length, 1);
+  assert.equal(rssRes.tweets[0].tweetId, '108');
+  // 107 is no_media (excluded), 99 is older than stopBeforeId (excluded), remaining 106..101 (6 IDs) are pending
+  assert.deepEqual(
+    rssRes.pendingIds.map((p) => p.tweetId),
+    ['106', '105', '104', '103', '102', '101']
+  );
+
+  // 2) Persist-Before-Bookmark: if INSERT INTO pending_tweets fails, accounts.last_tweet_id MUST NOT advance!
+  await recordProviderCircuitFailure(db, 'fxtwitter', { threshold: 2, cooldownSeconds: 600 });
+  await recordProviderCircuitFailure(db, 'fxtwitter', { threshold: 2, cooldownSeconds: 600 });
+  const failingDb = {
+    prepare(sql) {
+      if (/INSERT\s+OR\s+IGNORE\s+INTO\s+pending_tweets/i.test(sql)) {
+        return {
+          bind() {
+            return {
+              async run() {
+                throw new Error('D1 pending write failed');
+              },
+            };
+          },
+        };
+      }
+      return db.prepare(sql);
+    },
+    async batch(stmts) {
+      for (const s of stmts) {
+        if (!s || typeof s.run !== 'function') throw new Error('D1 pending batch write failed');
+      }
+      return db.batch(stmts);
+    },
+  };
+  await assert.rejects(
+    () =>
+      pollAccount('NASA', failingDb, env, {
+        sendDelayMs: 0,
+        fetchImpl: async (url) => {
+          if (String(url).includes('rss.test')) return new Response(rssXml, { status: 200 });
+          if (String(url).includes('api.telegram.org')) return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+          return new Response('err', { status: 503 });
+        },
+      }),
+    /D1 pending/i
+  );
+  const accAfterFail = await db.prepare("SELECT last_tweet_id FROM accounts WHERE account_key = 'nasa'").first();
+  assert.equal(accAfterFail.last_tweet_id, '100', 'Bookmark must NOT advance when pending_tweets enqueue fails');
+
+  // 3) Anti-starvation budget (P1): Retry queue full + Pending queue full + Due account -> Live Polling still runs!
+  const dbStarve = createMemoryD1();
+  const envStarve = {
+    STATE_DB: dbStarve,
+    TARGET_ACCOUNTS: 'NASA',
+    TELEGRAM_BOT_TOKEN: '123:TEST',
+    TELEGRAM_CHAT_ID: '-100111',
+    ADMIN_USER_ID: '42',
+    FXTWITTER_BASE_URL: 'https://fx.test',
+    ENABLE_SYNDICATION_FALLBACK: 'false',
+    ENABLE_VXTWITTER_FALLBACK: 'false',
+    MAX_SUBREQUESTS_PER_RUN: '40',
+    SEND_DELAY_MS: '0',
+  };
+  await initStorage(envStarve);
+  await addTargetAccount(dbStarve, envStarve, 'NASA');
+  await recordAccountSuccess(dbStarve, 'NASA', { lastTweetId: '50' });
+  for (let i = 1; i <= 6; i++) {
+    await upsertRetryItem(dbStarve, {
+      tweetId: String(200 + i),
+      accountKey: 'nasa',
+      payload: {
+        tweetId: String(200 + i),
+        username: 'NASA',
+        authorUsername: 'NASA',
+        text: `retry ${i}`,
+        url: `https://x.com/NASA/status/${200 + i}`,
+        media: [{ mediaId: `rm${i}`, type: 'photo', url: `https://pbs.twimg.com/media/r${i}.jpg` }],
+      },
+      errorCode: 'TG_5XX',
+      error: 'temp',
+    });
+    await enqueuePendingTweets(dbStarve, [{ tweetId: String(300 + i), accountKey: 'nasa', username: 'NASA', sourceProvider: 'rss' }]);
+  }
+  await dbStarve.prepare("UPDATE retry_queue SET next_retry_at = '2020-01-01T00:00:00Z'").run();
+  await dbStarve.prepare("UPDATE pending_tweets SET next_retry_at = '2020-01-01T00:00:00Z'").run();
+
+  let livePolled = false;
+  const runOut = await runPoll(envStarve, {
+    sendDelayMs: 0,
+    ignoreSchedule: true,
+    fetchImpl: async (url) => {
+      const s = String(url);
+      if (s.includes('/2/profile/NASA/media')) {
+        livePolled = true;
+        return new Response(JSON.stringify({ code: 200, results: [] }), { status: 200 });
+      }
+      if (s.includes('/NASA/status/')) {
+        const tid = s.split('/').pop();
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            tweet: {
+              id: tid,
+              text: 'hydrated',
+              author: { screen_name: 'NASA', id: '1' },
+              media: { photos: [{ id: `pm${tid}`, type: 'photo', url: `https://pbs.twimg.com/media/p${tid}.jpg` }] },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (s.includes('api.telegram.org')) {
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+      }
+      return new Response('err', { status: 500 });
+    },
+  });
+  assert.equal(runOut.retryOut.processed, 3, 'Retry queue must be capped at 3 items when accounts are due');
+  assert.equal(runOut.pendingOut.processed, 3, 'Pending queue must be capped at 3 items when accounts are due');
+  assert.equal(livePolled, true, 'Live polling must NOT be starved by Retry + Pending queues');
+});
+
+test('v1.1.0 zero-auth static scan and /providers shadow dry-run', async () => {
+  // 1) Zero-auth static scan across all files in cloudflare_worker/src
+  const forbiddenPatterns = [
+    /\bSet-Cookie\b/i,
+    /\bX-Guest-Token\b/i,
+    /\bauth_token\b/i,
+    /\bct0\b/,
+    /\bX_COOKIE\b/,
+    /\bTWITTER_BEARER_TOKEN\b/,
+    /\bX_PASSWORD\b/,
+    /api\.twitter\.com\/2\//i,
+    /api\.x\.com\/2\//i,
+    /['"`]Cookie['"`]\s*:/i,
+  ];
+  const walk = (dir) => {
+    const out = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) out.push(...walk(full));
+      else if (entry.name.endsWith('.js')) out.push(full);
+    }
+    return out;
+  };
+  for (const file of walk(path.join(WORKER_ROOT, 'src'))) {
+    const src = fs.readFileSync(file, 'utf8');
+    for (const re of forbiddenPatterns) {
+      assert.ok(!re.test(src), `Zero-Auth violation (${re}) in ${path.relative(WORKER_ROOT, file)}`);
+    }
+  }
+
+  // 2) /providers shadow @NASA runs dry-run (0 media sent, 0 sent_media rows, 0 CB changes)
+  const db = createMemoryD1();
+  const env = {
+    STATE_DB: db,
+    TARGET_ACCOUNTS: 'NASA',
+    TELEGRAM_BOT_TOKEN: '123:TEST',
+    TELEGRAM_CHAT_ID: '-100111',
+    ADMIN_USER_ID: '42',
+    FXTWITTER_BASE_URL: 'https://fx.test',
+    FXEMBED_MIRROR_URLS: '',
+    ENABLE_SYNDICATION_FALLBACK: 'true',
+  };
+  await initStorage(env);
+
+  const tgMethods = [];
+  const syndHtml = `<script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+    props: {
+      pageProps: {
+        timeline: {
+          entries: [
+            {
+              content: {
+                tweet: {
+                  id_str: '10',
+                  text: 'shared',
+                  user: { screen_name: 'NASA', id_str: '1' },
+                  mediaDetails: [{ id_str: 'm10', type: 'photo', media_url_https: 'https://pbs.twimg.com/media/10.jpg' }],
+                },
+              },
+            },
+            {
+              content: {
+                tweet: {
+                  id_str: '11',
+                  text: 'only shadow',
+                  user: { screen_name: 'NASA', id_str: '1' },
+                  mediaDetails: [{ id_str: 'm11', type: 'photo', media_url_https: 'https://pbs.twimg.com/media/11.jpg' }],
+                },
+              },
+            },
+          ],
+        },
+      },
+    },
+  })}</script>`;
+
+  const botRes = await handleTelegramUpdate(
+    { message: { text: '/providers shadow @NASA', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+    env,
+    {
+      fetchImpl: async (url) => {
+        const s = String(url);
+        if (s.includes('fx.test')) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              results: [
+                {
+                  id: '10',
+                  text: 'shared',
+                  author: { screen_name: 'NASA', id: '1' },
+                  media: { photos: [{ id: 'm10', type: 'photo', url: 'https://pbs.twimg.com/media/10.jpg' }] },
+                },
+                {
+                  id: '12',
+                  text: 'only primary',
+                  author: { screen_name: 'NASA', id: '1' },
+                  media: { photos: [{ id: 'm12', type: 'photo', url: 'https://pbs.twimg.com/media/12.jpg' }] },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (s.includes('syndication.twitter.com')) return new Response(syndHtml, { status: 200 });
+        if (s.includes('api.telegram.org')) {
+          const method = s.split('/').pop();
+          tgMethods.push(method);
+          return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+        }
+        return new Response('err', { status: 500 });
+      },
+    }
+  );
+  assert.equal(botRes.handled, true);
+  assert.equal(botRes.diff.matchedCount, 1);
+  assert.deepEqual(botRes.diff.missingInShadow, ['12']);
+  assert.deepEqual(botRes.diff.missingInPrimary, ['11']);
+  assert.deepEqual(tgMethods, ['sendMessage'], 'Shadow mode must send 0 Telegram media messages');
+  assert.equal((await db.prepare('SELECT COUNT(*) AS cnt FROM sent_media').first()).cnt, 0);
+  assert.equal(Object.keys(await getAllProviderMetrics(db)).length, 0);
+});
+
+test('v1.1.0 extra 8 edge-case guarantees: partial multi-chat, atomic claim, retry_queue DB error, paused idle, 404 endpoint, shadow timeout, metrics DB error & DLQ restore', async () => {
+  // #1 Tweet sent to Channel A but Channel B fails -> NOT marked globally complete
+  {
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TARGET_ACCOUNTS: 'NASA',
+      TELEGRAM_BOT_TOKEN: '123:TEST',
+      TELEGRAM_CHAT_ID: '-100111,-100222',
+      ADMIN_USER_ID: '42',
+      FXTWITTER_BASE_URL: 'https://fx.test',
+      ENABLE_SYNDICATION_FALLBACK: 'false',
+      ENABLE_VXTWITTER_FALLBACK: 'false',
+      SEND_DELAY_MS: '0',
+    };
+    await initStorage(env);
+    await addTargetAccount(db, env, 'NASA');
+    await enqueuePendingTweets(db, [{ tweetId: '701', accountKey: 'nasa', username: 'NASA', sourceProvider: 'rss' }]);
+
+    await processPendingHydrations(db, env, {
+      sendDelayMs: 0,
+      fetchImpl: async (url, init) => {
+        const s = String(url);
+        if (s.includes('/NASA/status/701')) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              tweet: {
+                id: '701',
+                text: 'multi',
+                author: { screen_name: 'NASA', id: '1' },
+                media: { photos: [{ id: 'm701', type: 'photo', url: 'https://pbs.twimg.com/media/701.jpg' }] },
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        if (s.includes('api.telegram.org')) {
+          const body = JSON.parse(String(init?.body || '{}'));
+          if (String(body.chat_id) === '-100111') {
+            return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ ok: false, error_code: 500, description: 'Internal error' }), { status: 500 });
+        }
+        return new Response('err', { status: 500 });
+      },
+    });
+    const sentRows = (await db.prepare("SELECT chat_id, status FROM sent_media WHERE tweet_id = '701'").all()).results;
+    assert.equal(sentRows.length, 1);
+    assert.equal(sentRows[0].chat_id, '-100111');
+    const retryRow = await db.prepare("SELECT tweet_id FROM retry_queue WHERE tweet_id = '701'").first();
+    assert.ok(retryRow, 'Channel B failure must remain queued in retry_queue');
+    assert.equal(await getPendingTweetsCount(db), 0);
+  }
+
+  // #2 Two concurrent Cron workers claiming the same pending ID -> only one claims & processes
+  {
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TARGET_ACCOUNTS: 'NASA',
+      TELEGRAM_BOT_TOKEN: '123:TEST',
+      TELEGRAM_CHAT_ID: '-100111',
+      ADMIN_USER_ID: '42',
+      FXTWITTER_BASE_URL: 'https://fx.test',
+      ENABLE_SYNDICATION_FALLBACK: 'false',
+      ENABLE_VXTWITTER_FALLBACK: 'false',
+      SEND_DELAY_MS: '0',
+    };
+    await initStorage(env);
+    await addTargetAccount(db, env, 'NASA');
+    await enqueuePendingTweets(db, [{ tweetId: '702', accountKey: 'nasa', username: 'NASA', sourceProvider: 'rss' }]);
+
+    let hydrateCalls = 0;
+    let tgCalls = 0;
+    const mockFetch = async (url) => {
+      const s = String(url);
+      if (s.includes('/NASA/status/702')) {
+        hydrateCalls++;
+        await new Promise((r) => setTimeout(r, 25));
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            tweet: {
+              id: '702',
+              text: 'once',
+              author: { screen_name: 'NASA', id: '1' },
+              media: { photos: [{ id: 'm702', type: 'photo', url: 'https://pbs.twimg.com/media/702.jpg' }] },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (s.includes('api.telegram.org')) {
+        tgCalls++;
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+      }
+      return new Response('err', { status: 500 });
+    };
+
+    const [a, b] = await Promise.all([
+      processPendingHydrations(db, env, { fetchImpl: mockFetch, claimOwner: 'cronA', sendDelayMs: 0 }),
+      processPendingHydrations(db, env, { fetchImpl: mockFetch, claimOwner: 'cronB', sendDelayMs: 0 }),
+    ]);
+    assert.equal(a.processed + b.processed, 1);
+    assert.equal(hydrateCalls, 1);
+    assert.equal(tgCalls, 1);
+  }
+
+  // #3 Telegram fails AND writing retry_queue fails -> pending_tweets MUST NOT be deleted
+  {
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TARGET_ACCOUNTS: 'NASA',
+      TELEGRAM_BOT_TOKEN: '123:TEST',
+      TELEGRAM_CHAT_ID: '-100111',
+      ADMIN_USER_ID: '42',
+      FXTWITTER_BASE_URL: 'https://fx.test',
+      ENABLE_SYNDICATION_FALLBACK: 'false',
+      ENABLE_VXTWITTER_FALLBACK: 'false',
+      SEND_DELAY_MS: '0',
+    };
+    await initStorage(env);
+    await addTargetAccount(db, env, 'NASA');
+    await enqueuePendingTweets(db, [{ tweetId: '703', accountKey: 'nasa', username: 'NASA', sourceProvider: 'rss' }]);
+
+    const brokenRetryDb = {
+      prepare(sql) {
+        if (/INSERT\s+INTO\s+retry_queue/i.test(sql)) {
+          return {
+            bind() {
+              return {
+                async run() {
+                  throw new Error('retry_queue write boom');
+                },
+              };
+            },
+          };
+        }
+        return db.prepare(sql);
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+
+    const out = await processPendingHydrations(brokenRetryDb, env, {
+      sendDelayMs: 0,
+      fetchImpl: async (url) => {
+        const s = String(url);
+        if (s.includes('/NASA/status/703')) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              tweet: {
+                id: '703',
+                text: 'fail both',
+                author: { screen_name: 'NASA', id: '1' },
+                media: { photos: [{ id: 'm703', type: 'photo', url: 'https://pbs.twimg.com/media/703.jpg' }] },
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        if (s.includes('api.telegram.org')) {
+          return new Response(JSON.stringify({ ok: false, error_code: 500, description: 'TG down' }), { status: 500 });
+        }
+        return new Response('err', { status: 500 });
+      },
+    });
+    assert.ok(out.failed >= 1);
+    const stillPending = await db.prepare("SELECT tweet_id, claimed_until FROM pending_tweets WHERE tweet_id = '703'").first();
+    assert.ok(stillPending, 'pending_tweets row must NOT be deleted when retry_queue write fails');
+    assert.equal(stillPending.claimed_until, null, 'claim should be released so future runs can retry');
+  }
+
+  // #4 Paused account with due pending tweet -> not hydrated AND Idle Fast Path stays idle
+  {
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TARGET_ACCOUNTS: 'NASA',
+      TELEGRAM_BOT_TOKEN: '123:TEST',
+      TELEGRAM_CHAT_ID: '-100111',
+      ADMIN_USER_ID: '42',
+    };
+    await initStorage(env);
+    await addTargetAccount(db, env, 'NASA');
+    await setAccountStatus(db, 'NASA', 'paused');
+    await enqueuePendingTweets(db, [{ tweetId: '704', accountKey: 'nasa', username: 'NASA', sourceProvider: 'rss' }]);
+    await db.prepare("UPDATE pending_tweets SET next_retry_at = '2020-01-01T00:00:00Z'").run();
+
+    const work = await hasPendingCronWork(db);
+    assert.equal(work.idle, true, 'Paused account pending tweet must NOT wake Cron out of Idle Fast Path');
+    assert.equal((await getDuePendingTweets(db, 5)).length, 0);
+    const out = await processPendingHydrations(db, env, {
+      fetchImpl: async () => {
+        throw new Error('Should not fetch for paused account');
+      },
+    });
+    assert.equal(out.processed, 0);
+    assert.equal(await getPendingTweetsCount(db), 1);
+  }
+
+  // #5 Upstream HTTP 404 due to missing endpoint -> UPSTREAM_404_ENDPOINT, NOT treated as deleted tweet
+  {
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TARGET_ACCOUNTS: 'NASA',
+      TELEGRAM_BOT_TOKEN: '123:TEST',
+      TELEGRAM_CHAT_ID: '-100111',
+      ADMIN_USER_ID: '42',
+      FXTWITTER_BASE_URL: 'https://fx.test',
+      ENABLE_VXTWITTER_FALLBACK: 'true',
+      ENABLE_SYNDICATION_FALLBACK: 'true',
+    };
+    await initStorage(env);
+    await addTargetAccount(db, env, 'NASA');
+    await enqueuePendingTweets(db, [{ tweetId: '705', accountKey: 'nasa', username: 'NASA', sourceProvider: 'rss' }]);
+
+    await assert.rejects(
+      () =>
+        fetchSingleStatusDetailed('NASA', '705', {
+          baseUrls: ['https://fx.test'],
+          maxAttempts: 1,
+          baseDelayMs: 0,
+          fetchImpl: async () => new Response('<html>404 Not Found</html>', { status: 404 }),
+        }),
+      (err) => err.errorCode === ErrorCodes.UPSTREAM_404_ENDPOINT
+    );
+
+    const out = await processPendingHydrations(db, env, {
+      fetchImpl: async () => new Response('Cannot GET /status/705', { status: 404 }),
+    });
+    assert.equal(out.dropped, 0);
+    assert.equal(out.failed, 1);
+    const row = await db.prepare("SELECT retry_count, last_error_code FROM pending_tweets WHERE tweet_id = '705'").first();
+    assert.ok(row, 'Pending tweet must stay queued on endpoint 404');
+    assert.equal(row.retry_count, 1);
+    assert.equal(row.last_error_code, ErrorCodes.UPSTREAM_404_ENDPOINT);
+  }
+
+  // #6 Shadow provider timeout -> Primary still returns normal results
+  {
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TARGET_ACCOUNTS: 'NASA',
+      FXTWITTER_BASE_URL: 'https://fx.test',
+      ENABLE_SYNDICATION_FALLBACK: 'true',
+    };
+    await initStorage(env);
+    const diff = await runProviderShadowDiff('NASA', db, env, {
+      shadowProvider: 'syndication_tl',
+      timeoutMs: 1000,
+      fetchImpl: async (url) => {
+        if (String(url).includes('syndication.twitter.com')) {
+          const err = new Error('The operation timed out');
+          err.name = 'TimeoutError';
+          throw err;
+        }
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            results: [
+              {
+                id: '801',
+                text: 'primary ok',
+                author: { screen_name: 'NASA', id: '1' },
+                media: { photos: [{ id: 'm801', type: 'photo', url: 'https://pbs.twimg.com/media/801.jpg' }] },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      },
+    });
+    assert.equal(diff.primary.ok, true);
+    assert.deepEqual(diff.primary.ids, ['801']);
+    assert.equal(diff.shadow.ok, false);
+    assert.equal(diff.shadow.errorCode, ErrorCodes.FX_TIMEOUT);
+  }
+
+  // #7 provider_metrics D1 write failure -> does not break successful fetch AND does not mask primary error
+  {
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TARGET_ACCOUNTS: 'NASA',
+      FXTWITTER_BASE_URL: 'https://fx.test',
+      ENABLE_SYNDICATION_FALLBACK: 'false',
+    };
+    await initStorage(env);
+    const failingMetricDb = {
+      prepare(sql) {
+        if (/INSERT\s+INTO\s+provider_metrics/i.test(sql)) {
+          return {
+            bind() {
+              return {
+                async run() {
+                  throw new Error('metrics write failed');
+                },
+              };
+            },
+          };
+        }
+        return db.prepare(sql);
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+
+    const okRes = await fetchTimelineWithFallback('NASA', failingMetricDb, env, {
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            code: 200,
+            results: [
+              {
+                id: '901',
+                text: 'ok',
+                author: { screen_name: 'NASA', id: '1' },
+                media: { photos: [{ id: 'm901', type: 'photo', url: 'https://pbs.twimg.com/media/901.jpg' }] },
+              },
+            ],
+          }),
+          { status: 200 }
+        ),
+    });
+    assert.equal(okRes.tweets.length, 1);
+
+    await assert.rejects(
+      () =>
+        fetchTimelineWithFallback('NASA', failingMetricDb, env, {
+          fetchImpl: async () => new Response('down', { status: 503 }),
+        }),
+      (err) => err.errorCode === ErrorCodes.FX_5XX
+    );
+  }
+
+  // #8 Pending moves to DLQ then /retry -> restores full source_provider, account_key, username, discovered_at & hydration state
+  {
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TARGET_ACCOUNTS: 'NASA',
+      TELEGRAM_BOT_TOKEN: '123:TEST',
+      TELEGRAM_CHAT_ID: '-100111',
+      ADMIN_USER_ID: '42',
+    };
+    await initStorage(env);
+    await addTargetAccount(db, env, 'NASA');
+    const discoveredAt = '2026-12-20T01:02:03.000Z';
+    await enqueuePendingTweets(db, [
+      {
+        tweetId: '708',
+        accountKey: 'nasa',
+        username: 'NASA',
+        sourceProvider: 'rss',
+        discoveredAt,
+      },
+    ]);
+
+    const item = (await getDuePendingTweets(db, 5))[0];
+    let lastRes;
+    for (let i = 0; i < 5; i++) {
+      lastRes = await recordPendingTweetFailure(db, item, {
+        errorCode: ErrorCodes.FX_5XX,
+        error: 'still failing',
+        maxRetries: 5,
+      });
+    }
+    assert.equal(lastRes.movedToDlq, true);
+    assert.equal(await getPendingTweetsCount(db), 0);
+
+    const requeued = await requeueDeadLetter(db, '708');
+    assert.equal(requeued, 1);
+    const restored = await db.prepare("SELECT * FROM pending_tweets WHERE tweet_id = '708'").first();
+    assert.ok(restored, 'Requeued hydration DLQ item must return to pending_tweets, NOT retry_queue');
+    assert.equal(restored.source_provider, 'rss');
+    assert.equal(restored.account_key, 'nasa');
+    assert.equal(restored.username, 'NASA');
+    assert.equal(restored.discovered_at, discoveredAt);
+    assert.equal(restored.retry_count, 0);
+    assert.equal(restored.claimed_by, null);
+    assert.equal((await db.prepare("SELECT COUNT(*) AS cnt FROM retry_queue WHERE tweet_id = '708'").first()).cnt, 0);
+
+    // Backup/restore preserves pendingTweets
+    const backup = await exportBackup(db, env);
+    assert.equal(backup.pendingTweets.length, 1);
+    const dbCopy = createMemoryD1();
+    await initStorage({ STATE_DB: dbCopy });
+    await restoreBackup(dbCopy, backup);
+    assert.equal(await getPendingTweetsCount(dbCopy), 1);
+  }
 });

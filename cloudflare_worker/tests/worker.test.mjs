@@ -43,6 +43,7 @@ import {
 } from '../src/providers/syndication.js';
 import { fetchVxTwitterStatusDetailed, parseVxTwitterStatus } from '../src/providers/vxtwitter.js';
 import worker, {
+  computeDynamicBackfillBatch,
   handleDownloadRequest,
   pollAccount,
   processBackfillJob,
@@ -71,7 +72,9 @@ import {
   addRecipientChat,
   addTargetAccount,
   applyGlobalPollInterval,
+  cancelActiveBackfillJobsForAccount,
   claimPendingTweet,
+  createOrUpdateBackfillJob,
   enqueuePendingTweets,
   exportBackup,
   getAccountDailyStats,
@@ -84,6 +87,7 @@ import {
   getEffectiveVideoConfig,
   getEffectiveWorkerPublicUrl,
   getGlobalPollIntervalSec,
+  getPendingMediaByChat,
   getPendingTweetsCount,
   getPollableAccounts,
   getProviderCircuitState,
@@ -96,6 +100,7 @@ import {
   recordAccountDailyStat,
   recordAccountFailure,
   recordAccountSuccess,
+  recordBackfillJobError,
   recordPendingTweetFailure,
   recordProviderCircuitFailure,
   releasePollLock,
@@ -1648,7 +1653,7 @@ test('v0.8.0 features: /sensitive off|on|skip & override, spoiler skips sendDocu
   assert.equal(accAfterGrab.last_tweet_id, '999');
 });
 
-test('v1.1.0 schema parity: consolidated schema.sql matches sequential migrations 0001 -> 0002 -> 0003 -> 0004 -> 0005', () => {
+test('v1.1.3 schema parity: consolidated schema.sql matches sequential migrations 0001 -> 0006', () => {
   const dbA = new DatabaseSync(':memory:');
   const dbB = new DatabaseSync(':memory:');
 
@@ -1661,6 +1666,7 @@ test('v1.1.0 schema parity: consolidated schema.sql matches sequential migration
     '0003_polling_scheduler.sql',
     '0004_adaptive_polling.sql',
     '0005_pending_hydration_and_providers.sql',
+    '0006_backfill_ux_and_notify.sql',
   ]) {
     dbB.exec(fs.readFileSync(path.join(WORKER_ROOT, 'migrations', mig), 'utf8'));
   }
@@ -4197,4 +4203,435 @@ test('v1.1.2 provider CB UX: remaining cooldown display, /providers reset (cmd &
   assert.equal((await getProviderCircuitState(db, 'syndication_tl')).state, 'closed');
   const cbEdit = sentMessages.filter((m) => m.method === 'editMessageText').pop();
   assert.equal(cbEdit.body.reply_markup, undefined);
+});
+
+test('v1.1.3 legacy wildcard dedup & force backfill, provider resilience, CB per-run cap/escalation, backfill UX & safety guardrails', async () => {
+  // 1) Legacy wildcard '*' dedup: poll still skips, backfill delivers to concrete channel, force resends even exact
+  {
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TARGET_ACCOUNTS: 'sanjiaoyuan',
+      TELEGRAM_BOT_TOKEN: '123:TEST',
+      TELEGRAM_CHAT_ID: '-1005608372601',
+      ADMIN_USER_ID: '42',
+      SEND_DELAY_MS: '0',
+    };
+    await initStorage(env);
+    await db
+      .prepare(
+        `INSERT INTO sent_media (tweet_id, media_id, chat_id, account_key, status, created_at)
+         VALUES ('2133797410954690621', 'm1', '*', 'sanjiaoyuan', 'sent', '2026-12-20T16:48:39.322Z')`
+      )
+      .run();
+    const tweet = {
+      tweetId: '2133797410954690621',
+      media: [{ mediaId: 'm1', type: 'photo', url: 'https://pbs.twimg.com/media/m1.jpg' }],
+    };
+    const pollPending = await getPendingMediaByChat(db, tweet, ['-1005608372601'], { mode: 'poll' });
+    assert.deepEqual(pollPending, {}, 'poll mode must still skip legacy wildcard sent rows');
+
+    const bfPending = await getPendingMediaByChat(db, tweet, ['-1005608372601'], { mode: 'backfill' });
+    assert.equal(bfPending['-1005608372601']?.length, 1, 'backfill must deliver when concrete chat has no exact row');
+
+    // Once delivered to concrete channel, normal backfill skips it, force resends it
+    await db
+      .prepare(
+        `INSERT INTO sent_media (tweet_id, media_id, chat_id, account_key, status, created_at)
+         VALUES ('2133797410954690621', 'm1', '-1005608372601', 'sanjiaoyuan', 'sent', '2026-12-25T11:00:00.000Z')`
+      )
+      .run();
+    const bfExactSkip = await getPendingMediaByChat(db, tweet, ['-1005608372601'], { mode: 'backfill' });
+    assert.deepEqual(bfExactSkip, {}, 'backfill must skip exact already-sent rows for that channel');
+
+    const bfForce = await getPendingMediaByChat(db, tweet, ['-1005608372601'], { mode: 'backfill', force: true });
+    assert.equal(bfForce['-1005608372601']?.length, 1, 'force backfill must resend even exact already-sent rows');
+  }
+
+  // 2) FX_403_TRANSIENT: 1x inline retry succeeds, skips probeOnce when recently succeeded, SYND_429 does not overwrite primaryErr, protected skips syndication_tl
+  {
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TARGET_ACCOUNTS: 'pubacc,protacc',
+      FXTWITTER_BASE_URL: 'https://fx.test',
+      ENABLE_SYNDICATION_FALLBACK: 'true',
+      SEND_DELAY_MS: '0',
+    };
+    await initStorage(env);
+
+    // Retry 1x on transient 403 succeeds
+    let mediaHits = 0;
+    const retryOk = await fetchTimelineWithFallback(
+      {
+        accountKey: 'pubacc',
+        username: 'pubacc',
+        status: 'active',
+        lastSuccessAt: new Date().toISOString(),
+        consecutiveErrors: 0,
+      },
+      db,
+      env,
+      {
+        interactive: true,
+        baseDelayMs: 0,
+        fetchImpl: async (url) => {
+          if (String(url).includes('/media')) {
+            mediaHits++;
+            if (mediaHits === 1) return new Response('', { status: 403 });
+            return new Response(
+              JSON.stringify({
+                code: 200,
+                results: [
+                  {
+                    id: '11',
+                    text: 'recovered',
+                    author: { screen_name: 'pubacc', id: '1' },
+                    media: { all: [{ type: 'photo', id: 'p11', url: 'https://pbs.twimg.com/media/11.jpg' }] },
+                  },
+                ],
+              }),
+              { status: 200 }
+            );
+          }
+          throw new Error(`Unexpected call: ${url}`);
+        },
+      }
+    );
+    assert.equal(mediaHits, 2);
+    assert.equal(retryOk.tweets.length, 1);
+
+    // Persistent 403 on recently succeeded account skips extra /2/profile probe & preserves primaryErr over SYND_429
+    let profileProbeCalled = false;
+    let syndCalled = false;
+    await assert.rejects(
+      () =>
+        fetchTimelineWithFallback(
+          {
+            accountKey: 'pubacc',
+            username: 'pubacc',
+            status: 'active',
+            lastSuccessAt: new Date().toISOString(),
+            consecutiveErrors: 0,
+          },
+          db,
+          env,
+          {
+            interactive: true,
+            baseDelayMs: 0,
+            fetchImpl: async (url) => {
+              const s = String(url);
+              if (s.includes('/media')) return new Response('', { status: 403 });
+              if (s.endsWith('/2/profile/pubacc')) {
+                profileProbeCalled = true;
+                return new Response('{}', { status: 200 });
+              }
+              if (s.includes('syndication.twitter.com')) {
+                syndCalled = true;
+                return new Response('Rate limit exceeded', { status: 429 });
+              }
+              return new Response('err', { status: 500 });
+            },
+          }
+        ),
+      (err) => err.errorCode === ErrorCodes.FX_403_TRANSIENT && err.fallbackErrorCode === ErrorCodes.SYND_429
+    );
+    assert.equal(profileProbeCalled, false, 'Must skip extra /2/profile probe when recently succeeded and consecutiveErrors < 2');
+    assert.equal(syndCalled, true);
+
+    // Protected account skips syndication_tl
+    let protSyndCalled = false;
+    await assert.rejects(
+      () =>
+        fetchTimelineWithFallback(
+          { accountKey: 'protacc', username: 'protacc', status: 'protected', consecutiveErrors: 2 },
+          db,
+          env,
+          {
+            interactive: true,
+            baseDelayMs: 0,
+            fetchImpl: async (url) => {
+              const s = String(url);
+              if (s.includes('syndication.twitter.com')) {
+                protSyndCalled = true;
+                return new Response('Rate limit exceeded', { status: 429 });
+              }
+              return new Response(JSON.stringify({ code: 403, message: 'Protected account' }), { status: 403 });
+            },
+          }
+        ),
+      (err) => err.errorCode === ErrorCodes.FX_403_PROTECTED
+    );
+    assert.equal(protSyndCalled, false, 'Protected account must not fall through to syndication_tl');
+  }
+
+  // 3) CB per-run failure cap, default threshold 5, and escalating cooldown (180s -> 300s -> 600s)
+  {
+    const db = createMemoryD1();
+    await initStorage({ STATE_DB: db });
+
+    const r1a = await recordProviderCircuitFailure(db, 'fxtwitter', { threshold: 5, cooldownSeconds: 180, runId: 'run_1' });
+    const r1b = await recordProviderCircuitFailure(db, 'fxtwitter', { threshold: 5, cooldownSeconds: 180, runId: 'run_1' });
+    const r1c = await recordProviderCircuitFailure(db, 'fxtwitter', { threshold: 5, cooldownSeconds: 180, runId: 'run_1' });
+    assert.equal(r1a.failures, 1);
+    assert.equal(r1b.failures, 1);
+    assert.equal(r1b.cappedForRun, true);
+    assert.equal(r1c.failures, 1);
+    assert.equal(r1c.state, 'closed');
+
+    for (let i = 2; i <= 5; i++) {
+      await recordProviderCircuitFailure(db, 'fxtwitter', { threshold: 5, cooldownSeconds: 180, runId: `run_${i}` });
+    }
+    const open1 = await getProviderCircuitState(db, 'fxtwitter');
+    assert.equal(open1.state, 'open');
+    assert.equal(open1.openCount, 1);
+    const cd1Sec = (Date.parse(open1.openUntil) - Date.now()) / 1000;
+    assert.ok(cd1Sec > 160 && cd1Sec <= 185, `Expected ~180s cooldown, got ${cd1Sec}s`);
+
+    // Simulate half-open expiry -> re-fail escalates to 300s, then 600s
+    await db
+      .prepare("UPDATE settings SET value = ? WHERE key = 'circuit:fx'")
+      .bind(JSON.stringify({ state: 'open', failures: 5, openUntil: new Date(Date.now() - 1000).toISOString(), openCount: 1 }))
+      .run();
+    const open2 = await recordProviderCircuitFailure(db, 'fxtwitter', { threshold: 5, cooldownSeconds: 180, maxCooldownSeconds: 600, runId: 'run_6' });
+    assert.equal(open2.openCount, 2);
+    const cd2Sec = (Date.parse(open2.openUntil) - Date.now()) / 1000;
+    assert.ok(cd2Sec > 280 && cd2Sec <= 305, `Expected ~300s cooldown, got ${cd2Sec}s`);
+
+    await db
+      .prepare("UPDATE settings SET value = ? WHERE key = 'circuit:fx'")
+      .bind(JSON.stringify({ state: 'open', failures: 6, openUntil: new Date(Date.now() - 1000).toISOString(), openCount: 2 }))
+      .run();
+    const open3 = await recordProviderCircuitFailure(db, 'fxtwitter', { threshold: 5, cooldownSeconds: 180, maxCooldownSeconds: 600, runId: 'run_7' });
+    assert.equal(open3.openCount, 3);
+    const cd3Sec = (Date.parse(open3.openUntil) - Date.now()) / 1000;
+    assert.ok(cd3Sec > 580 && cd3Sec <= 605, `Expected ~600s cooldown, got ${cd3Sec}s`);
+  }
+
+  // 4) computeDynamicBackfillBatch scaling & non-fatal lookahead closing empty tail early
+  {
+    assert.equal(computeDynamicBackfillBatch(40, 1), 10);
+    assert.equal(computeDynamicBackfillBatch(40, 3), 4);
+    assert.equal(computeDynamicBackfillBatch(10, 1), 3);
+
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TARGET_ACCOUNTS: 'TailAcc',
+      TELEGRAM_BOT_TOKEN: '123:TEST',
+      TELEGRAM_CHAT_ID: '-100111',
+      ADMIN_USER_ID: '42',
+      FXTWITTER_BASE_URL: 'https://fx.test',
+      ENABLE_SYNDICATION_FALLBACK: 'false',
+      SEND_DELAY_MS: '0',
+    };
+    await initStorage(env);
+
+    // Page 1 returns 2 tweets + cursor 'p2'; Page 2 returns [] (empty tail) -> closes immediately as timeline_exhausted
+    const job = { jobId: 'bf_tail', username: 'TailAcc', requestedCount: 10, deliveredCount: 0, cursor: null, status: 'running', notifyChatId: '42' };
+    const tailRes = await processBackfillJob(job, db, env, {
+      maxPerBatch: 8,
+      sendDelayMs: 0,
+      fetchImpl: async (url, init) => {
+        const s = String(url);
+        if (s.includes('cursor=p2')) {
+          return new Response(JSON.stringify({ code: 200, results: [], cursor: {} }), { status: 200 });
+        }
+        if (s.includes('/media')) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              results: [
+                { id: '202', created_timestamp: 1766000000, text: 'a', author: { screen_name: 'TailAcc' }, media: { all: [{ type: 'photo', id: 'm202', url: 'https://pbs.twimg.com/media/202.jpg' }] } },
+                { id: '201', created_timestamp: 1765000000, text: 'b', author: { screen_name: 'TailAcc' }, media: { all: [{ type: 'photo', id: 'm201', url: 'https://pbs.twimg.com/media/201.jpg' }] } },
+              ],
+              cursor: { bottom: 'p2' },
+            }),
+            { status: 200 }
+          );
+        }
+        if (s.includes('api.telegram.org')) {
+          return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+        }
+        return new Response('err', { status: 500 });
+      },
+    });
+    assert.equal(tailRes.status, 'done');
+    assert.equal(tailRes.completedReason, 'timeline_exhausted');
+    assert.equal(tailRes.deliveredCount, 2);
+
+    // Non-fatal lookahead error preserves page 1 progress and nextCursor
+    const job2 = { jobId: 'bf_look_err', username: 'TailAcc', requestedCount: 10, deliveredCount: 0, cursor: null, status: 'running', notifyChatId: '42' };
+    const nonFatalRes = await processBackfillJob(job2, db, env, {
+      maxPerBatch: 8,
+      sendDelayMs: 0,
+      fetchImpl: async (url) => {
+        const s = String(url);
+        if (s.includes('cursor=p2')) {
+          return new Response('boom', { status: 500 });
+        }
+        if (s.includes('/media')) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              results: [
+                { id: '301', created_timestamp: 1767000000, text: 'c', author: { screen_name: 'TailAcc' }, media: { all: [{ type: 'photo', id: 'm301', url: 'https://pbs.twimg.com/media/301.jpg' }] } },
+              ],
+              cursor: { bottom: 'p2' },
+            }),
+            { status: 200 }
+          );
+        }
+        if (s.includes('api.telegram.org')) {
+          return new Response(JSON.stringify({ ok: true, result: { message_id: 2 } }), { status: 200 });
+        }
+        return new Response('err', { status: 500 });
+      },
+    });
+    assert.equal(nonFatalRes.status, 'running');
+    assert.equal(nonFatalRes.deliveredCount, 1);
+    const savedLookErr = await db.prepare("SELECT cursor, delivered_count FROM backfill_jobs WHERE job_id = 'bf_look_err'").first();
+    assert.equal(savedLookErr.cursor, 'p2');
+    assert.equal(savedLookErr.delivered_count, 1);
+  }
+
+  // 5) /backfill UX: runs Batch 1 immediately, edits single message, supersedes old active job, auto-queues on busy lock, status callbacks, cron completion notify & last_error persist, backup/restore
+  {
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TARGET_ACCOUNTS: 'UxAcc',
+      TELEGRAM_BOT_TOKEN: '123:TEST',
+      TELEGRAM_CHAT_ID: '-100111',
+      ADMIN_USER_ID: '42',
+      FXTWITTER_BASE_URL: 'https://fx.test',
+      ENABLE_SYNDICATION_FALLBACK: 'false',
+      SEND_DELAY_MS: '0',
+    };
+    await initStorage(env);
+
+    // Seed an older running job to verify supersede
+    await createOrUpdateBackfillJob(db, {
+      jobId: 'bf_old',
+      username: 'UxAcc',
+      requestedCount: 20,
+      deliveredCount: 1,
+      status: 'running',
+    });
+
+    const tgLog = [];
+    const mockFetch = async (url, init = {}) => {
+      const s = String(url);
+      if (s.includes('api.telegram.org')) {
+        const method = s.split('/').pop();
+        const body = JSON.parse(String(init.body || '{}'));
+        tgLog.push({ method, body });
+        return new Response(
+          JSON.stringify({ ok: true, result: { message_id: tgLog.length, photo: [{ file_id: `f_${tgLog.length}` }] } }),
+          { status: 200 }
+        );
+      }
+      if (s.includes('/media')) {
+        if (s.includes('cursor=p2')) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              results: Array.from({ length: 2 }, (_, i) => ({
+                id: String(100 - i),
+                created_timestamp: 1765000000 - i * 86400,
+                text: `p2-${i}`,
+                author: { screen_name: 'UxAcc' },
+                media: { all: [{ type: 'photo', id: `m_${100 - i}`, url: `https://pbs.twimg.com/media/${100 - i}.jpg` }] },
+              })),
+              cursor: {},
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            results: Array.from({ length: 8 }, (_, i) => ({
+              id: String(200 - i),
+              created_timestamp: 1766000000 - i * 86400,
+              text: `p1-${i}`,
+              author: { screen_name: 'UxAcc' },
+              media: { all: [{ type: 'photo', id: `m_${200 - i}`, url: `https://pbs.twimg.com/media/${200 - i}.jpg` }] },
+            })),
+            cursor: { bottom: 'p2' },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('err', { status: 500 });
+    };
+
+    // Verify /backfill @UxAcc 10 runs Batch 1 immediately (account seeded by getPollableAccounts)
+    await getPollableAccounts(db, env);
+    await handleTelegramUpdate(
+      { message: { text: '/backfill @UxAcc 10', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+      env,
+      { fetchImpl: mockFetch, runPollFn: runPoll, pollAccountFn: pollAccount, processBackfillJobFn: processBackfillJob }
+    );
+
+    const oldJob = await db.prepare("SELECT status, completed_reason FROM backfill_jobs WHERE job_id = 'bf_old'").first();
+    assert.equal(oldJob.status, 'cancelled');
+    assert.equal(oldJob.completed_reason, 'superseded');
+
+    const editCalls = tgLog.filter((c) => c.method === 'editMessageText');
+    assert.equal(editCalls.length, 1, 'Expected single in-place editMessageText for /backfill Batch 1');
+    assert.match(editCalls[0].body.text, /8\/10/);
+    assert.equal(editCalls[0].body.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data?.startsWith('bf:c:'), true);
+
+    // Push account schedule to future so cron only runs backfill, then verify completion notify
+    await db.prepare("UPDATE accounts SET next_scheduled_poll_at = '2099-01-01T00:00:00.000Z' WHERE account_key = 'uxacc'").run();
+    const cronRes = await runPoll(env, { source: 'cron', sendDelayMs: 0, fetchImpl: mockFetch });
+    assert.equal(cronRes.backfillResults[0].status, 'done', JSON.stringify(cronRes));
+    const notifyMsg = tgLog.filter((c) => c.method === 'sendMessage' && String(c.body.chat_id) === '42').pop();
+    assert.ok(notifyMsg && notifyMsg.body.text.includes('10/10'), 'Cron must notify user on backfill completion');
+
+    // Busy lock auto-queues instead of failing
+    await acquirePollLock(db, 'poll', 'held_by_cron', 'cron', 90);
+    tgLog.length = 0;
+    await handleTelegramUpdate(
+      { message: { text: '/backfill @UxAcc 5 force', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+      env,
+      { fetchImpl: mockFetch, runPollFn: runPoll, pollAccountFn: pollAccount, processBackfillJobFn: processBackfillJob }
+    );
+    await releasePollLock(db, 'poll', 'held_by_cron');
+    const queuedEdit = tgLog.find((c) => c.method === 'editMessageText');
+    assert.match(queuedEdit.body.text, /queued/i);
+    assert.match(queuedEdit.body.text, /FORCE/);
+
+    // recordBackfillJobError persists error and backup/restore preserves new columns
+    const activeJob = await db.prepare("SELECT job_id FROM backfill_jobs WHERE status = 'running' LIMIT 1").first();
+    await recordBackfillJobError(db, activeJob.job_id, 'Upstream 503 test');
+    const withErr = await db.prepare('SELECT last_error, force_resend, notify_chat_id FROM backfill_jobs WHERE job_id = ?').bind(activeJob.job_id).first();
+    assert.equal(withErr.last_error, 'Upstream 503 test');
+    assert.equal(withErr.force_resend, 1);
+    assert.equal(withErr.notify_chat_id, '42');
+
+    // Callback bf:c cancels and bf:r resumes
+    const cancelCb = await handleTelegramUpdate(
+      { callback_query: { id: 'cb_bf_c', from: { id: 42 }, data: `bf:c:${activeJob.job_id}`, message: { message_id: 50, chat: { id: 42 } } } },
+      env,
+      { fetchImpl: mockFetch }
+    );
+    assert.equal(cancelCb.status, 'cancelled');
+    const resumeCb = await handleTelegramUpdate(
+      { callback_query: { id: 'cb_bf_r', from: { id: 42 }, data: `bf:r:${activeJob.job_id}`, message: { message_id: 50, chat: { id: 42 } } } },
+      env,
+      { fetchImpl: mockFetch }
+    );
+    assert.equal(resumeCb.status, 'running');
+
+    // Backup/restore preserves 4 new columns on backfill_jobs
+    const backup = await exportBackup(db, env);
+    const dbCopy = createMemoryD1();
+    await initStorage({ STATE_DB: dbCopy });
+    await restoreBackup(dbCopy, backup);
+    const restoredJob = await dbCopy.prepare('SELECT notify_chat_id, force_resend, skipped_count, completed_reason FROM backfill_jobs WHERE job_id = ?').bind(activeJob.job_id).first();
+    assert.equal(restoredJob.notify_chat_id, '42');
+    assert.equal(restoredJob.force_resend, 1);
+  }
 });

@@ -1,4 +1,4 @@
--- tw-to-tg Cloudflare D1 Consolidated Schema (v1.1.0)
+-- tw-to-tg Cloudflare D1 Consolidated Schema (v1.1.3)
 -- For fresh installations only: apply this single file with either:
 --   npx wrangler d1 execute STATE_DB --remote --file=schema.sql
 -- or paste it into Cloudflare Dashboard -> D1 -> Console.
@@ -115,7 +115,11 @@ CREATE TABLE IF NOT EXISTS backfill_jobs (
   status TEXT NOT NULL,
   last_error TEXT,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  notify_chat_id TEXT,
+  force_resend INTEGER NOT NULL DEFAULT 0,
+  skipped_count INTEGER NOT NULL DEFAULT 0,
+  completed_reason TEXT
 );
 
 CREATE TABLE IF NOT EXISTS poll_runs (

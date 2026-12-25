@@ -1,4 +1,4 @@
-# tw-to-tg — Cloudflare Worker (`v1.1.2`)
+# tw-to-tg — Cloudflare Worker (`v1.1.3`)
 
 Standalone **ES modules Cloudflare Worker + Cloudflare D1** package powering `tw-to-tg`: monitors X (Twitter) accounts without API keys, login, or cookies and archives original-quality photos, mixed albums, GIFs, and MP4 videos (up to 45 MB streaming upload + signed `/dl` links) to Telegram channels and Forum Topics with **Adaptive Polling, HTTP 200 schema validation, Pending Hydration Queue, per-provider metrics, and On-Demand Shadow Mode**.
 

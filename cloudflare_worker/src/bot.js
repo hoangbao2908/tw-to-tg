@@ -22,6 +22,7 @@ import {
   addRecipientChat,
   addTargetAccount,
   applyGlobalPollInterval,
+  cancelActiveBackfillJobsForAccount,
   createOrUpdateBackfillJob,
   exportBackup,
   formatRecipientTarget,
@@ -112,7 +113,7 @@ const BOT_COMMANDS = [
   { command: 'addchat', description: 'Add chat or topic: /addchat <id> [thread_id] [name]' },
   { command: 'removechat', description: 'Remove recipient chat/topic: /removechat <id>' },
   { command: 'check', description: 'Check for new media now: /check [user]' },
-  { command: 'backfill', description: 'Backfill: /backfill user [1-50] | status | cancel' },
+  { command: 'backfill', description: 'Backfill: /backfill user [1-50] [force] | status | cancel' },
   { command: 'grab', description: 'Archive a single X post URL on demand' },
   { command: 'poll', description: 'Polling schedule & analytics: /poll [set|all|stats|budget]' },
   { command: 'video', description: 'Video upload mode (<=45 MB): /video [mode|max]' },
@@ -152,7 +153,7 @@ const BOT_STRINGS = {
       '/addchat <code>&lt;chat_id&gt;</code> — Add a recipient chat or channel (max {MAX})',
       '/removechat <code>&lt;chat_id&gt;</code> — Remove a recipient chat or channel',
       '/check <code>[user]</code> — Poll for new media right now',
-      '/backfill <code>@user [1-50]</code> — Resumable backfill (also <code>status</code>, <code>resume</code>, <code>cancel</code>)',
+      '/backfill <code>@user [1-50] [force]</code> — Resumable backfill (also <code>status</code>, <code>resume</code>, <code>cancel</code>)',
       '/grab <code>&lt;x_url&gt;</code> — Archive a single X post URL on demand',
       '/poll <code>[set &lt;iv&gt;|@user fixed &lt;iv&gt;|adaptive|global|all adaptive|global|budget|stats [7d|30d|@user]]</code> — Polling &amp; analytics',
       '/video <code>[mode best|eco|off|max 20-45]</code> — Streaming video upload settings',
@@ -239,7 +240,7 @@ const BOT_STRINGS = {
     checkSent: (u, sent, fetched) => `• @${u}: sent ${sent} tweet(s) (fetched ${fetched})`,
     checkFailed: (err) => `❌ Check failed: ${err}`,
     backfillUsage:
-      'Usage:\n• <code>/backfill @user [1-50]</code>\n• <code>/backfill status</code>\n• <code>/backfill resume @user</code>\n• <code>/backfill cancel @user</code>',
+      'Usage:\n• <code>/backfill @user [1-50] [force]</code>\n• <code>/backfill status</code>\n• <code>/backfill resume @user</code>\n• <code>/backfill cancel @user</code>',
     backfilling: (u, n) => `⏳ Backfilling last ${n} media post(s) for <b>@${u}</b>...`,
     backfillQueued: (u, n, sent) =>
       `<b>⏳ Backfill job active</b>\n• @${u}: delivered ${sent}/${n} tweet(s). Remaining posts will continue automatically on cron.`,
@@ -339,7 +340,7 @@ const BOT_STRINGS = {
       '/addchat <code>&lt;chat_id&gt;</code> — Thêm chat/channel nhận ảnh (tối đa {MAX})',
       '/removechat <code>&lt;chat_id&gt;</code> — Xóa chat/channel nhận ảnh',
       '/check <code>[user]</code> — Quét bài mới ngay lập tức',
-      '/backfill <code>@user [1-50]</code> — Kéo bù có resume (<code>status</code>, <code>resume</code>, <code>cancel</code>)',
+      '/backfill <code>@user [1-50] [force]</code> — Kéo bù có resume (<code>status</code>, <code>resume</code>, <code>cancel</code>)',
       '/grab <code>&lt;x_url&gt;</code> — Lưu lẻ 1 bài X bất kỳ (hoặc dán thẳng link)',
       '/poll <code>[set &lt;iv&gt;|@user fixed &lt;iv&gt;|adaptive|global|all adaptive|global|budget|stats [7d|30d|@user]]</code> — Lịch quét &amp; thống kê',
       '/video <code>[mode best|eco|off|max 20-45]</code> — Cấu hình upload video streaming',
@@ -426,7 +427,7 @@ const BOT_STRINGS = {
     checkSent: (u, sent, fetched) => `• @${u}: đã gửi ${sent} bài (quét được ${fetched})`,
     checkFailed: (err) => `❌ Quét thất bại: ${err}`,
     backfillUsage:
-      'Cách dùng:\n• <code>/backfill @user [1-50]</code>\n• <code>/backfill status</code>\n• <code>/backfill resume @user</code>\n• <code>/backfill cancel @user</code>',
+      'Cách dùng:\n• <code>/backfill @user [1-50] [force]</code>\n• <code>/backfill status</code>\n• <code>/backfill resume @user</code>\n• <code>/backfill cancel @user</code>',
     backfilling: (u, n) => `⏳ Đang kéo lại ${n} bài có media gần nhất của <b>@${u}</b>...`,
     backfillQueued: (u, n, sent) =>
       `<b>⏳ Đã tạo tác vụ kéo bù</b>\n• @${u}: đã gửi ${sent}/${n} bài. Phần còn lại sẽ tự động chạy tiếp qua cron.`,
@@ -1055,6 +1056,81 @@ export async function setupTelegramWebhook(request, env, { fetchImpl = fetch } =
   };
 }
 
+function formatNextCronEstimate(cronTickMinutes, remaining, estBatch, lang, nowMs = Date.now()) {
+  const tickMin = Math.max(1, Number(cronTickMinutes) || 5);
+  const tickMs = tickMin * 60 * 1000;
+  const nextTickMs = Math.ceil((nowMs + 1000) / tickMs) * tickMs;
+  const waitMin = Math.max(1, Math.ceil((nextTickMs - nowMs) / 60000));
+  const nextDate = new Date(nextTickMs);
+  const hh = String(nextDate.getUTCHours()).padStart(2, '0');
+  const mm = String(nextDate.getUTCMinutes()).padStart(2, '0');
+  const rem = Math.max(0, Number(remaining) || 0);
+  const batch = Math.max(1, Number(estBatch) || 3);
+  const ticksNeeded = Math.max(1, Math.ceil(rem / batch));
+  const etaMin = waitMin + (ticksNeeded - 1) * tickMin;
+  if (lang === 'vi') {
+    return `gửi tiếp sau ~<b>${waitMin} phút</b> (lúc ~<code>${hh}:${mm}Z</code>) · dự kiến ~<b>${ticksNeeded}</b> lượt (~<b>${etaMin} phút</b>)`;
+  }
+  return `next batch in ~<b>${waitMin}m</b> (at ~<code>${hh}:${mm}Z</code>) · est. ~<b>${ticksNeeded}</b> tick(s) (~<b>${etaMin}m</b>)`;
+}
+
+async function renderBackfillStatusView(db, env, lang) {
+  const isVi = lang === 'vi';
+  const jobs = await listBackfillJobs(db, 10);
+  if (!jobs.length) {
+    return { text: getBotStrings(lang).backfillEmpty, replyMarkup: null };
+  }
+  const cronTickMinutes = getCronTickMinutes(env);
+  const lines = [
+    isVi ? `<b>⏳ Tác vụ kéo bù (${jobs.length})</b>` : `<b>⏳ Backfill Jobs (${jobs.length})</b>`,
+    '',
+  ];
+  const buttons = [];
+  for (const j of jobs) {
+    const icon =
+      j.status === 'done'
+        ? '✅'
+        : j.status === 'running' || j.status === 'queued'
+          ? '⏳'
+          : j.status === 'paused'
+            ? '⏸'
+            : '⏹';
+    const forceTag = Number(j.force_resend) ? ' [FORCE]' : '';
+    const rem = Math.max(0, (Number(j.requested_count) || 0) - (Number(j.delivered_count) || 0));
+    const skipped = Number(j.skipped_count) || 0;
+    const upd = j.updated_at ? `<code>${escapeHtml(String(j.updated_at).slice(5, 16).replace('T', ' '))}Z</code>` : '';
+    let line = `${icon} <b>@${escapeHtml(j.username)}</b>${forceTag} — <b>${escapeHtml(j.status)}</b> (${j.delivered_count}/${j.requested_count})`;
+    if (skipped > 0) line += isVi ? ` · bỏ qua ${skipped}` : ` · skipped ${skipped}`;
+    if (j.completed_reason) line += ` · <i>${escapeHtml(j.completed_reason)}</i>`;
+    if (upd) line += ` · ${upd}`;
+    if ((j.status === 'running' || j.status === 'queued') && rem > 0) {
+      line += `\n   └ ${formatNextCronEstimate(cronTickMinutes, rem, 6, lang)}`;
+    }
+    if (j.last_error) {
+      line += `\n   └ ⚠️ <code>${escapeHtml(redactSecrets(String(j.last_error).slice(0, 140), env))}</code>`;
+    }
+    lines.push(line);
+
+    if (j.status === 'running' || j.status === 'queued') {
+      buttons.push([
+        {
+          text: isVi ? `⏹ Hủy @${j.username}` : `⏹ Cancel @${j.username}`,
+          callback_data: `bf:c:${j.job_id}`.slice(0, 64),
+        },
+      ]);
+    } else if (j.status === 'paused' || j.status === 'cancelled') {
+      buttons.push([
+        {
+          text: isVi ? `▶️ Tiếp tục @${j.username}` : `▶️ Resume @${j.username}`,
+          callback_data: `bf:r:${j.job_id}`.slice(0, 64),
+        },
+      ]);
+    }
+  }
+  const replyMarkup = buttons.length ? { inline_keyboard: buttons.slice(0, 6) } : null;
+  return { text: lines.join('\n'), replyMarkup };
+}
+
 export async function handleCallbackQuery(callbackQuery, env, { fetchImpl = fetch } = {}) {
   const cbId = callbackQuery?.id;
   const chatId = callbackQuery?.message?.chat?.id;
@@ -1314,6 +1390,26 @@ export async function handleCallbackQuery(callbackQuery, env, { fetchImpl = fetc
     return { handled: true, action: 'gr:f', ok: true, tweetId, targetKey: targetChat.chatId };
   }
 
+  if (parts[0] === 'bf' && (parts[1] === 'c' || parts[1] === 'r') && parts.length >= 3) {
+    const jobId = parts.slice(2).join(':');
+    const nextStatus = parts[1] === 'c' ? 'cancelled' : 'running';
+    const updated = await updateBackfillJobStatus(db, jobId, nextStatus, {
+      lastError: nextStatus === 'running' ? null : undefined,
+    });
+    const view = await renderBackfillStatusView(db, env, lang);
+    const toast =
+      updated > 0
+        ? lang === 'vi'
+          ? `✅ Đã chuyển sang ${nextStatus}`
+          : `✅ Backfill → ${nextStatus}`
+        : s.backfillEmpty;
+    await Promise.all([
+      editMessage(env, chatId, messageId, view.text, view.replyMarkup, fetchImpl),
+      answerCallback(env, cbId, toast, false, fetchImpl),
+    ]);
+    return { handled: true, action: `bf:${parts[1]}`, updated: updated > 0, jobId, status: nextStatus };
+  }
+
   if (parts[0] === 'pv' && parts[1] === 'rs' && parts.length >= 3) {
     const target = parts[2];
     const res = await resetProviderCircuits(db, target);
@@ -1377,7 +1473,7 @@ export async function handleCallbackQuery(callbackQuery, env, { fetchImpl = fetc
 export async function handleTelegramUpdate(
   update,
   env,
-  { ctx = null, fetchImpl = fetch, runPollFn, pollAccountFn } = {}
+  { ctx = null, fetchImpl = fetch, runPollFn, pollAccountFn, processBackfillJobFn = null } = {}
 ) {
   if (update?.callback_query) {
     return handleCallbackQuery(update.callback_query, env, { fetchImpl });
@@ -2357,16 +2453,16 @@ export async function handleTelegramUpdate(
       fetchImpl
     );
     const statusMsgId = statusMsg?.result?.message_id || null;
-    const finishCheckReply = async (text) => {
+    const finishCheckReply = async (text, replyMarkup = null) => {
       if (statusMsgId) {
         try {
-          await editMessage(env, chatId, statusMsgId, text, null, fetchImpl);
+          await editMessage(env, chatId, statusMsgId, text, replyMarkup, fetchImpl);
           return;
         } catch {
           // Fall back to sending a new message if editing fails
         }
       }
-      await replyText(env, chatId, text, fetchImpl);
+      await replyText(env, chatId, text, fetchImpl, replyMarkup);
     };
     const elapsedSec = () => ((Date.now() - checkStartMs) / 1000).toFixed(1);
 
@@ -2463,7 +2559,17 @@ export async function handleTelegramUpdate(
             lang === 'vi'
               ? `🔴 Tất cả nguồn timeline đang mở Circuit Breaker${waitStr ? ` (tự mở lại sau ~<b>${escapeHtml(waitStr)}</b>, lúc <code>${escapeHtml(skippedOpenUntil.slice(11, 19))}Z</code>)` : ''}.\nDùng <code>/providers reset</code> nếu muốn thử lại ngay.`
               : `🔴 All timeline providers are currently in open circuit state${waitStr ? ` (reopens in ~<b>${escapeHtml(waitStr)}</b>, at <code>${escapeHtml(skippedOpenUntil.slice(11, 19))}Z</code>)` : ''}.\nUse <code>/providers reset</code> to force retry now.`;
-          await finishCheckReply(msg);
+          const resetMarkup = {
+            inline_keyboard: [
+              [
+                {
+                  text: lang === 'vi' ? '🔄 Reset CB ngay' : '🔄 Reset CBs now',
+                  callback_data: 'pv:rs:all',
+                },
+              ],
+            ],
+          };
+          await finishCheckReply(msg, resetMarkup);
           return;
         }
         const summary = results
@@ -2488,7 +2594,24 @@ export async function handleTelegramUpdate(
           .join('\n');
         await finishCheckReply(`${s.checkDoneTitle} (${elapsedSec()}s)\n${summary || s.none}`);
       } catch (err) {
-        if (singleUser && err?.errorCode === ErrorCodes.FX_403_PROTECTED) {
+        if (err?.errorCode === ErrorCodes.CIRCUIT_OPEN) {
+          const waitStr = formatCircuitWait(err.openUntil);
+          const msg =
+            lang === 'vi'
+              ? `🔴 Tất cả nguồn timeline đang mở Circuit Breaker${waitStr ? ` (tự mở lại sau ~<b>${escapeHtml(waitStr)}</b>)` : ''}.\nBấm nút bên dưới hoặc dùng <code>/providers reset</code> để thử lại ngay.`
+              : `🔴 All timeline providers are currently in open circuit state${waitStr ? ` (reopens in ~<b>${escapeHtml(waitStr)}</b>)` : ''}.\nTap below or run <code>/providers reset</code> to retry now.`;
+          const resetMarkup = {
+            inline_keyboard: [
+              [
+                {
+                  text: lang === 'vi' ? '🔄 Reset CB ngay' : '🔄 Reset CBs now',
+                  callback_data: 'pv:rs:all',
+                },
+              ],
+            ],
+          };
+          await finishCheckReply(msg, resetMarkup);
+        } else if (singleUser && err?.errorCode === ErrorCodes.FX_403_PROTECTED) {
           await finishCheckReply(`${s.checkDoneTitle} (${elapsedSec()}s)\n• @${escapeHtml(singleUser)}: 🔒 protected`);
         } else if (singleUser && err?.errorCode === ErrorCodes.FX_403_SUSPENDED) {
           await finishCheckReply(`${s.checkDoneTitle} (${elapsedSec()}s)\n• @${escapeHtml(singleUser)}: 🚫 suspended`);
@@ -2506,18 +2629,8 @@ export async function handleTelegramUpdate(
   if (cmd === 'backfill') {
     const sub = (args[0] || '').toLowerCase();
     if (sub === 'status') {
-      const jobs = await listBackfillJobs(db, 10);
-      if (!jobs.length) {
-        await replyText(env, chatId, s.backfillEmpty, fetchImpl);
-        return { handled: true, command: 'backfill_status' };
-      }
-      const lines = [`<b>⏳ Backfill Jobs (${jobs.length})</b>`, ''];
-      for (const j of jobs) {
-        lines.push(
-          `• @${escapeHtml(j.username)} — <b>${escapeHtml(j.status)}</b> (${j.delivered_count}/${j.requested_count})`
-        );
-      }
-      await replyText(env, chatId, lines.join('\n'), fetchImpl);
+      const view = await renderBackfillStatusView(db, env, lang);
+      await replyText(env, chatId, view.text, fetchImpl, view.replyMarkup);
       return { handled: true, command: 'backfill_status' };
     }
     if (sub === 'cancel' || sub === 'resume') {
@@ -2553,36 +2666,198 @@ export async function handleTelegramUpdate(
       await replyText(env, chatId, s.backfillNoRecipients(escapeHtml(targetRow.username)), fetchImpl, markup);
       return { handled: true, command: cmd, noRecipients: true };
     }
-    const maxAllowed = Math.max(5, Number(env?.MAX_BACKFILL_COUNT) || 50);
-    const rawCount = args[1] ? Number(args[1]) : 2;
-    const count = Math.max(1, Math.min(maxAllowed, Number.isFinite(rawCount) ? Math.floor(rawCount) : 2));
 
-    await replyText(env, chatId, s.backfilling(escapeHtml(targetRow.username), count), fetchImpl);
+    const extraArgs = args.slice(1);
+    const force = extraArgs.some((a) => String(a || '').trim().toLowerCase() === 'force');
+    const numericArg = extraArgs.find((a) => /^\d+$/.test(String(a || '').trim()));
+    const maxAllowed = Math.max(5, Number(env?.MAX_BACKFILL_COUNT) || 50);
+    const rawCount = numericArg !== undefined ? Number(numericArg) : 2;
+    const count = Math.max(1, Math.min(maxAllowed, Number.isFinite(rawCount) ? Math.floor(rawCount) : 2));
+    const isVi = lang === 'vi';
+    const cronTickMinutes = getCronTickMinutes(env);
+
+    const statusMsg = await replyText(
+      env,
+      chatId,
+      force
+        ? isVi
+          ? `⏳ Đang kéo bù (<b>FORCE</b>) ${count} bài gần nhất của <b>@${escapeHtml(targetRow.username)}</b>...`
+          : `⏳ Backfilling (<b>FORCE</b>) last ${count} media post(s) for <b>@${escapeHtml(targetRow.username)}</b>...`
+        : s.backfilling(escapeHtml(targetRow.username), count),
+      fetchImpl
+    );
+    const statusMsgId = statusMsg?.result?.message_id || null;
+    const finishBfReply = async (text, replyMarkup = null) => {
+      if (statusMsgId) {
+        try {
+          await editMessage(env, chatId, statusMsgId, text, replyMarkup, fetchImpl);
+          return;
+        } catch {
+          // Fall back to sending a new reply if editing fails
+        }
+      }
+      await replyText(env, chatId, text, fetchImpl, replyMarkup);
+    };
 
     const task = (async () => {
-      if (count > 5) {
-        const jobId = await createOrUpdateBackfillJob(db, {
-          username: targetRow.username,
-          requestedCount: count,
-          deliveredCount: 0,
-          cursor: null,
-          status: 'running',
-        });
-        await replyText(env, chatId, s.backfillQueued(escapeHtml(targetRow.username), count, 0), fetchImpl);
-        return { jobId };
-      }
-
       const runId = `bot_bf_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       const startedAt = new Date().toISOString();
       const startMs = Date.now();
       const logger = createLogger({ env, runId, db });
       const budget = new SubrequestBudget(Number(env.MAX_SUBREQUESTS_PER_RUN) || 40);
+
+      // Supersede any older active job for this account and pre-create checkpoint before Batch 1
+      await cancelActiveBackfillJobsForAccount(db, targetRow.accountKey, { reason: 'superseded' });
+      const jobId = await createOrUpdateBackfillJob(db, {
+        username: targetRow.username,
+        requestedCount: count,
+        deliveredCount: 0,
+        cursor: null,
+        status: 'running',
+        notifyChatId: String(chatId),
+        forceResend: force,
+        skippedCount: 0,
+      });
+      const cancelMarkup = {
+        inline_keyboard: [
+          [
+            {
+              text: isVi ? '⏹ Hủy tác vụ' : '⏹ Cancel job',
+              callback_data: `bf:c:${jobId}`.slice(0, 64),
+            },
+          ],
+        ],
+      };
+
       const locked = await acquirePollLock(db, 'poll', runId, 'bot_backfill', 90);
       if (!locked) {
-        await replyText(env, chatId, s.checkAlreadyRunning, fetchImpl);
-        return;
+        const estText = formatNextCronEstimate(cronTickMinutes, count, 6, lang);
+        const queuedMsg = isVi
+          ? `<b>⏳ Đã xếp hàng kéo bù — @${escapeHtml(targetRow.username)}</b>${force ? ' [FORCE]' : ''}\n• Đang có lượt quét khác chạy.\n• ${estText}\n• Bot sẽ tự nhắn báo khi hoàn tất.`
+          : `<b>⏳ Backfill queued — @${escapeHtml(targetRow.username)}</b>${force ? ' [FORCE]' : ''}\n• Another poll is currently running.\n• ${estText}\n• You will be notified automatically when finished.`;
+        await finishBfReply(queuedMsg, cancelMarkup);
+        return { jobId, queued: true };
       }
+
       try {
+        if (processBackfillJobFn) {
+          const jobRow = {
+            job_id: jobId,
+            account_key: targetRow.accountKey,
+            username: targetRow.username,
+            requested_count: count,
+            delivered_count: 0,
+            cursor: null,
+            status: 'running',
+            notify_chat_id: String(chatId),
+            force_resend: force ? 1 : 0,
+            skipped_count: 0,
+          };
+          const bfRes = await processBackfillJobFn(jobRow, db, env, {
+            fetchImpl,
+            budget,
+            logger,
+            maxPerBatch: Math.min(8, count),
+            maxDurationMs: 18000,
+            force,
+            runId,
+          });
+          await recordPollRun(db, {
+            runId,
+            source: 'bot_backfill',
+            startedAt,
+            finishedAt: new Date().toISOString(),
+            durationMs: Date.now() - startMs,
+            accountsTotal: 1,
+            failedAccounts: [],
+            fetched: bfRes.fetched || 0,
+            delivered: bfRes.deliveredTweets || 0,
+            failed: 0,
+            deferred: bfRes.status === 'running' ? 1 : 0,
+            subrequestsUsed: budget.used,
+          });
+
+          const chatsLabel = Array.isArray(bfRes.targetChatLabels) && bfRes.targetChatLabels.length
+            ? escapeHtml(bfRes.targetChatLabels.join(', '))
+            : '';
+          const dateRange =
+            bfRes.oldestSentAt && bfRes.newestSentAt
+              ? bfRes.oldestSentAt === bfRes.newestSentAt
+                ? bfRes.newestSentAt
+                : `${bfRes.oldestSentAt} → ${bfRes.newestSentAt}`
+              : '';
+          const lines = [];
+          if (bfRes.status === 'done') {
+            lines.push(
+              isVi
+                ? `<b>✅ Kéo bù hoàn tất — @${escapeHtml(bfRes.username)}</b>${force ? ' [FORCE]' : ''}`
+                : `<b>✅ Backfill done — @${escapeHtml(bfRes.username)}</b>${force ? ' [FORCE]' : ''}`
+            );
+            const reasonText = isVi
+              ? bfRes.completedReason === 'requested_met'
+                ? 'đủ số lượng yêu cầu'
+                : bfRes.completedReason === 'no_pending_media'
+                  ? 'không còn bài chưa gửi trong kênh này'
+                  : 'đã hết bài trên timeline X'
+              : bfRes.completedReason === 'requested_met'
+                ? 'requested count reached'
+                : bfRes.completedReason === 'no_pending_media'
+                  ? 'no pending media for target chat(s)'
+                  : 'reached end of X timeline';
+            lines.push(
+              isVi
+                ? `• Đã gửi: <b>${bfRes.deliveredCount}/${bfRes.requestedCount}</b> bài (${reasonText})${chatsLabel ? ` → ${chatsLabel}` : ''}`
+                : `• Delivered: <b>${bfRes.deliveredCount}/${bfRes.requestedCount}</b> tweet(s) (${reasonText})${chatsLabel ? ` → ${chatsLabel}` : ''}`
+            );
+          } else {
+            lines.push(
+              isVi
+                ? `<b>⏳ Đang kéo bù — @${escapeHtml(bfRes.username)}</b>${force ? ' [FORCE]' : ''}`
+                : `<b>⏳ Backfill in progress — @${escapeHtml(bfRes.username)}</b>${force ? ' [FORCE]' : ''}`
+            );
+            lines.push(
+              isVi
+                ? `• Đã gửi: <b>${bfRes.deliveredCount}/${bfRes.requestedCount}</b> bài${chatsLabel ? ` → ${chatsLabel}` : ''}`
+                : `• Delivered: <b>${bfRes.deliveredCount}/${bfRes.requestedCount}</b> tweet(s)${chatsLabel ? ` → ${chatsLabel}` : ''}`
+            );
+          }
+          if (dateRange) {
+            lines.push(isVi ? `• Khoảng ngày: <code>${escapeHtml(dateRange)}</code>` : `• Date range: <code>${escapeHtml(dateRange)}</code>`);
+          }
+          const skippedTotal = Number(bfRes.skippedTotal ?? bfRes.skippedAlreadySent) || 0;
+          if (skippedTotal > 0 || bfRes.skippedFiltered > 0 || bfRes.skippedNsfw > 0) {
+            const partsSkipped = [];
+            if (skippedTotal > 0) partsSkipped.push(isVi ? `${skippedTotal} đã có trong kênh` : `${skippedTotal} already sent`);
+            if (bfRes.skippedFiltered > 0) partsSkipped.push(isVi ? `${bfRes.skippedFiltered} bị lọc` : `${bfRes.skippedFiltered} filtered`);
+            if (bfRes.skippedNsfw > 0) partsSkipped.push(isVi ? `${bfRes.skippedNsfw} NSFW` : `${bfRes.skippedNsfw} NSFW`);
+            lines.push(
+              isVi
+                ? `• Đã bỏ qua: ${partsSkipped.join(', ')}`
+                : `• Skipped: ${partsSkipped.join(', ')}`
+            );
+            if (!force && skippedTotal > 0 && bfRes.deliveredTweets === 0) {
+              lines.push(
+                isVi
+                  ? `• <i>Dùng <code>/backfill @${escapeHtml(bfRes.username)} ${count} force</code> nếu muốn gửi lại.</i>`
+                  : `• <i>Use <code>/backfill @${escapeHtml(bfRes.username)} ${count} force</code> to resend.</i>`
+              );
+            }
+          }
+          if (bfRes.status === 'running') {
+            const rem = Math.max(0, bfRes.requestedCount - bfRes.deliveredCount);
+            const estText = formatNextCronEstimate(cronTickMinutes, rem, Math.max(3, Math.floor(12 / Math.max(1, targetRecipients.length))), lang);
+            lines.push(
+              isVi
+                ? `• Còn lại: <b>${rem}</b> bài — ${estText}\n• Bot sẽ tự nhắn báo khi hoàn tất.`
+                : `• Remaining: <b>${rem}</b> — ${estText}\n• You will be notified automatically when finished.`
+            );
+            await finishBfReply(lines.join('\n'), cancelMarkup);
+          } else {
+            await finishBfReply(lines.join('\n'));
+          }
+          return bfRes;
+        }
+
         const r = await pollAccountFn(targetRow, db, env, { backfill: count, fetchImpl, budget, logger });
         await recordPollRun(db, {
           runId,
@@ -2598,20 +2873,38 @@ export async function handleTelegramUpdate(
           deferred: r.deferred ? 1 : 0,
           subrequestsUsed: budget.used,
         });
-        await replyText(
-          env,
-          chatId,
-          s.backfillDone(escapeHtml(r.username), r.deliveredTweets, r.fetched),
-          fetchImpl
-        );
+        await updateBackfillJobStatus(db, jobId, 'done');
+        await finishBfReply(s.backfillDone(escapeHtml(r.username), r.deliveredTweets, r.fetched));
       } catch (err) {
+        const safeErr = redactSecrets(err.message, env);
+        await updateBackfillJobStatus(db, jobId, 'paused', { lastError: safeErr.slice(0, 300) }).catch(() => {});
         await logger.recordError({
           component: 'backfill',
           accountKey: targetRow.accountKey,
           errorCode: err?.errorCode || 'BACKFILL_ERROR',
           reason: err.message,
         });
-        await replyText(env, chatId, s.backfillFailed(escapeHtml(redactSecrets(err.message, env))), fetchImpl);
+        if (err?.errorCode === ErrorCodes.CIRCUIT_OPEN) {
+          const waitStr = formatCircuitWait(err.openUntil);
+          const resetMarkup = {
+            inline_keyboard: [
+              [
+                {
+                  text: isVi ? '🔄 Reset CB ngay' : '🔄 Reset CBs now',
+                  callback_data: 'pv:rs:all',
+                },
+              ],
+            ],
+          };
+          await finishBfReply(
+            isVi
+              ? `🔴 Tất cả nguồn timeline đang mở Circuit Breaker${waitStr ? ` (tự mở lại sau ~<b>${escapeHtml(waitStr)}</b>)` : ''}.\nBấm nút bên dưới hoặc dùng <code>/providers reset</code> rồi chạy lại <code>/backfill</code>.`
+              : `🔴 All timeline providers are open${waitStr ? ` (reopens in ~<b>${escapeHtml(waitStr)}</b>)` : ''}.\nTap below or run <code>/providers reset</code>, then retry <code>/backfill</code>.`,
+            resetMarkup
+          );
+        } else {
+          await finishBfReply(s.backfillFailed(escapeHtml(safeErr)));
+        }
       } finally {
         await releasePollLock(db, 'poll', runId);
       }

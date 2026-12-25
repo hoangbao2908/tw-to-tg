@@ -68,6 +68,7 @@ import {
   recordAccountDailyStat,
   recordAccountFailure,
   recordAccountSuccess,
+  recordBackfillJobError,
   recordPendingTweetFailure,
   recordPollRun,
   releasePendingTweetClaim,
@@ -78,7 +79,78 @@ import {
   touchAccountChecked,
   upsertRetryItem,
 } from './storage.js';
-import { deliverTweet } from './telegram.js';
+import { callTelegram, deliverTweet, escapeHtml } from './telegram.js';
+
+export function computeDynamicBackfillBatch(budgetRemaining, recipientCount = 1) {
+  const chats = Math.max(1, Number(recipientCount) || 1);
+  const safeRem = Number.isFinite(Number(budgetRemaining)) ? Math.max(0, Number(budgetRemaining)) : 0;
+  const perTweetSubrequests = Math.max(2, chats * 2);
+  const budgetCap = Math.floor(Math.max(0, safeRem - 4) / perTweetSubrequests);
+  const telegramChatCap = Math.max(3, Math.floor(12 / chats));
+  return Math.min(10, Math.max(3, Math.min(budgetCap, telegramChatCap)));
+}
+
+function formatBackfillDateShort(unixSec) {
+  const ts = Number(unixSec) || 0;
+  if (ts <= 0) return '';
+  const d = new Date(ts * 1000);
+  if (Number.isNaN(d.getTime())) return '';
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const yyyy = d.getUTCFullYear();
+  return `${dd}/${mm}/${yyyy}`;
+}
+
+function firstAdminChatId(env) {
+  return String(env?.ADMIN_USER_ID || '')
+    .split(',')
+    .map((s) => s.trim())
+    .find(Boolean) || '';
+}
+
+function formatBackfillCompletionNotice(bfRes, lang = 'en') {
+  const user = escapeHtml(bfRes.username || '');
+  const delivered = Number(bfRes.deliveredCount) || 0;
+  const requested = Number(bfRes.requestedCount) || 0;
+  const skipped = Number(bfRes.skippedTotal ?? bfRes.skippedAlreadySent) || 0;
+  const reason = bfRes.completedReason || '';
+  const chats = Array.isArray(bfRes.targetChatLabels) && bfRes.targetChatLabels.length
+    ? escapeHtml(bfRes.targetChatLabels.join(', '))
+    : '';
+  const isVi = lang === 'vi';
+  const reasonLabel = isVi
+    ? reason === 'requested_met'
+      ? 'đã đủ số lượng yêu cầu'
+      : reason === 'timeline_exhausted'
+        ? 'đã quét hết bài trên timeline X'
+        : reason === 'no_pending_media'
+          ? 'không còn bài chưa gửi trong kênh này'
+          : 'hoàn tất'
+    : reason === 'requested_met'
+      ? 'requested count reached'
+      : reason === 'timeline_exhausted'
+        ? 'reached end of X timeline'
+        : reason === 'no_pending_media'
+          ? 'no pending media left for target chat(s)'
+          : 'finished';
+
+  const lines = [
+    isVi
+      ? `<b>✅ Kéo bù hoàn tất — @${user}</b>${chats ? ` → ${chats}` : ''}`
+      : `<b>✅ Backfill completed — @${user}</b>${chats ? ` → ${chats}` : ''}`,
+    isVi
+      ? `• Đã gửi: <b>${delivered}/${requested}</b> bài (${reasonLabel})`
+      : `• Delivered: <b>${delivered}/${requested}</b> tweet(s) (${reasonLabel})`,
+  ];
+  if (skipped > 0) {
+    lines.push(
+      isVi
+        ? `• Đã bỏ qua: <b>${skipped}</b> bài đã có trong kênh${reason === 'no_pending_media' ? ` — dùng <code>/backfill @${user} ${requested} force</code> để gửi lại.` : ''}`
+        : `• Skipped: <b>${skipped}</b> already delivered — ${reason === 'no_pending_media' ? `use <code>/backfill @${user} ${requested} force</code> to resend.` : 'avoiding duplicates.'}`
+    );
+  }
+  return lines.join('\n');
+}
 
 const MAX_RESTORE_BODY_BYTES = 10 * 1024 * 1024; // 10 MB
 
@@ -616,13 +688,18 @@ export async function processBackfillJob(
     sendDelayMs = undefined,
     dryRun = false,
     maxPerBatch = 5,
+    maxDurationMs = 0,
     includeBaseline = true,
+    force = undefined,
+    runId = null,
+    allowLookahead = true,
     lastSendRef = { at: 0 },
     videoConfig = null,
     runContext = null,
     workerPublicUrl = '',
   } = {}
 ) {
+  const startMs = Date.now();
   const accountKey = job.account_key || normUser(job.username);
   const accountRow = await resolveAccountRow(db, accountKey);
   const allowedTypes = parseMediaTypes(accountRow?.mediaTypesOverride || env.MEDIA_TYPES);
@@ -645,21 +722,40 @@ export async function processBackfillJob(
     maxLargeVideoUploads: effVideoConfig.maxLargeUploadsPerRun,
   };
   const recipients = await getRecipientsForAccount(db, env, accountKey);
+  const recipientDetails = await listRecipientChats(db, env, { includeDisabled: false }).catch(() => []);
+  const recipientLabelMap = new Map(
+    recipientDetails.map((c) => [String(c.chatId), c.topicTitle ? `${c.title || c.chatId} › ${c.topicTitle}` : c.title || String(c.chatId)])
+  );
+  const targetChatLabels = recipients.map((cid) => recipientLabelMap.get(String(cid)) || String(cid));
   const wrappedFetch = budget ? budget.wrapFetch(fetchImpl) : fetchImpl;
 
+  const jobId = job.job_id || job.jobId || `bf_${Date.now()}_${accountKey}`;
   const username = accountRow?.username && accountRow.username.toLowerCase() !== accountKey
     ? accountRow.username
     : job.username || accountRow?.username;
   const requested = Math.max(1, Number(job.requested_count ?? job.requestedCount) || 2);
   let deliveredCount = Math.max(0, Number(job.delivered_count ?? job.deliveredCount) || 0);
   let cursor = job.cursor || null;
+  const forceResend =
+    force !== undefined ? Boolean(force) : Boolean(job.forceResend ?? Number(job.force_resend));
+  const notifyChatId =
+    job.notifyChatId !== undefined
+      ? job.notifyChatId
+        ? String(job.notifyChatId)
+        : null
+      : job.notify_chat_id
+        ? String(job.notify_chat_id)
+        : null;
+  const prevSkipped = Math.max(0, Number(job.skipped_count ?? job.skippedCount) || 0);
   const remaining = Math.max(0, requested - deliveredCount);
-  const batchLimit = Math.min(remaining, Math.max(1, maxPerBatch));
+  const safeMaxPerBatch =
+    Number.isFinite(Number(maxPerBatch)) && Number(maxPerBatch) >= 1 ? Math.floor(Number(maxPerBatch)) : 5;
+  const batchLimit = Math.min(remaining, safeMaxPerBatch);
 
   if (!recipients.length) {
     if (!dryRun) {
       await createOrUpdateBackfillJob(db, {
-        jobId: job.job_id || job.jobId,
+        jobId,
         username,
         requestedCount: requested,
         deliveredCount,
@@ -667,37 +763,188 @@ export async function processBackfillJob(
         status: 'paused',
         lastError: 'No active recipient chats subscribed to this account',
         createdAt: job.created_at || job.createdAt,
+        notifyChatId,
+        forceResend,
+        skippedCount: prevSkipped,
       });
     }
     return {
+      jobId,
       username,
       fetched: 0,
       deliveredTweets: 0,
       deliveredCount,
       requestedCount: requested,
       remaining,
+      skippedAlreadySent: 0,
+      skippedTotal: prevSkipped,
+      skippedFiltered: 0,
+      skippedNsfw: 0,
+      targetChatLabels,
       status: 'paused',
       noRecipients: true,
       hasMore: false,
+      forceResend,
+      notifyChatId,
     };
   }
 
   if (batchLimit === 0) {
     if (!dryRun) {
       await createOrUpdateBackfillJob(db, {
-        jobId: job.job_id || job.jobId,
+        jobId,
         username,
         requestedCount: requested,
         deliveredCount,
         cursor,
         status: 'done',
+        notifyChatId,
+        forceResend,
+        skippedCount: prevSkipped,
+        completedReason: 'requested_met',
       });
     }
-    return { username, deliveredTweets: 0, fetched: 0, status: 'done', remaining: 0 };
+    return {
+      jobId,
+      username,
+      deliveredTweets: 0,
+      deliveredCount,
+      requestedCount: requested,
+      fetched: 0,
+      status: 'done',
+      remaining: 0,
+      skippedAlreadySent: 0,
+      skippedTotal: prevSkipped,
+      skippedFiltered: 0,
+      skippedNsfw: 0,
+      targetChatLabels,
+      completedReason: 'requested_met',
+      hasMore: false,
+      forceResend,
+      notifyChatId,
+    };
   }
 
+  const collectPendingFromPage = async (rawTweets) => {
+    const list = [];
+    let alreadySent = 0;
+    let filtered = 0;
+    let nsfw = 0;
+    for (const rawTweet of rawTweets || []) {
+      const t = filterTweetForAccount(rawTweet, accountRow, allowedTypes, includeReposts, includeQuotes);
+      if (!t) {
+        filtered++;
+        continue;
+      }
+      const pendingByChat = await getPendingMediaByChat(db, t, recipients, {
+        mode: 'backfill',
+        includeBaseline,
+        force: forceResend,
+      });
+      if (!Object.keys(pendingByChat).length) {
+        alreadySent++;
+        continue;
+      }
+
+      if (sensitiveMode === 'skip' && t.isSensitive) {
+        nsfw++;
+        if (!dryRun) {
+          for (const cid of Object.keys(pendingByChat)) {
+            for (const m of pendingByChat[cid]) {
+              await markMedia(db, accountKey, t.tweetId, m.mediaId, 'skipped_nsfw', cid);
+            }
+          }
+        }
+        continue;
+      }
+      list.push([t, pendingByChat]);
+    }
+    return { list, alreadySent, filtered, nsfw };
+  };
+
+  let deliveredTweets = 0;
+  let stoppedEarly = false;
+  let lastError = null;
+  let newestSentTs = 0;
+  let oldestSentTs = 0;
+
+  const deliverPickedBatch = async (pickedList) => {
+    let attempted = 0;
+    for (const [tweet, pendingByChat] of pickedList) {
+      if (maxDurationMs > 0 && deliveredTweets > 0 && Date.now() - startMs >= maxDurationMs) {
+        stoppedEarly = true;
+        break;
+      }
+      if (budget && !budget.canSpend(2)) {
+        stoppedEarly = true;
+        break;
+      }
+      attempted++;
+      const res = await deliverTweet(tweet, pendingByChat, env, {
+        dryRun,
+        fetchImpl: wrappedFetch,
+        sendAsDocument,
+        language,
+        sensitiveMode,
+        includeAltText,
+        sendDelayMs,
+        lastSendRef,
+        videoConfig: effVideoConfig,
+        runContext: effRunContext,
+        workerPublicUrl: effPublicUrl,
+        budget,
+        refreshTweetFn: () =>
+          fetchSingleTweetWithFallback(username, tweet.tweetId, db, env, {
+            allowedTypes,
+            includeQuoteMedia: includeQuotes,
+            fetchImpl: wrappedFetch,
+            dryRun,
+          }),
+      });
+      const outcome = await handleDeliveryOutcome(db, env, accountKey, tweet, res, {
+        dryRun,
+        logger,
+        fetchImpl,
+      });
+      if (res.deferred) {
+        stoppedEarly = true;
+        break;
+      }
+      if (Object.keys(res.delivered).length) {
+        deliveredTweets++;
+        deliveredCount++;
+        const ts = Number(tweet.createdTimestamp) || 0;
+        if (ts > 0) {
+          if (!newestSentTs || ts > newestSentTs) newestSentTs = ts;
+          if (!oldestSentTs || ts < oldestSentTs) oldestSentTs = ts;
+        }
+        if (!dryRun && outcome.deliveredMediaCount > 0) {
+          await recordAccountSuccess(db, accountKey, { incrementSent: outcome.deliveredMediaCount, canonicalUsername: username });
+        }
+      }
+      if (res.authError) {
+        stoppedEarly = true;
+        lastError = res.authError.message;
+        break;
+      }
+      if (res.rateLimited) {
+        stoppedEarly = true;
+        lastError = `Rate limited (${res.rateLimited.retryAfter}s)`;
+        break;
+      }
+    }
+    return attempted;
+  };
+
   const pageRes = await fetchTimelineWithFallback(
-    { accountKey, username, xUserId: accountRow?.xUserId || null },
+    {
+      accountKey,
+      username,
+      xUserId: accountRow?.xUserId || null,
+      status: accountRow?.status || 'active',
+      lastSuccessAt: accountRow?.lastSuccessAt || null,
+      consecutiveErrors: accountRow?.consecutiveErrors || 0,
+    },
     db,
     env,
     {
@@ -709,122 +956,148 @@ export async function processBackfillJob(
       fetchImpl: wrappedFetch,
       dryRun,
       seenCheckFn: (tid) => isTweetSeen(db, tid),
+      runId,
     }
   );
 
-  // Backfill cursor fix (#2): count ALL pending tweets on this page before advancing nextCursor.
-  const allPending = [];
-  for (const rawTweet of pageRes.tweets) {
-    const t = filterTweetForAccount(rawTweet, accountRow, allowedTypes, includeReposts, includeQuotes);
-    if (!t) continue;
-    const pendingByChat = await getPendingMediaByChat(db, t, recipients, {
-      mode: 'backfill',
-      includeBaseline,
-    });
-    if (!Object.keys(pendingByChat).length) continue;
+  let totalFetched = pageRes.tweets.length;
+  const p1 = await collectPendingFromPage(pageRes.tweets);
+  let skippedAlreadySent = p1.alreadySent;
+  let skippedFiltered = p1.filtered;
+  let skippedNsfw = p1.nsfw;
 
-    if (sensitiveMode === 'skip' && t.isSensitive) {
-      if (!dryRun) {
-        for (const cid of Object.keys(pendingByChat)) {
-          for (const m of pendingByChat[cid]) {
-            await markMedia(db, accountKey, t.tweetId, m.mediaId, 'skipped_nsfw', cid);
-          }
-        }
-      }
-      continue;
-    }
-    allPending.push([t, pendingByChat]);
-  }
-  const picked = allPending.slice(0, batchLimit);
-  const remainingPendingOnPage = Math.max(0, allPending.length - picked.length);
+  const picked = p1.list.slice(0, batchLimit);
+  await deliverPickedBatch(picked);
+  let remainingPendingOnPage = Math.max(0, p1.list.length - (stoppedEarly ? deliveredTweets : picked.length));
 
-  let deliveredTweets = 0;
-  let stoppedEarly = false;
-  let lastError = null;
+  let nextCursor = !stoppedEarly && remainingPendingOnPage === 0 ? pageRes.nextCursor : cursor;
+  let hasExhaustedCursor = !nextCursor && !stoppedEarly && remainingPendingOnPage === 0;
 
-  for (const [tweet, pendingByChat] of picked) {
-    if (budget && !budget.canSpend(2)) {
-      stoppedEarly = true;
-      break;
-    }
-    const res = await deliverTweet(tweet, pendingByChat, env, {
-      dryRun,
-      fetchImpl: wrappedFetch,
-      sendAsDocument,
-      language,
-      sensitiveMode,
-      includeAltText,
-      sendDelayMs,
-      lastSendRef,
-      videoConfig: effVideoConfig,
-      runContext: effRunContext,
-      workerPublicUrl: effPublicUrl,
-      budget,
-      refreshTweetFn: () =>
-        fetchSingleTweetWithFallback(username, tweet.tweetId, db, env, {
-          allowedTypes,
+  // Non-fatal 1-page lookahead when page 1 had fewer pending items than batchLimit
+  // so empty-tail cursors close immediately instead of wasting an extra cron tick.
+  if (
+    !stoppedEarly &&
+    remainingPendingOnPage === 0 &&
+    deliveredCount < requested &&
+    deliveredTweets < batchLimit &&
+    Boolean(pageRes.nextCursor) &&
+    allowLookahead &&
+    (!budget || budget.canSpend(6)) &&
+    (maxDurationMs <= 0 || Date.now() - startMs < maxDurationMs)
+  ) {
+    try {
+      const page2Res = await fetchTimelineWithFallback(
+        {
+          accountKey,
+          username,
+          xUserId: accountRow?.xUserId || null,
+          status: accountRow?.status || 'active',
+          lastSuccessAt: accountRow?.lastSuccessAt || null,
+          consecutiveErrors: accountRow?.consecutiveErrors || 0,
+        },
+        db,
+        env,
+        {
+          includeReposts,
           includeQuoteMedia: includeQuotes,
+          maxPages: 1,
+          startCursor: pageRes.nextCursor,
+          allowedTypes,
           fetchImpl: wrappedFetch,
           dryRun,
-        }),
-    });
-    const outcome = await handleDeliveryOutcome(db, env, accountKey, tweet, res, {
-      dryRun,
-      logger,
-      fetchImpl,
-    });
-    if (res.deferred) {
-      stoppedEarly = true;
-      break;
-    }
-    if (Object.keys(res.delivered).length) {
-      deliveredTweets++;
-      deliveredCount++;
-      if (!dryRun && outcome.deliveredMediaCount > 0) {
-        await recordAccountSuccess(db, accountKey, { incrementSent: outcome.deliveredMediaCount, canonicalUsername: username });
+          seenCheckFn: (tid) => isTweetSeen(db, tid),
+          runId,
+        }
+      );
+      totalFetched += page2Res.tweets.length;
+      const p2 = await collectPendingFromPage(page2Res.tweets);
+      skippedAlreadySent += p2.alreadySent;
+      skippedFiltered += p2.filtered;
+      skippedNsfw += p2.nsfw;
+
+      if (p2.list.length === 0) {
+        if (!page2Res.nextCursor) {
+          nextCursor = null;
+          hasExhaustedCursor = true;
+        } else {
+          nextCursor = page2Res.nextCursor;
+        }
+      } else {
+        const cap2 = Math.min(requested - deliveredCount, batchLimit - deliveredTweets);
+        const picked2 = p2.list.slice(0, Math.max(0, cap2));
+        const deliveredBefore2 = deliveredTweets;
+        await deliverPickedBatch(picked2);
+        const deliveredOn2 = deliveredTweets - deliveredBefore2;
+        const leftOn2 = Math.max(0, p2.list.length - (stoppedEarly ? deliveredOn2 : picked2.length));
+        remainingPendingOnPage = leftOn2;
+        // Only advance cursor to next page when we actually drained page 2, or keep page 2's cursor
+        if (!stoppedEarly && leftOn2 === 0) {
+          nextCursor = page2Res.nextCursor;
+          hasExhaustedCursor = !nextCursor;
+        } else {
+          nextCursor = pageRes.nextCursor;
+          hasExhaustedCursor = false;
+        }
       }
-    }
-    if (res.authError) {
-      stoppedEarly = true;
-      lastError = res.authError.message;
-      break;
-    }
-    if (res.rateLimited) {
-      stoppedEarly = true;
-      lastError = `Rate limited (${res.rateLimited.retryAfter}s)`;
-      break;
+    } catch (lookErr) {
+      // Non-fatal: preserve page 1 progress and nextCursor for the next cron tick
+      if (logger) {
+        logger.log('WARN', 'backfill', `Lookahead failed for @${username}: ${redactSecrets(lookErr.message, env)}`);
+      }
+      nextCursor = pageRes.nextCursor;
+      hasExhaustedCursor = false;
     }
   }
 
-  // Only advance cursor to the next page when every pending item on the current page is done!
-  const nextCursor = !stoppedEarly && remainingPendingOnPage === 0 ? pageRes.nextCursor : cursor;
-  const done =
-    deliveredCount >= requested || (!stoppedEarly && remainingPendingOnPage === 0 && !pageRes.nextCursor);
+  const done = deliveredCount >= requested || (!stoppedEarly && remainingPendingOnPage === 0 && hasExhaustedCursor);
   const nextStatus = done ? 'done' : 'running';
+  const skippedTotal = prevSkipped + skippedAlreadySent;
+  const completedReason = !done
+    ? null
+    : deliveredCount >= requested
+      ? 'requested_met'
+      : deliveredCount === 0 && skippedTotal > 0
+        ? 'no_pending_media'
+        : 'timeline_exhausted';
 
   if (!dryRun) {
     await createOrUpdateBackfillJob(db, {
-      jobId: job.job_id || job.jobId,
+      jobId,
       username,
       requestedCount: requested,
       deliveredCount,
-      cursor: nextCursor,
+      cursor: done ? null : nextCursor,
       status: nextStatus,
       lastError,
       createdAt: job.created_at || job.createdAt,
+      notifyChatId,
+      forceResend,
+      skippedCount: skippedTotal,
+      completedReason,
     });
   }
 
   return {
+    jobId,
     username,
-    fetched: pageRes.tweets.length,
+    fetched: totalFetched,
     deliveredTweets,
     deliveredCount,
     requestedCount: requested,
     remaining: Math.max(0, requested - deliveredCount),
     remainingPendingOnPage,
+    skippedAlreadySent,
+    skippedTotal,
+    skippedFiltered,
+    skippedNsfw,
+    newestSentAt: newestSentTs ? formatBackfillDateShort(newestSentTs) : null,
+    oldestSentAt: oldestSentTs ? formatBackfillDateShort(oldestSentTs) : null,
+    targetChatLabels,
+    completedReason,
     status: nextStatus,
     hasMore: Boolean(nextCursor || remainingPendingOnPage > 0) && !done,
+    forceResend,
+    notifyChatId,
     provider: pageRes.provider || 'fxtwitter',
   };
 }
@@ -847,6 +1120,7 @@ export async function pollAccount(
     globalIntervalSec = null,
     interactive = false,
     source = 'cron',
+    runId = null,
   } = {}
 ) {
   const inputObj = typeof accountOrUsername === 'object' && accountOrUsername !== null ? accountOrUsername : null;
@@ -951,7 +1225,14 @@ export async function pollAccount(
   }
 
   const pageRes = await fetchTimelineWithFallback(
-    { accountKey, username, xUserId },
+    {
+      accountKey,
+      username,
+      xUserId,
+      status: accountRow?.status || inputObj?.status || 'active',
+      lastSuccessAt: accountRow?.lastSuccessAt || inputObj?.lastSuccessAt || null,
+      consecutiveErrors: Number(accountRow?.consecutiveErrors ?? inputObj?.consecutiveErrors) || 0,
+    },
     db,
     env,
     {
@@ -965,6 +1246,7 @@ export async function pollAccount(
       dryRun,
       seenCheckFn: (tid) => isTweetSeen(db, tid),
       interactive,
+      runId,
     }
   );
   const tweets = pageRes.tweets;
@@ -1429,7 +1711,8 @@ export async function runPoll(
     summary.accountsTotal = accounts.length;
     const results = [];
 
-    for (const acc of accounts) {
+    for (let accIdx = 0; accIdx < accounts.length; accIdx++) {
+      const acc = accounts[accIdx];
       const accKey = typeof acc === 'object' ? acc.accountKey : normUser(acc);
       const accName = typeof acc === 'object' ? acc.username : String(acc);
       if (effMaxDurationMs > 0 && results.length > 0 && Date.now() - startMs >= effMaxDurationMs) {
@@ -1441,6 +1724,9 @@ export async function runPoll(
         summary.deferred++;
         results.push({ username: accName, accountKey: accKey, deferred: true, reason: ErrorCodes.SUBREQUEST_BUDGET_EXCEEDED });
         break;
+      }
+      if (accIdx > 0 && !effInteractive && sendDelayMs !== 0) {
+        await new Promise((resolve) => setTimeout(resolve, 350 + Math.floor(Math.random() * 350)));
       }
 
       try {
@@ -1458,6 +1744,7 @@ export async function runPoll(
           globalIntervalSec,
           interactive: effInteractive,
           source,
+          runId,
         });
         results.push(r);
         summary.fetched += r.fetched || 0;
@@ -1517,28 +1804,62 @@ export async function runPoll(
       const jobs = await getActiveBackfillJobs(db, 1);
       for (const job of jobs) {
         if (!budget.canSpend(4)) break;
+        const jobRecipients = await getRecipientsForAccount(db, env, job.account_key || job.username);
+        const dynamicMaxPerBatch = computeDynamicBackfillBatch(budget.remaining(), jobRecipients.length);
         try {
           const bfRes = await processBackfillJob(job, db, env, {
             fetchImpl,
             budget,
             logger,
             sendDelayMs,
-            maxPerBatch: 3,
+            maxPerBatch: dynamicMaxPerBatch,
             lastSendRef,
             videoConfig,
             runContext,
             workerPublicUrl,
+            runId,
           });
           backfillResults.push(bfRes);
           summary.delivered += bfRes.deliveredTweets || 0;
+          if (bfRes.status === 'done' && source === 'cron' && env?.TELEGRAM_BOT_TOKEN) {
+            const targetNotifyChat = bfRes.notifyChatId || firstAdminChatId(env);
+            if (targetNotifyChat) {
+              const lang = await getEffectiveLanguage(db, env);
+              await callTelegram(
+                env.TELEGRAM_BOT_TOKEN,
+                'sendMessage',
+                {
+                  chat_id: targetNotifyChat,
+                  text: formatBackfillCompletionNotice(bfRes, lang),
+                  parse_mode: 'HTML',
+                  disable_web_page_preview: true,
+                },
+                fetchImpl,
+                false,
+                { maxAttempts: 2, timeoutMs: 10000 }
+              ).catch((nErr) => {
+                logger.log('WARN', 'backfill', `Completion notify failed: ${redactSecrets(nErr.message, env)}`);
+              });
+            }
+          }
         } catch (err) {
           if (err?.isBudgetExceeded) break;
+          const safeErrMsg = redactSecrets(err.message || String(err), env).slice(0, 300);
+          await recordBackfillJobError(db, job.job_id, safeErrMsg).catch(() => {});
           await logger.recordError({
             component: 'backfill',
             accountKey: job.username,
             errorCode: err?.errorCode || 'BACKFILL_ERROR',
-            reason: err.message,
+            reason: safeErrMsg,
           });
+          if (job.last_error) {
+            await sendAdminAlert(db, env, {
+              alertKey: `backfill_stalled:${job.job_id}`,
+              title: `Backfill job stalled (@${job.username})`,
+              detail: `Job ${job.job_id} (${job.delivered_count}/${job.requested_count}) failed consecutively.\nLast error: ${safeErrMsg}`,
+              fetchImpl,
+            });
+          }
         }
       }
     }
@@ -1673,6 +1994,7 @@ export default {
           ctx,
           runPollFn: runPoll,
           pollAccountFn: pollAccount,
+          processBackfillJobFn: processBackfillJob,
         });
       } catch (err) {
         console.error('Webhook handling error:', redactSecrets(err.message, env));

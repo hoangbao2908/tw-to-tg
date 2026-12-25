@@ -83,15 +83,21 @@ async function safeRecordProviderMetric(db, dryRun, name, data) {
 }
 
 function getProviderCircuitPolicy(env, name) {
-  const baseThreshold = Math.max(2, Number(env?.CIRCUIT_THRESHOLD) || 3);
-  const baseCooldown = Math.max(60, Number(env?.CIRCUIT_COOLDOWN_SECONDS) || 600);
+  const baseThreshold = Math.max(2, Number(env?.CIRCUIT_THRESHOLD) || 5);
+  const baseCooldown = Math.max(60, Number(env?.CIRCUIT_COOLDOWN_SECONDS) || 180);
   if (name === 'syndication_tl') {
-    return { threshold: 2, cooldownSeconds: Math.max(baseCooldown, 1800) };
+    const cd = Math.max(baseCooldown, 1800);
+    return { threshold: 2, cooldownSeconds: cd, maxCooldownSeconds: cd };
   }
   if (name === 'syndication_tweet' || name === 'rss') {
-    return { threshold: baseThreshold, cooldownSeconds: Math.max(baseCooldown, 900) };
+    const cd = Math.max(baseCooldown, 900);
+    return { threshold: baseThreshold, cooldownSeconds: cd, maxCooldownSeconds: cd };
   }
-  return { threshold: baseThreshold, cooldownSeconds: baseCooldown };
+  return {
+    threshold: baseThreshold,
+    cooldownSeconds: baseCooldown,
+    maxCooldownSeconds: Math.max(baseCooldown, 600),
+  };
 }
 
 export function getEnabledTimelineProviders(env) {
@@ -300,10 +306,18 @@ export async function fetchTimelineWithFallback(
     seenCheckFn = null,
     interactive = false,
     maxRssHydrate = 5,
+    runId = null,
+    baseDelayMs = undefined,
   } = {}
 ) {
   const username = typeof accountOrUsername === 'string' ? accountOrUsername : accountOrUsername.username;
   const xUserId = typeof accountOrUsername === 'object' ? accountOrUsername.xUserId || null : null;
+  const accountStatus = typeof accountOrUsername === 'object' ? accountOrUsername.status || 'active' : 'active';
+  const lastSuccessAt = typeof accountOrUsername === 'object' ? accountOrUsername.lastSuccessAt || null : null;
+  const consecutiveErrors =
+    typeof accountOrUsername === 'object' ? Number(accountOrUsername.consecutiveErrors) || 0 : 0;
+  const lastOkMs = lastSuccessAt ? Date.parse(lastSuccessAt) : NaN;
+  const recentlySucceeded = Number.isFinite(lastOkMs) && Date.now() - lastOkMs <= 2 * 3600 * 1000;
 
   const pipeline = getEnabledTimelineProviders(env);
   const mirrorUrls = getFxMirrorUrls(env);
@@ -324,6 +338,10 @@ export async function fetchTimelineWithFallback(
       // Only FxTwitter-compatible endpoints support cursor pagination safely
       continue;
     }
+    if (name === 'syndication_tl' && accountStatus === 'protected') {
+      // Avoid polluting protected-account status with Syndication 429 noise on 24h re-checks
+      continue;
+    }
     if (db) {
       const circuit = await getProviderCircuitState(db, name);
       if (circuit.state === 'open') {
@@ -335,7 +353,9 @@ export async function fetchTimelineWithFallback(
     }
     triedAny = true;
 
-    const hasNextProvider = i + 1 < pipeline.length;
+    const hasNextProvider = pipeline
+      .slice(i + 1)
+      .some((nextName) => !(nextName === 'syndication_tl' && accountStatus === 'protected') && !(isCursorBackfill && (nextName === 'syndication_tl' || nextName === 'rss')));
     const perProviderAttempts = interactive ? 1 : hasMultiple && hasNextProvider ? 2 : 3;
     const t0 = Date.now();
 
@@ -356,6 +376,9 @@ export async function fetchTimelineWithFallback(
           fetchImpl,
           maxAttempts: perProviderAttempts,
           timeoutMs: fxTimeoutMs,
+          recentlySucceeded,
+          consecutiveErrors,
+          ...(baseDelayMs !== undefined ? { baseDelayMs } : {}),
         });
       } else if (name === 'fxembed_mirror') {
         res = await fetchUserMediaWithCursor(username, {
@@ -372,6 +395,9 @@ export async function fetchTimelineWithFallback(
           fetchImpl,
           maxAttempts: perProviderAttempts,
           timeoutMs: fxTimeoutMs,
+          recentlySucceeded,
+          consecutiveErrors,
+          ...(baseDelayMs !== undefined ? { baseDelayMs } : {}),
         });
       } else if (name === 'syndication_tl') {
         res = await fetchSyndicationTimeline(username, {
@@ -410,10 +436,16 @@ export async function fetchTimelineWithFallback(
       if (err?.isBudgetExceeded) throw err;
       const latencyMs = Math.max(0, Date.now() - t0);
       const isEmptyGuard = err?.errorCode === ErrorCodes.SYND_EMPTY_TIMELINE;
+      const isSyndNoise = isEmptyGuard || err?.errorCode === ErrorCodes.SYND_429;
       const badSchema = isBadSchemaError(err);
 
       if (name === 'fxtwitter' && !primaryErr) primaryErr = err;
-      lastErr = isEmptyGuard && primaryErr ? primaryErr : err;
+      if (isSyndNoise && primaryErr) {
+        primaryErr.fallbackErrorCode = err.errorCode;
+        lastErr = primaryErr;
+      } else {
+        lastErr = err;
+      }
 
       if (
         db &&
@@ -423,7 +455,7 @@ export async function fetchTimelineWithFallback(
           err?.errorCode === ErrorCodes.SYND_403 ||
           err?.errorCode === ErrorCodes.RSS_PARSE_ERROR)
       ) {
-        await recordProviderCircuitFailure(db, name, getProviderCircuitPolicy(env, name));
+        await recordProviderCircuitFailure(db, name, { ...getProviderCircuitPolicy(env, name), runId });
       }
       await safeRecordProviderMetric(db, dryRun, name, {
         ok: false,

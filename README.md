@@ -1,6 +1,6 @@
 # tw-to-tg
 
-[![Version](https://img.shields.io/badge/version-v1.1.2-blue)](https://github.com/hoangbao2908/tw-to-tg/releases)
+[![Version](https://img.shields.io/badge/version-v1.1.3-blue)](https://github.com/hoangbao2908/tw-to-tg/releases)
 [![CI Tests](https://github.com/hoangbao2908/tw-to-tg/actions/workflows/test.yml/badge.svg)](https://github.com/hoangbao2908/tw-to-tg/actions/workflows/test.yml)
 [![Cloudflare Workers + D1](https://img.shields.io/badge/Cloudflare-Workers_%2B_D1-F38020?logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/workers/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -99,7 +99,7 @@ Send commands in a **direct private chat with your bot** (restricted to `ADMIN_U
 | `/route` *(alias: `/listchat`)* | Choose which X accounts each chat/topic receives via Inline Keyboard |
 | `/grab <x_status_url>` | Archive a single X post immediately (or paste an X link directly) |
 | `/check [user]` | Poll immediately in fast interactive mode (20s soft guard, edits status in place) |
-| `/backfill @user [1-50]` | Backfill recent media posts (`N > 5` runs as a resumable cron job) |
+| `/backfill @user [1-50] [force]` | Backfill recent media posts (Batch 1 runs immediately; exact per-chat dedup; `force` resends) |
 | `/poll [set\|@user\|all\|budget\|stats]` | Tune Global/Fixed/Adaptive intervals, view CF budget & daily analytics |
 | `/video [mode best\|eco\|off\|max 20-45]` | Configure 3-tier streaming video upload & `/dl` link button |
 | `/sensitive [@user] [off\|on\|skip\|inherit]` | Control NSFW spoiler blur or skip globally or per account |
@@ -145,7 +145,7 @@ Send commands in a **direct private chat with your bot** (restricted to `ADMIN_U
 | `/filter @user [media\|reposts\|quotes\|allow\|block\|reset]` | — | Configure per-account media & keyword filters |
 | `/providers [reset [name\|all]\|shadow @user]` | — | Inspect circuit breakers (+ remaining cooldown), reset CBs, view per-provider metrics (`OK%`, avg latency, `bad_schema`/`empty_200`), pending hydration count, and run dry-run Shadow Diff |
 | `/check [user]` | — | Poll immediately in fast interactive mode (`1` attempt/provider, 20s soft time guard, edits status message in place with elapsed time) |
-| `/backfill @user [1-50]` | — | Backfill up to `N` media posts (`N > 5` runs as a resumable cron job); also supports `status`, `resume`, `cancel` |
+| `/backfill @user [1-50] [force]` | — | Backfill up to `N` media posts (Batch 1 runs immediately, remainder continues via cron with ETA + completion notice; `force` resends); also supports `status`, `resume`, `cancel` |
 | `/dlq` | — | List tweets in the Dead-Letter Queue |
 | `/retry <tweet_id\|all>` | — | Move failed tweet(s) from DLQ back into `retry_queue` |
 | `/logs [errors\|runs] [@user] [limit]` | — | Query recent poll runs or error logs with Error Codes |

@@ -145,13 +145,14 @@ function classifyHttpError(status, message, url) {
     if (msg.includes('suspend')) {
       err.errorCode = ErrorCodes.FX_403_SUSPENDED;
       err.confirmedAccountBlock = true;
+      err.noRetry = true;
     } else if (msg.includes('protect') || msg.includes('private')) {
       err.errorCode = ErrorCodes.FX_403_PROTECTED;
       err.confirmedAccountBlock = true;
+      err.noRetry = true;
     } else {
       err.errorCode = ErrorCodes.FX_403_TRANSIENT;
     }
-    err.noRetry = true;
   } else if (status === 404) {
     err.errorCode = msg.includes('suspend') ? ErrorCodes.FX_403_SUSPENDED : ErrorCodes.FX_404_NOT_FOUND;
   } else if (status >= 500) {
@@ -170,7 +171,9 @@ async function getJsonWithRetry(
   { retryOn404 = true, forceNoCache = false, baseDelayMs = 400, timeoutMs = 15000, onRetryableError = null } = {}
 ) {
   let lastError = null;
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+  let transient403Retries = 0;
+  let allowedAttempts = Math.max(1, maxAttempts);
+  for (let attempt = 0; attempt < allowedAttempts; attempt++) {
     let customWaitMs = null;
     try {
       const headers = { 'User-Agent': USER_AGENT, Accept: 'application/json' };
@@ -191,7 +194,7 @@ async function getJsonWithRetry(
         lastError = classifyHttpError(res.status, `HTTP ${res.status} on ${url}`, url);
       } else if (res.status === 404 && retryOn404) {
         lastError = classifyHttpError(404, `HTTP 404 on ${url}`, url);
-        lastError.errorCode = attempt + 1 < maxAttempts ? ErrorCodes.FX_404_TRANSIENT : ErrorCodes.FX_404_NOT_FOUND;
+        lastError.errorCode = attempt + 1 < allowedAttempts ? ErrorCodes.FX_404_TRANSIENT : ErrorCodes.FX_404_NOT_FOUND;
       } else if (res.status === 404 && !retryOn404) {
         const rawText = await res.text();
         const parsed = parseJsonObjectText(rawText);
@@ -216,8 +219,20 @@ async function getJsonWithRetry(
           // ignore
         }
         const err = classifyHttpError(res.status, bodyMsg || `HTTP ${res.status} on ${url}`, url);
-        err.noRetry = true;
-        throw err;
+        if (err.errorCode === ErrorCodes.FX_403_TRANSIENT) {
+          if (transient403Retries < 1) {
+            transient403Retries++;
+            if (attempt + 1 >= allowedAttempts) allowedAttempts = attempt + 2;
+            customWaitMs = baseDelayMs > 0 ? 1200 + Math.floor(Math.random() * 1000) : 0;
+            lastError = err;
+          } else {
+            err.noRetry = true;
+            throw err;
+          }
+        } else {
+          err.noRetry = true;
+          throw err;
+        }
       } else {
         let data;
         try {
@@ -271,12 +286,14 @@ async function getJsonWithRetry(
       lastError = err;
     }
 
-    if (attempt + 1 < maxAttempts) {
+    if (attempt + 1 < allowedAttempts) {
       if (attempt === 0 && typeof onRetryableError === 'function' && lastError) {
         await onRetryableError(lastError);
       }
-      if (baseDelayMs > 0) {
-        const waitMs = customWaitMs !== null ? customWaitMs : computeBackoffMs(attempt, { baseDelayMs });
+      if (customWaitMs !== null) {
+        if (customWaitMs > 0) await sleep(customWaitMs);
+      } else if (baseDelayMs > 0) {
+        const waitMs = computeBackoffMs(attempt, { baseDelayMs });
         await sleep(waitMs);
       }
     }
@@ -478,6 +495,8 @@ export async function fetchUserMediaWithCursor(username, options = {}) {
     maxAttempts = 3,
     baseDelayMs = 400,
     timeoutMs = 15000,
+    recentlySucceeded = false,
+    consecutiveErrors = 0,
   } = options;
 
   const upstreams =
@@ -573,10 +592,13 @@ export async function fetchUserMediaWithCursor(username, options = {}) {
         }
       }
       if (lastErr?.errorCode === ErrorCodes.FX_403_TRANSIENT) {
-        const probe = await probeOnce();
-        maybeThrowConfirmedBlock(probe);
-        if (probe?.status === 'public') {
-          lastErr.message = `Transient HTTP 403 on ${upstream}/2/profile/${username}/media (profile is public)`;
+        const skipProbe = Boolean(recentlySucceeded && Number(consecutiveErrors) < 2);
+        if (!skipProbe) {
+          const probe = await probeOnce();
+          maybeThrowConfirmedBlock(probe);
+          if (probe?.status === 'public') {
+            lastErr.message = `Transient HTTP 403 on ${upstream}/2/profile/${username}/media (profile is public)`;
+          }
         }
       }
       if (idx + 1 < upstreams.length && isFailoverEligible(lastErr)) {

@@ -112,7 +112,11 @@ export const SCHEMA_STATEMENTS = [
     status TEXT NOT NULL,
     last_error TEXT,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    notify_chat_id TEXT,
+    force_resend INTEGER NOT NULL DEFAULT 0,
+    skipped_count INTEGER NOT NULL DEFAULT 0,
+    completed_reason TEXT
   )`,
   `CREATE TABLE IF NOT EXISTS poll_runs (
     run_id TEXT PRIMARY KEY,
@@ -330,6 +334,9 @@ function formatAccountRow(row) {
     accountKey: normUser(row.account_key),
     xUserId: row.x_user_id || null,
     aliases: parseJsonArray(row.aliases_json),
+    status: row.status || 'active',
+    lastSuccessAt: row.last_success_at || null,
+    consecutiveErrors: Number(row.consecutive_errors) || 0,
     isMonitored: Number(row.is_monitored) === 1,
     sensitiveMode: normalizeSensitiveMode(row.sensitive_mode),
     mediaTypesOverride: row.media_types_override || null,
@@ -414,6 +421,12 @@ async function ensureAdditiveColumns(db) {
     ['thread_id', 'INTEGER'],
     ['topic_title', 'TEXT'],
   ];
+  const backfillCols = [
+    ['notify_chat_id', 'TEXT'],
+    ['force_resend', 'INTEGER NOT NULL DEFAULT 0'],
+    ['skipped_count', 'INTEGER NOT NULL DEFAULT 0'],
+    ['completed_reason', 'TEXT'],
+  ];
 
   const accInfo = await db.prepare('PRAGMA table_info(accounts)').all();
   const accNames = new Set((accInfo?.results || []).map((r) => r.name));
@@ -428,6 +441,14 @@ async function ensureAdditiveColumns(db) {
   for (const [col, type] of chatCols) {
     if (!chatNames.has(col)) {
       await db.prepare(`ALTER TABLE recipient_chats ADD COLUMN ${col} ${type}`).run();
+    }
+  }
+
+  const bfInfo = await db.prepare('PRAGMA table_info(backfill_jobs)').all();
+  const bfNames = new Set((bfInfo?.results || []).map((r) => r.name));
+  for (const [col, type] of backfillCols) {
+    if (!bfNames.has(col)) {
+      await db.prepare(`ALTER TABLE backfill_jobs ADD COLUMN ${col} ${type}`).run();
     }
   }
 
@@ -701,7 +722,8 @@ export async function getPollableAccounts(db, env, { ignoreSchedule = false } = 
   await seedAccountsIfNeeded(db, env);
   const nowStr = nowIso();
   const sql = ignoreSchedule
-    ? `SELECT account_key, username, x_user_id, sensitive_mode, media_types_override,
+    ? `SELECT account_key, username, x_user_id, status, last_success_at, consecutive_errors,
+              sensitive_mode, media_types_override,
               include_reposts, include_quotes, keyword_allow_json, keyword_block_json,
               poll_mode, poll_interval_sec, next_scheduled_poll_at, last_new_tweet_at,
               empty_polls_streak, adaptive_interval_sec
@@ -710,7 +732,8 @@ export async function getPollableAccounts(db, env, { ignoreSchedule = false } = 
          AND status != 'paused'
          AND (next_poll_at IS NULL OR next_poll_at <= ?)
        ORDER BY COALESCE(last_checked_at, '') ASC, added_at ASC, account_key ASC`
-    : `SELECT account_key, username, x_user_id, sensitive_mode, media_types_override,
+    : `SELECT account_key, username, x_user_id, status, last_success_at, consecutive_errors,
+              sensitive_mode, media_types_override,
               include_reposts, include_quotes, keyword_allow_json, keyword_block_json,
               poll_mode, poll_interval_sec, next_scheduled_poll_at, last_new_tweet_at,
               empty_polls_streak, adaptive_interval_sec
@@ -726,6 +749,9 @@ export async function getPollableAccounts(db, env, { ignoreSchedule = false } = 
     accountKey: normUser(r.account_key),
     username: r.username,
     xUserId: r.x_user_id || null,
+    status: r.status || 'active',
+    lastSuccessAt: r.last_success_at || null,
+    consecutiveErrors: Number(r.consecutive_errors) || 0,
     sensitiveMode: normalizeSensitiveMode(r.sensitive_mode),
     mediaTypesOverride: r.media_types_override || null,
     includeReposts: r.include_reposts === null || r.include_reposts === undefined ? null : Number(r.include_reposts) === 1,
@@ -2060,9 +2086,21 @@ export async function isMediaDelivered(db, tweetId, mediaId, chatId = null) {
   return status === 'sent' || status === 'link';
 }
 
-export async function getPendingMediaByChat(db, tweet, recipients, { mode = 'poll', includeBaseline = false } = {}) {
+export async function getPendingMediaByChat(
+  db,
+  tweet,
+  recipients,
+  { mode = 'poll', includeBaseline = false, force = false } = {}
+) {
   const map = {};
   if (!recipients?.length || !tweet?.media?.length) return map;
+
+  if (force && mode === 'backfill') {
+    for (const cid of recipients) {
+      map[cid] = [...tweet.media];
+    }
+    return map;
+  }
 
   const res = await db
     .prepare('SELECT media_id, chat_id, status FROM sent_media WHERE tweet_id = ?')
@@ -2079,10 +2117,13 @@ export async function getPendingMediaByChat(db, tweet, recipients, { mode = 'pol
     for (const m of tweet.media) {
       const exact = statusLookup.get(`${m.mediaId}|${cid}`);
       const wildcard = statusLookup.get(`${m.mediaId}|*`);
-      const st = exact || wildcard || null;
       if (mode === 'backfill' || includeBaseline) {
+        // On backfill, check ONLY exact chat_id when concrete chat is targeted so legacy wildcard '*'
+        // rows never permanently block concrete channels from backfilling missed media.
+        const st = cid !== '*' ? exact || null : wildcard || null;
         if (st !== 'sent' && st !== 'link') pending.push(m);
       } else {
+        const st = exact || wildcard || null;
         if (st === null) pending.push(m);
       }
     }
@@ -2605,43 +2646,77 @@ function circuitSettingKey(name = 'fx') {
 
 export async function getProviderCircuitState(db, name = 'fxtwitter') {
   const raw = await getSetting(db, circuitSettingKey(name));
-  if (!raw) return { state: 'closed', failures: 0, openUntil: null };
+  if (!raw) return { state: 'closed', failures: 0, openUntil: null, openCount: 0, lastRunId: null };
   try {
     const parsed = JSON.parse(raw);
     if (parsed.state === 'open' && parsed.openUntil && Date.parse(parsed.openUntil) <= Date.now()) {
-      return { state: 'half-open', failures: Number(parsed.failures) || 0, openUntil: null };
+      return {
+        state: 'half-open',
+        failures: Number(parsed.failures) || 0,
+        openUntil: null,
+        openCount: Number(parsed.openCount) || 1,
+        lastRunId: parsed.lastRunId || null,
+      };
     }
     return {
       state: parsed.state || 'closed',
       failures: Number(parsed.failures) || 0,
       openUntil: parsed.openUntil || null,
+      openCount: Number(parsed.openCount) || 0,
+      lastRunId: parsed.lastRunId || null,
     };
   } catch {
-    return { state: 'closed', failures: 0, openUntil: null };
+    return { state: 'closed', failures: 0, openUntil: null, openCount: 0, lastRunId: null };
   }
 }
 
 export async function recordProviderCircuitSuccess(db, name = 'fxtwitter') {
-  await setSetting(db, circuitSettingKey(name), JSON.stringify({ state: 'closed', failures: 0, openUntil: null }));
+  await setSetting(
+    db,
+    circuitSettingKey(name),
+    JSON.stringify({ state: 'closed', failures: 0, openUntil: null, openCount: 0, lastRunId: null })
+  );
 }
 
 export async function recordProviderCircuitFailure(
   db,
   name = 'fxtwitter',
-  { threshold = 3, cooldownSeconds = 600 } = {}
+  { threshold = 5, cooldownSeconds = 180, maxCooldownSeconds = null, runId = null } = {}
 ) {
   const current = await getProviderCircuitState(db, name);
+  if (runId && current.lastRunId === runId && current.state !== 'half-open') {
+    return { ...current, justOpened: false, cappedForRun: true };
+  }
   const failures = (current.state === 'half-open' ? threshold : current.failures) + 1;
   const opened = failures >= threshold;
-  const next = opened
-    ? {
-        state: 'open',
-        failures,
-        openUntil: new Date(Date.now() + cooldownSeconds * 1000).toISOString(),
-      }
-    : { state: 'closed', failures, openUntil: null };
+  let next;
+  if (opened) {
+    const openCount = current.state === 'half-open' ? (Number(current.openCount) || 1) + 1 : 1;
+    const effMax = Math.max(cooldownSeconds, Number(maxCooldownSeconds) || 600);
+    const effCooldown =
+      openCount === 1
+        ? cooldownSeconds
+        : openCount === 2
+          ? Math.min(effMax, Math.max(cooldownSeconds, 300))
+          : Math.min(effMax, Math.max(cooldownSeconds, 600));
+    next = {
+      state: 'open',
+      failures,
+      openUntil: new Date(Date.now() + effCooldown * 1000).toISOString(),
+      openCount,
+      lastRunId: runId || null,
+    };
+  } else {
+    next = {
+      state: 'closed',
+      failures,
+      openUntil: null,
+      openCount: 0,
+      lastRunId: runId || null,
+    };
+  }
   await setSetting(db, circuitSettingKey(name), JSON.stringify(next));
-  return { ...next, justOpened: opened && current.state !== 'open' };
+  return { ...next, justOpened: opened && current.state !== 'open', cappedForRun: false };
 }
 
 export async function getCircuitState(db, name = 'fx') {
@@ -2661,19 +2736,56 @@ export async function recordCircuitFailure(db, name = 'fx', opts = {}) {
 export async function createOrUpdateBackfillJob(db, job) {
   const ts = nowIso();
   const jobId = job.jobId || `bf_${Date.now()}_${normUser(job.username)}`;
+  const notifyChatId =
+    job.notifyChatId !== undefined
+      ? job.notifyChatId
+        ? String(job.notifyChatId)
+        : null
+      : job.notify_chat_id
+        ? String(job.notify_chat_id)
+        : null;
+  const forceResend =
+    job.forceResend !== undefined
+      ? job.forceResend
+        ? 1
+        : 0
+      : job.force_resend !== undefined
+        ? Number(job.force_resend)
+          ? 1
+          : 0
+        : null;
+  const skippedCount =
+    job.skippedCount !== undefined
+      ? Math.max(0, Number(job.skippedCount) || 0)
+      : job.skipped_count !== undefined
+        ? Math.max(0, Number(job.skipped_count) || 0)
+        : 0;
+  const completedReason =
+    job.completedReason !== undefined
+      ? job.completedReason
+        ? String(job.completedReason)
+        : null
+      : job.completed_reason
+        ? String(job.completed_reason)
+        : null;
   await db
     .prepare(
       `INSERT INTO backfill_jobs (
         job_id, account_key, username, requested_count, delivered_count,
-        cursor, status, last_error, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        cursor, status, last_error, created_at, updated_at,
+        notify_chat_id, force_resend, skipped_count, completed_reason
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(job_id) DO UPDATE SET
         requested_count = excluded.requested_count,
         delivered_count = excluded.delivered_count,
         cursor = excluded.cursor,
         status = excluded.status,
         last_error = excluded.last_error,
-        updated_at = excluded.updated_at`
+        updated_at = excluded.updated_at,
+        notify_chat_id = COALESCE(excluded.notify_chat_id, backfill_jobs.notify_chat_id),
+        force_resend = COALESCE(?, backfill_jobs.force_resend),
+        skipped_count = excluded.skipped_count,
+        completed_reason = COALESCE(excluded.completed_reason, backfill_jobs.completed_reason)`
     )
     .bind(
       jobId,
@@ -2685,10 +2797,56 @@ export async function createOrUpdateBackfillJob(db, job) {
       job.status || 'running',
       job.lastError ? String(job.lastError).slice(0, 300) : null,
       job.createdAt || ts,
-      ts
+      ts,
+      notifyChatId,
+      forceResend ?? 0,
+      skippedCount,
+      completedReason,
+      forceResend
     )
     .run();
   return jobId;
+}
+
+export async function cancelActiveBackfillJobsForAccount(
+  db,
+  accountKeyOrUsername,
+  { exceptJobId = null, reason = 'superseded' } = {}
+) {
+  const key = normUser(accountKeyOrUsername);
+  if (!key) return 0;
+  const ts = nowIso();
+  const stmt = exceptJobId
+    ? db
+        .prepare(
+          `UPDATE backfill_jobs
+           SET status = 'cancelled', completed_reason = ?, updated_at = ?
+           WHERE account_key = ? AND job_id != ? AND status IN ('queued', 'running', 'paused')`
+        )
+        .bind(String(reason || 'superseded'), ts, key, String(exceptJobId))
+    : db
+        .prepare(
+          `UPDATE backfill_jobs
+           SET status = 'cancelled', completed_reason = ?, updated_at = ?
+           WHERE account_key = ? AND status IN ('queued', 'running', 'paused')`
+        )
+        .bind(String(reason || 'superseded'), ts, key);
+  const res = await stmt.run();
+  return Number(res?.meta?.changes || 0);
+}
+
+export async function recordBackfillJobError(db, jobId, errorMessage) {
+  if (!jobId) return 0;
+  const ts = nowIso();
+  const res = await db
+    .prepare(
+      `UPDATE backfill_jobs
+       SET last_error = ?, updated_at = ?
+       WHERE job_id = ?`
+    )
+    .bind(String(errorMessage || '').slice(0, 300), ts, String(jobId))
+    .run();
+  return Number(res?.meta?.changes || 0);
 }
 
 export async function getActiveBackfillJobs(db, limit = 3) {
@@ -3114,8 +3272,11 @@ export async function restoreBackup(db, payload, { dryRun = false } = {}) {
     stmts.push(
       db
         .prepare(
-          `INSERT OR REPLACE INTO backfill_jobs (job_id, account_key, username, requested_count, delivered_count, cursor, status, last_error, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT OR REPLACE INTO backfill_jobs (
+            job_id, account_key, username, requested_count, delivered_count,
+            cursor, status, last_error, created_at, updated_at,
+            notify_chat_id, force_resend, skipped_count, completed_reason
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .bind(
           String(row.job_id),
@@ -3127,7 +3288,11 @@ export async function restoreBackup(db, payload, { dryRun = false } = {}) {
           String(row.status || 'queued'),
           row.last_error || null,
           row.created_at || ts,
-          row.updated_at || ts
+          row.updated_at || ts,
+          row.notify_chat_id || null,
+          Number(row.force_resend) ? 1 : 0,
+          Math.max(0, Number(row.skipped_count) || 0),
+          row.completed_reason || null
         )
     );
   }

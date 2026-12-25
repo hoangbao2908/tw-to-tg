@@ -20,7 +20,7 @@ function isPlainObject(v) {
 
 function isEndpointMissing404Message(message) {
   const msg = String(message || '').trim().toLowerCase();
-  if (!msg) return true;
+  if (!msg) return false;
   return (
     msg.includes('cannot get') ||
     msg.includes('route not found') ||
@@ -196,7 +196,7 @@ async function getJsonWithRetry(
         const rawText = await res.text();
         const parsed = parseJsonObjectText(rawText);
         const bodyMsg = typeof parsed?.message === 'string' ? parsed.message.trim() : '';
-        if (!parsed || (parsed.code !== 404 && !bodyMsg) || isEndpointMissing404Message(bodyMsg)) {
+        if (!parsed || (parsed.code !== 404 && !bodyMsg) || (bodyMsg && isEndpointMissing404Message(bodyMsg))) {
           const err = new Error(bodyMsg || `Upstream endpoint HTTP 404 on ${url}`);
           err.status = 404;
           err.errorCode = ErrorCodes.UPSTREAM_404_ENDPOINT;
@@ -241,7 +241,7 @@ async function getJsonWithRetry(
             const err = classifyHttpError(data.code, data.message || `API code ${data.code}`, url);
             if (data.code === 404 && !retryOn404) {
               const msg = typeof data.message === 'string' ? data.message.trim() : '';
-              if (isEndpointMissing404Message(msg)) {
+              if (msg && isEndpointMissing404Message(msg)) {
                 err.errorCode = ErrorCodes.UPSTREAM_404_ENDPOINT;
               } else {
                 err.confirmedNotFound = err.errorCode === ErrorCodes.FX_404_NOT_FOUND;
@@ -368,6 +368,7 @@ async function fetchEndpointWithCursor(
   const collected = [];
   let pagesLimit = Math.max(1, maxPages);
   let pagesFetched = 0;
+  let page0Empty = false;
 
   for (let page = 0; page < pagesLimit; page++) {
     let url = `${baseUrl}/2/profile/${encodeURIComponent(handleOrId)}/${kind}`;
@@ -390,7 +391,8 @@ async function fetchEndpointWithCursor(
     const results = data.results;
     if (!results.length) {
       lastNextCursor = null;
-      return { tweets: [], nextCursor: null, pagesFetched, baseUrl, provider, isEmpty200: page === 0 };
+      if (page === 0) page0Empty = true;
+      break;
     }
 
     // Pinned tweet guard (#7): on page 0 (without cursor), if the first entry is older than the second, treat it as pinned.
@@ -456,7 +458,7 @@ async function fetchEndpointWithCursor(
   }
 
   collected.sort((a, b) => (tweetIdBigInt(b.tweetId) > tweetIdBigInt(a.tweetId) ? 1 : -1));
-  return { tweets: collected, nextCursor: lastNextCursor, pagesFetched, baseUrl, provider };
+  return { tweets: collected, nextCursor: lastNextCursor, pagesFetched, baseUrl, provider, isEmpty200: page0Empty };
 }
 
 export async function fetchUserMediaWithCursor(username, options = {}) {

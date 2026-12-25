@@ -3979,3 +3979,119 @@ test('v1.1.0 extra 8 edge-case guarantees: partial multi-chat, atomic claim, ret
     assert.equal(await getPendingTweetsCount(dbCopy), 1);
   }
 });
+
+test('v1.1.1 hotfix regressions: multi-page empty page 1 preserves page 0 tweets, /backfill new account, JSON {code:404} classification & empty200 accuracy', async () => {
+  const makeMediaTweet = (id) => ({
+    id: String(id),
+    text: `tweet ${id}`,
+    author: { screen_name: '_toTanaka', id: '999' },
+    media: { photos: [{ id: `p${id}`, type: 'photo', url: `https://pbs.twimg.com/media/${id}.jpg` }] },
+  });
+
+  // 1) fetchUserMediaWithCursor with maxPages=2: page 0 returns 3 tweets + cursor, page 1 returns results: []
+  const multiPage = await fetchUserMediaWithCursor('_toTanaka', {
+    maxPages: 2,
+    baseUrl: 'https://fx.test',
+    baseDelayMs: 0,
+    maxAttempts: 1,
+    fetchImpl: async (url) => {
+      if (String(url).includes('cursor=page2')) {
+        return new Response(JSON.stringify({ code: 200, results: [] }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          code: 200,
+          results: [makeMediaTweet(303), makeMediaTweet(302), makeMediaTweet(301)],
+          cursor: { bottom: 'page2' },
+        }),
+        { status: 200 }
+      );
+    },
+  });
+  assert.equal(multiPage.tweets.length, 3, 'Empty page 1 must NOT discard tweets collected on page 0');
+  assert.deepEqual(multiPage.tweets.map((t) => t.tweetId), ['303', '302', '301']);
+  assert.equal(multiPage.pagesFetched, 2);
+  assert.equal(multiPage.isEmpty200, false);
+
+  // 2) pollAccount backfill=2 on a newly added account (isNew=true) with 5 tweets on page 0 and empty page 1
+  const db = createMemoryD1();
+  const env = {
+    STATE_DB: db,
+    TARGET_ACCOUNTS: '_toTanaka',
+    TELEGRAM_BOT_TOKEN: '123:TEST',
+    TELEGRAM_CHAT_ID: '-100111',
+    ADMIN_USER_ID: '42',
+    FXTWITTER_BASE_URL: 'https://fx.test',
+    ENABLE_SYNDICATION_FALLBACK: 'false',
+    ENABLE_VXTWITTER_FALLBACK: 'false',
+    SEND_DELAY_MS: '0',
+  };
+  await initStorage(env);
+  await addTargetAccount(db, env, '_toTanaka');
+
+  const sentIds = [];
+  const bfRes = await pollAccount('_toTanaka', db, env, {
+    backfill: 2,
+    sendDelayMs: 0,
+    fetchImpl: async (url, init) => {
+      const s = String(url);
+      if (s.includes('/2/profile/_toTanaka/media')) {
+        if (s.includes('cursor=end')) {
+          return new Response(JSON.stringify({ code: 200, results: [] }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            results: [makeMediaTweet(505), makeMediaTweet(504), makeMediaTweet(503), makeMediaTweet(502), makeMediaTweet(501)],
+            cursor: { bottom: 'end' },
+          }),
+          { status: 200 }
+        );
+      }
+      if (s.includes('api.telegram.org')) {
+        const body = JSON.parse(String(init?.body || '{}'));
+        const m = /status\/(\d+)/.exec(String(body.caption || ''));
+        if (m) sentIds.push(m[1]);
+        return new Response(JSON.stringify({ ok: true, result: { message_id: sentIds.length } }), { status: 200 });
+      }
+      return new Response('err', { status: 500 });
+    },
+  });
+  assert.equal(bfRes.fetched, 5);
+  assert.equal(bfRes.deliveredTweets, 2);
+  assert.deepEqual(sentIds, ['504', '505']);
+  const accRow = await db.prepare("SELECT last_tweet_id FROM accounts WHERE account_key = '_totanaka'").first();
+  assert.equal(accRow.last_tweet_id, '505');
+
+  // 3) JSON { code: 404 } without message -> confirmed not_found (NOT UPSTREAM_404_ENDPOINT)
+  const nfRes = await fetchSingleStatusDetailed('_toTanaka', '999999', {
+    baseUrls: ['https://fx.test'],
+    maxAttempts: 1,
+    baseDelayMs: 0,
+    fetchImpl: async () => new Response(JSON.stringify({ code: 404 }), { status: 404 }),
+  });
+  assert.equal(nfRes.status, 'not_found');
+
+  // 4) Non-empty FxTwitter results containing only text tweets (0 media) must NOT increment empty200Count
+  const dbEmpty = createMemoryD1();
+  const envEmpty = {
+    STATE_DB: dbEmpty,
+    TARGET_ACCOUNTS: 'NASA',
+    FXTWITTER_BASE_URL: 'https://fx.test',
+    ENABLE_SYNDICATION_FALLBACK: 'false',
+  };
+  await initStorage(envEmpty);
+  const textOnlyPage = await fetchTimelineWithFallback('NASA', dbEmpty, envEmpty, {
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          code: 200,
+          results: [{ id: '601', text: 'text only tweet', author: { screen_name: 'NASA', id: '1' } }],
+        }),
+        { status: 200 }
+      ),
+  });
+  assert.equal(textOnlyPage.tweets.length, 0);
+  const m = (await getAllProviderMetrics(dbEmpty)).fxtwitter;
+  assert.equal(m.empty200Count, 0, 'Text-only non-empty page must NOT be counted as empty_200');
+});

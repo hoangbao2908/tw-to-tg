@@ -367,7 +367,7 @@ export async function fetchTimelineWithFallback(
       }
       await safeRecordProviderMetric(db, dryRun, name, {
         ok: true,
-        empty200: Boolean(res?.isEmpty200 || (Array.isArray(res?.tweets) && res.tweets.length === 0 && !res?.pendingIds?.length)),
+        empty200: Boolean(res?.isEmpty200),
         latencyMs,
       });
       return res;

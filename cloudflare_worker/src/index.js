@@ -1416,6 +1416,7 @@ export async function runPoll(
         workerPublicUrl,
         maxItems: pendingMaxItems,
         maxSubrequests: pendingBudgetCap,
+        claimOwner: runId,
       });
       summary.delivered += pendingOut.delivered;
       summary.failed += pendingOut.failed;

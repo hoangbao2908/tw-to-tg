@@ -69,7 +69,7 @@ function isPlainObject(v) {
 
 function isEndpointMissing404Message(message) {
   const msg = String(message || '').trim().toLowerCase();
-  if (!msg) return true;
+  if (!msg) return false;
   return (
     msg.includes('cannot get') ||
     msg.includes('route not found') ||

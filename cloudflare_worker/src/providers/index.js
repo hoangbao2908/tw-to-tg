@@ -26,6 +26,35 @@ export const PROVIDER_NAMES = Object.freeze([
   'syndication_tweet',
 ]);
 
+export function formatCircuitWait(openUntil, nowMs = Date.now()) {
+  if (!openUntil) return '';
+  const targetMs = Date.parse(openUntil);
+  if (!Number.isFinite(targetMs)) return '';
+  const remSec = Math.max(0, Math.ceil((targetMs - nowMs) / 1000));
+  if (remSec <= 0) return '0s';
+  const mins = Math.floor(remSec / 60);
+  const secs = remSec % 60;
+  if (mins > 0 && secs > 0) return `${mins}m ${secs}s`;
+  if (mins > 0) return `${mins}m`;
+  return `${secs}s`;
+}
+
+export async function resetProviderCircuits(db, target = 'all') {
+  const clean = String(target || 'all').trim().toLowerCase();
+  if (clean === 'all' || clean === '*') {
+    for (const name of PROVIDER_NAMES) {
+      await recordProviderCircuitSuccess(db, name);
+    }
+    return { ok: true, reset: [...PROVIDER_NAMES] };
+  }
+  const normalized = clean === 'fx' ? 'fxtwitter' : clean;
+  if (!PROVIDER_NAMES.includes(normalized)) {
+    return { ok: false, invalid: true, validNames: [...PROVIDER_NAMES] };
+  }
+  await recordProviderCircuitSuccess(db, normalized);
+  return { ok: true, reset: [normalized] };
+}
+
 function envBool(env, key, defaultVal = true) {
   const raw = env?.[key];
   if (raw === undefined || raw === null || raw === '') return defaultVal;
@@ -287,6 +316,7 @@ export async function fetchTimelineWithFallback(
   let primaryErr = null;
   let lastErr = null;
   let triedAny = false;
+  let soonestOpenUntil = null;
 
   for (let i = 0; i < pipeline.length; i++) {
     const name = pipeline[i];
@@ -296,7 +326,12 @@ export async function fetchTimelineWithFallback(
     }
     if (db) {
       const circuit = await getProviderCircuitState(db, name);
-      if (circuit.state === 'open') continue;
+      if (circuit.state === 'open') {
+        if (circuit.openUntil && (!soonestOpenUntil || circuit.openUntil < soonestOpenUntil)) {
+          soonestOpenUntil = circuit.openUntil;
+        }
+        continue;
+      }
     }
     triedAny = true;
 
@@ -408,8 +443,13 @@ export async function fetchTimelineWithFallback(
   }
 
   if (!triedAny) {
-    const err = new Error('All timeline providers are currently in open circuit state');
+    const waitStr = formatCircuitWait(soonestOpenUntil);
+    const untilTag = soonestOpenUntil
+      ? ` (reopens in ${waitStr}, at ${soonestOpenUntil.slice(11, 19)}Z — use /providers reset to force retry)`
+      : '';
+    const err = new Error(`All timeline providers are currently in open circuit state${untilTag}`);
     err.errorCode = ErrorCodes.CIRCUIT_OPEN;
+    err.openUntil = soonestOpenUntil;
     throw err;
   }
   throw lastErr || new Error(`All providers failed for @${username}`);

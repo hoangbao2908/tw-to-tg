@@ -28,7 +28,9 @@ import {
   fetchSingleTweetDetailed,
   fetchSingleTweetWithFallback,
   fetchTimelineWithFallback,
+  formatCircuitWait,
   getAllProviderStates,
+  resetProviderCircuits,
   runProviderShadowDiff,
 } from '../src/providers/index.js';
 import { parseRssTweetIds, fetchRssTimeline } from '../src/providers/rss.js';
@@ -4094,4 +4096,105 @@ test('v1.1.1 hotfix regressions: multi-page empty page 1 preserves page 0 tweets
   assert.equal(textOnlyPage.tweets.length, 0);
   const m = (await getAllProviderMetrics(dbEmpty)).fxtwitter;
   assert.equal(m.empty200Count, 0, 'Text-only non-empty page must NOT be counted as empty_200');
+});
+
+test('v1.1.2 provider CB UX: remaining cooldown display, /providers reset (cmd & button), and /check circuit_open handling', async () => {
+  // 1) formatCircuitWait formatting
+  const baseMs = Date.parse('2026-12-25T05:00:00.000Z');
+  assert.equal(formatCircuitWait('2026-12-25T05:00:00.000Z', baseMs), '0s');
+  assert.equal(formatCircuitWait('2026-12-25T05:00:45.000Z', baseMs), '45s');
+  assert.equal(formatCircuitWait('2026-12-25T05:05:00.000Z', baseMs), '5m');
+  assert.equal(formatCircuitWait('2026-12-25T05:05:30.000Z', baseMs), '5m 30s');
+
+  const db = createMemoryD1();
+  const env = {
+    STATE_DB: db,
+    TARGET_ACCOUNTS: 'NASA',
+    TELEGRAM_BOT_TOKEN: '123:TEST',
+    TELEGRAM_CHAT_ID: '-100111',
+    ADMIN_USER_ID: '42',
+    ENABLE_SYNDICATION_FALLBACK: 'true',
+    SEND_DELAY_MS: '0',
+  };
+  await initStorage(env);
+
+  // Open both timeline circuits
+  for (let i = 0; i < 3; i++) {
+    await recordProviderCircuitFailure(db, 'fxtwitter', { threshold: 3, cooldownSeconds: 600 });
+  }
+  for (let i = 0; i < 2; i++) {
+    await recordProviderCircuitFailure(db, 'syndication_tl', { threshold: 2, cooldownSeconds: 1800 });
+  }
+
+  // 2) fetchTimelineWithFallback CIRCUIT_OPEN includes openUntil, remaining wait, and /providers reset hint
+  await assert.rejects(
+    () => fetchTimelineWithFallback('NASA', db, env),
+    (err) =>
+      err.errorCode === ErrorCodes.CIRCUIT_OPEN &&
+      Boolean(err.openUntil) &&
+      /reopens in \d+[ms]/.test(err.message) &&
+      err.message.includes('/providers reset')
+  );
+
+  // 3) /providers displays remaining wait time and inline Reset all CBs button
+  const sentMessages = [];
+  const mockTgFetch = async (url, init) => {
+    const body = JSON.parse(String(init?.body || '{}'));
+    sentMessages.push({ method: String(url).split('/').pop(), body });
+    return new Response(JSON.stringify({ ok: true, result: { message_id: sentMessages.length } }), { status: 200 });
+  };
+  await handleTelegramUpdate(
+    { message: { text: '/providers', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+    env,
+    { fetchImpl: mockTgFetch }
+  );
+  const provMsg = sentMessages[sentMessages.length - 1].body;
+  assert.match(provMsg.text, /left \(until /);
+  assert.equal(provMsg.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data, 'pv:rs:all');
+
+  // 4) /check when all circuits are open reports CB wait message instead of "Check done"
+  await handleTelegramUpdate(
+    { message: { text: '/check', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+    env,
+    { fetchImpl: mockTgFetch, runPollFn: runPoll, pollAccountFn: pollAccount }
+  );
+  const checkEdit = sentMessages.find((m) => m.method === 'editMessageText');
+  assert.ok(checkEdit, 'Expected /check to edit status message');
+  assert.match(checkEdit.body.text, /open circuit state/i);
+  assert.match(checkEdit.body.text, /\/providers reset/);
+
+  // 5) /providers reset fxtwitter resets only fxtwitter; invalid name rejected; /providers reset all resets remaining
+  const invalidRes = await handleTelegramUpdate(
+    { message: { text: '/providers reset unknown_src', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+    env,
+    { fetchImpl: mockTgFetch }
+  );
+  assert.equal(invalidRes.ok, false);
+
+  const singleReset = await handleTelegramUpdate(
+    { message: { text: '/providers reset fxtwitter', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+    env,
+    { fetchImpl: mockTgFetch }
+  );
+  assert.equal(singleReset.ok, true);
+  assert.equal((await getProviderCircuitState(db, 'fxtwitter')).state, 'closed');
+  assert.equal((await getProviderCircuitState(db, 'syndication_tl')).state, 'open');
+
+  // 6) Inline button callback pv:rs:all resets syndication_tl too and removes button
+  const cbRes = await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: 'cb_pv_1',
+        from: { id: 42 },
+        data: 'pv:rs:all',
+        message: { message_id: 99, chat: { id: 42, type: 'private' } },
+      },
+    },
+    env,
+    { fetchImpl: mockTgFetch }
+  );
+  assert.equal(cbRes.updated, true);
+  assert.equal((await getProviderCircuitState(db, 'syndication_tl')).state, 'closed');
+  const cbEdit = sentMessages.filter((m) => m.method === 'editMessageText').pop();
+  assert.equal(cbEdit.body.reply_markup, undefined);
 });

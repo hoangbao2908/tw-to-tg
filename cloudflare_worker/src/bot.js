@@ -2,7 +2,9 @@ import { getFxBaseUrls, getFxMirrorUrls, lookupProfileDetailed } from './fx.js';
 import { createLogger } from './logger.js';
 import {
   fetchSingleTweetWithFallback,
+  formatCircuitWait,
   getAllProviderStates,
+  resetProviderCircuits,
   runProviderShadowDiff,
 } from './providers/index.js';
 import { ErrorCodes, SubrequestBudget } from './retry.js';
@@ -156,7 +158,7 @@ const BOT_STRINGS = {
       '/video <code>[mode best|eco|off|max 20-45]</code> — Streaming video upload settings',
       '/sensitive <code>[@user] [off|on|skip|inherit]</code> — NSFW spoiler/skip mode (default: off)',
       '/filter <code>@user [media|reposts|quotes|allow|block|reset]</code> — Per-account filters',
-      '/providers <code>[shadow @user]</code> — Show provider health/metrics &amp; dry-run shadow diff',
+      '/providers <code>[reset [name|all]|shadow @user]</code> — Show provider health/metrics, reset CBs &amp; shadow diff',
       '/dlq — View Dead-Letter Queue',
       '/retry <code>&lt;tweet_id|all&gt;</code> — Requeue failed tweet(s) from DLQ',
       '/logs <code>[errors|runs] [@user] [limit]</code> — Query recent logs',
@@ -343,7 +345,7 @@ const BOT_STRINGS = {
       '/video <code>[mode best|eco|off|max 20-45]</code> — Cấu hình upload video streaming',
       '/sensitive <code>[@user] [off|on|skip|inherit]</code> — Làm mờ/bỏ qua bài nhạy cảm (mặc định: off)',
       '/filter <code>@user [media|reposts|quotes|allow|block|reset]</code> — Bộ lọc riêng theo tài khoản',
-      '/providers <code>[shadow @user]</code> — Xem sức khỏe/metrics &amp; so sánh shadow (dry-run)',
+      '/providers <code>[reset [name|all]|shadow @user]</code> — Xem sức khỏe/metrics, reset CB &amp; so sánh shadow',
       '/dlq — Xem danh sách bài lỗi trong DLQ',
       '/retry <code>&lt;tweet_id|all&gt;</code> — Thử gửi lại bài từ DLQ',
       '/logs <code>[errors|runs] [@user] [limit]</code> — Truy vấn lịch sử log &amp; lỗi',
@@ -787,6 +789,63 @@ const RISK_BADGE = {
   MODERATE: '🟡 MODERATE',
   HIGH: '🔴 HIGH RISK',
 };
+
+async function renderProvidersView(db, env, lang, { prefix = '' } = {}) {
+  const s = getBotStrings(lang);
+  const isVi = lang === 'vi';
+  const [states, pendingCount] = await Promise.all([
+    getAllProviderStates(db, env),
+    getPendingTweetsCount(db),
+  ]);
+  const lines = [prefix ? `${prefix}\n\n${s.providersHeader}` : s.providersHeader, ''];
+  let hasNonClosed = false;
+
+  for (const [name, st] of Object.entries(states)) {
+    const icon = !st.enabled ? '⚪' : st.state === 'open' ? '🔴' : st.state === 'half-open' ? '🟡' : '🟢';
+    if (st.enabled && (st.state !== 'closed' || st.failures > 0)) {
+      hasNonClosed = true;
+    }
+    let detail;
+    if (!st.enabled) {
+      detail = 'disabled';
+    } else {
+      const waitStr = st.state === 'open' && st.openUntil ? formatCircuitWait(st.openUntil) : '';
+      const untilPart = st.openUntil
+        ? waitStr
+          ? isVi
+            ? ` · còn ~${waitStr} (đến ${st.openUntil.slice(11, 19)}Z)`
+            : ` · ~${waitStr} left (until ${st.openUntil.slice(11, 19)}Z)`
+          : ` until ${st.openUntil.slice(11, 19)}Z`
+        : '';
+      detail = `${st.state}${st.failures ? ` (fail=${st.failures})` : ''}${untilPart}`;
+    }
+    const m = st.metrics;
+    let metricsSuffix = '';
+    if (m && m.totalRequests > 0) {
+      const okPct = Math.round((m.successCount / m.totalRequests) * 100);
+      const extras = [];
+      if (m.badSchemaCount > 0) extras.push(`bad=${m.badSchemaCount}`);
+      if (m.empty200Count > 0) extras.push(`empty=${m.empty200Count}`);
+      metricsSuffix = ` · ${okPct}% OK (${m.avgLatencyMs}ms${extras.length ? ', ' + extras.join(', ') : ''})`;
+    }
+    lines.push(`${icon} <b>${escapeHtml(name)}</b> — ${escapeHtml(detail)}${metricsSuffix}`);
+  }
+
+  lines.push(
+    '',
+    `📥 Pending hydration: <b>${pendingCount}</b>`,
+    `<i>Commands: <code>/providers reset [name|all]</code> · <code>/providers shadow @user</code></i>`
+  );
+
+  const replyMarkup = hasNonClosed
+    ? {
+        inline_keyboard: [
+          [{ text: isVi ? '🔄 Reset tất cả CB' : '🔄 Reset all CBs', callback_data: 'pv:rs:all' }],
+        ],
+      }
+    : null;
+  return { text: lines.join('\n'), replyMarkup, states, pendingCount };
+}
 
 function buildPollKeyboard(currentSec) {
   const presets = [300, 600, 900, 1800, 3600];
@@ -1253,6 +1312,25 @@ export async function handleCallbackQuery(callbackQuery, env, { fetchImpl = fetc
     });
     await answerCallback(env, cbId, s.grabForwarded(formatChatLabel(targetChat)), false, fetchImpl);
     return { handled: true, action: 'gr:f', ok: true, tweetId, targetKey: targetChat.chatId };
+  }
+
+  if (parts[0] === 'pv' && parts[1] === 'rs' && parts.length >= 3) {
+    const target = parts[2];
+    const res = await resetProviderCircuits(db, target);
+    if (!res.ok) {
+      await answerCallback(env, cbId, 'Invalid provider name', true, fetchImpl);
+      return { handled: true, action: 'pv:rs', updated: false };
+    }
+    const view = await renderProvidersView(db, env, lang);
+    const toast =
+      lang === 'vi'
+        ? `✅ Đã reset CB (${res.reset.length} nguồn)`
+        : `✅ Reset circuit breaker (${res.reset.length} provider(s))`;
+    await Promise.all([
+      editMessage(env, chatId, messageId, view.text, view.replyMarkup, fetchImpl),
+      answerCallback(env, cbId, toast, false, fetchImpl),
+    ]);
+    return { handled: true, action: 'pv:rs', updated: true, reset: res.reset };
   }
 
   if (parts[0] === 'pl' && parts[1] === 'g' && parts.length >= 3) {
@@ -1967,33 +2045,32 @@ export async function handleTelegramUpdate(
       return { handled: true, command: 'providers_shadow', ok: true, diff };
     }
 
-    const [states, pendingCount] = await Promise.all([
-      getAllProviderStates(db, env),
-      getPendingTweetsCount(db),
-    ]);
-    const lines = [s.providersHeader, ''];
-    for (const [name, st] of Object.entries(states)) {
-      const icon = !st.enabled ? '⚪' : st.state === 'open' ? '🔴' : st.state === 'half-open' ? '🟡' : '🟢';
-      const detail = !st.enabled
-        ? 'disabled'
-        : `${st.state}${st.failures ? ` (fail=${st.failures})` : ''}${st.openUntil ? ` until ${st.openUntil.slice(11, 19)}Z` : ''}`;
-      const m = st.metrics;
-      let metricsSuffix = '';
-      if (m && m.totalRequests > 0) {
-        const okPct = Math.round((m.successCount / m.totalRequests) * 100);
-        const extras = [];
-        if (m.badSchemaCount > 0) extras.push(`bad=${m.badSchemaCount}`);
-        if (m.empty200Count > 0) extras.push(`empty=${m.empty200Count}`);
-        metricsSuffix = ` · ${okPct}% OK (${m.avgLatencyMs}ms${extras.length ? ', ' + extras.join(', ') : ''})`;
+    if (sub === 'reset') {
+      const target = String(args[1] || 'all').trim().toLowerCase();
+      const res = await resetProviderCircuits(db, target);
+      if (!res.ok) {
+        const validList = res.validNames.map((n) => `<code>${escapeHtml(n)}</code>`).join(', ');
+        await replyText(
+          env,
+          chatId,
+          lang === 'vi'
+            ? `❌ Nguồn không hợp lệ: <code>${escapeHtml(target)}</code>\nHợp lệ: <code>all</code>, ${validList}`
+            : `❌ Unknown provider: <code>${escapeHtml(target)}</code>\nValid: <code>all</code>, ${validList}`,
+          fetchImpl
+        );
+        return { handled: true, command: 'providers_reset', ok: false };
       }
-      lines.push(`${icon} <b>${escapeHtml(name)}</b> — ${escapeHtml(detail)}${metricsSuffix}`);
+      const prefix =
+        lang === 'vi'
+          ? `✅ Đã reset Circuit Breaker cho: <b>${escapeHtml(target === 'all' ? 'tất cả nguồn' : res.reset.join(', '))}</b>`
+          : `✅ Reset Circuit Breaker for: <b>${escapeHtml(target === 'all' ? 'all providers' : res.reset.join(', '))}</b>`;
+      const view = await renderProvidersView(db, env, lang, { prefix });
+      await replyText(env, chatId, view.text, fetchImpl, view.replyMarkup);
+      return { handled: true, command: 'providers_reset', ok: true, reset: res.reset };
     }
-    lines.push(
-      '',
-      `📥 Pending hydration: <b>${pendingCount}</b>`,
-      `<i>Shadow diff: <code>/providers shadow @user</code></i>`
-    );
-    await replyText(env, chatId, lines.join('\n'), fetchImpl);
+
+    const view = await renderProvidersView(db, env, lang);
+    await replyText(env, chatId, view.text, fetchImpl, view.replyMarkup);
     return { handled: true, command: 'providers' };
   }
 
@@ -2297,6 +2374,7 @@ export async function handleTelegramUpdate(
       try {
         let results;
         let skipped = null;
+        let skippedOpenUntil = null;
         if (singleUser && pollAccountFn) {
           const row = await resolveAccountRow(db, singleUser);
           const runId = `bot_check_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -2371,11 +2449,21 @@ export async function handleTelegramUpdate(
             results = outcome;
           } else {
             skipped = outcome?.skipped || null;
+            skippedOpenUntil = outcome?.openUntil || null;
             results = Array.isArray(outcome?.results) ? outcome.results : [];
           }
         }
         if (skipped === 'already_running') {
           await finishCheckReply(s.checkAlreadyRunning);
+          return;
+        }
+        if (skipped === 'circuit_open') {
+          const waitStr = formatCircuitWait(skippedOpenUntil);
+          const msg =
+            lang === 'vi'
+              ? `🔴 Tất cả nguồn timeline đang mở Circuit Breaker${waitStr ? ` (tự mở lại sau ~<b>${escapeHtml(waitStr)}</b>, lúc <code>${escapeHtml(skippedOpenUntil.slice(11, 19))}Z</code>)` : ''}.\nDùng <code>/providers reset</code> nếu muốn thử lại ngay.`
+              : `🔴 All timeline providers are currently in open circuit state${waitStr ? ` (reopens in ~<b>${escapeHtml(waitStr)}</b>, at <code>${escapeHtml(skippedOpenUntil.slice(11, 19))}Z</code>)` : ''}.\nUse <code>/providers reset</code> to force retry now.`;
+          await finishCheckReply(msg);
           return;
         }
         const summary = results

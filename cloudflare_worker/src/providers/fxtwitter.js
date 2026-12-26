@@ -807,6 +807,16 @@ export async function lookupProfileDetailed(
           if (v1Err?.errorCode === ErrorCodes.FX_403_PROTECTED) {
             return { status: 'protected', user: null, errorCode: v1Err.errorCode, message: v1Err.message };
           }
+          if (isFailoverEligible(v1Err)) {
+            lastErr = v1Err;
+            if (idx + 1 < upstreams.length) continue;
+            return {
+              status: 'error',
+              user: null,
+              errorCode: v1Err.errorCode || ErrorCodes.FX_NETWORK,
+              message: v1Err.message || 'Profile verification failed',
+            };
+          }
         }
         return { status: 'not_found', user: null, errorCode: ErrorCodes.FX_404_NOT_FOUND, message: err.message };
       }

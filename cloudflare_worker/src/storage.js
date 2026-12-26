@@ -2874,11 +2874,15 @@ export async function updateBackfillJobStatus(db, usernameOrJobId, status, extra
   const raw = String(usernameOrJobId || '').trim();
   const key = normUser(raw);
   const ts = nowIso();
+  const allowedStatuses =
+    status === 'running'
+      ? "('queued', 'running', 'paused', 'cancelled')"
+      : "('queued', 'running', 'paused')";
   const result = await db
     .prepare(
       `UPDATE backfill_jobs
        SET status = ?, last_error = COALESCE(?, last_error), updated_at = ?
-       WHERE job_id = ? OR (account_key = ? AND status IN ('queued', 'running', 'paused'))`
+       WHERE job_id = ? OR (account_key = ? AND status IN ${allowedStatuses})`
     )
     .bind(status, extra.lastError ?? null, ts, raw, key)
     .run();

@@ -39,7 +39,7 @@ If you are opening a regular bug report or sharing logs:
 ## Security Scope
 
 In scope:
-- Authentication or authorization bypass on Worker HTTP endpoints (`/run`, `/status`, `/logs`, `/export`, `/restore`, `/setup-webhook`, `/webhook`).
+- Authentication or authorization bypass on Worker HTTP endpoints (`/run`, `/status`, `/logs`, `/probe`, `/export`, `/restore`, `/setup-webhook`, `/webhook`).
 - Signed download proxy (`GET /dl` and `HEAD /dl`) vulnerabilities: HMAC-SHA256 signature verification bypass, expiration (`exp`) bypass, open-proxy/SSRF bypass outside `https://video.twimg.com`, path traversal, or `Content-Disposition` filename injection.
 - Unauthorized execution of Telegram Bot admin commands or inline keyboard callbacks.
 - Secret leakage in logs, error messages, or API responses.

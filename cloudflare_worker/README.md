@@ -1,4 +1,4 @@
-# tw-to-tg — Cloudflare Worker (`v1.1.3`)
+# tw-to-tg — Cloudflare Worker (`v1.1.4`)
 
 Standalone **ES modules Cloudflare Worker + Cloudflare D1** package powering `tw-to-tg`: monitors X (Twitter) accounts without API keys, login, or cookies and archives original-quality photos, mixed albums, GIFs, and MP4 videos (up to 45 MB streaming upload + signed `/dl` links) to Telegram channels and Forum Topics with **Adaptive Polling, HTTP 200 schema validation, Pending Hydration Queue, per-provider metrics, and On-Demand Shadow Mode**.
 
@@ -20,7 +20,7 @@ npx wrangler d1 create tw-to-tg-db
 1. Paste the returned `database_id` into `wrangler.toml` (git-ignored) under `[[d1_databases]]` (`binding = "STATE_DB"`).
 2. Initialize the 14-table D1 schema (choose **one** method; do **not** mix both on the same database):
    ```powershell
-   # Method A (Recommended for CLI & upgrades): apply migrations 0001-0005 in order
+   # Method A (Recommended for CLI & upgrades): apply migrations 0001-0006 in order
    npx wrangler d1 migrations apply STATE_DB --remote
 
    # Method B (Fresh install with 1 file, or paste schema.sql into Cloudflare D1 Console)
@@ -56,6 +56,7 @@ All protected endpoints require `X-Trigger-Key: <TRIGGER_KEY>` or `Authorization
 - `GET | HEAD /dl?t=...&u=...&m=...&p=...&fn=...&exp=...&sig=...` — signed HMAC-SHA256 zero-RAM streaming MP4 download proxy (`Range` support, strict `https://video.twimg.com` allowlist, expired-URL refresh)
 - `GET /status` — D1 state, polling budget, video config, provider circuits + metrics, pending hydration/retry/DLQ/backfill counts
 - `GET /logs?type=errors|runs&account=&code=&limit=20` — query structured poll runs or error history
+- `GET /probe?user=<handle>` — diagnose live profile lookup (`lookupProfileDetailed`) directly from the Worker edge
 - `GET /export` *(optional `?full=1`)* — download JSON backup (`version: 2`)
 - `POST /run?backfill=0&dry_run=0` — trigger a manual poll
 - `POST /restore?dry_run=1` — validate (`dry_run=1`) or restore a JSON backup (`<= 10 MB`; acquires poll lock, `409` on conflict)

@@ -8,6 +8,9 @@ preview_urls = false
 # Run every 5 minutes (288 runs/day, well within the Free tier 100k req/day limit)
 crons = ["*/5 * * * *"]
 
+[observability]
+enabled = true
+
 [[d1_databases]]
 binding = "STATE_DB"
 database_name = "tw-to-tg-db"
@@ -62,6 +65,6 @@ RSS_FALLBACK_URL_TEMPLATES = ""
 # Secrets — DO NOT commit here; set via `npx wrangler secret put <NAME>`:
 #   TELEGRAM_BOT_TOKEN
 #   TELEGRAM_CHAT_ID
-#   TRIGGER_KEY     (REQUIRED for /run, /status, /logs, /export, /restore, /setup-webhook and /webhook secret)
+#   TRIGGER_KEY     (REQUIRED for /run, /status, /logs, /probe, /export, /restore, /setup-webhook and /webhook secret)
 #   ADMIN_USER_ID   (REQUIRED, comma-separated Telegram User IDs allowed to manage bot commands)
 #   WEBHOOK_SECRET  (optional; overrides SHA-256 secret derived from TRIGGER_KEY)

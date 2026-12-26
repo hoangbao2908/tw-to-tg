@@ -4635,3 +4635,221 @@ test('v1.1.3 legacy wildcard dedup & force backfill, provider resilience, CB per
     assert.equal(restoredJob.force_resend, 1);
   }
 });
+
+test('v1.1.4 /add false-404 fix, input sanitization, bot/webhook error logging, GET /probe, and /backfill resume cancelled', async () => {
+  const db = createMemoryD1();
+  const env = {
+    STATE_DB: db,
+    TARGET_ACCOUNTS: 'NASA',
+    TELEGRAM_BOT_TOKEN: '123:TEST',
+    TELEGRAM_CHAT_ID: '-100111',
+    ADMIN_USER_ID: '42',
+    TRIGGER_KEY: 'probe-secret',
+  };
+  await initStorage(env);
+
+  // 1) lookupProfileDetailed: /media 404 + v1 timeout/429/500 -> status 'error' (NOT 'not_found')
+  const makeTransientFetch = (v1Mode) => async (url) => {
+    const s = String(url);
+    if (s.includes('/2/profile/SlowUser/media')) {
+      return new Response(JSON.stringify({ code: 404, message: 'User not found' }), { status: 404 });
+    }
+    if (s.endsWith('/SlowUser')) {
+      if (v1Mode === 'timeout') {
+        const err = new Error('The operation was aborted.');
+        err.name = 'AbortError';
+        err.isTimeout = true;
+        throw err;
+      }
+      if (v1Mode === '429') return new Response('Too Many Requests', { status: 429 });
+      if (v1Mode === '500') return new Response('Internal Server Error', { status: 500 });
+    }
+    if (s.includes('/2/profile/GhostUser/media') || s.endsWith('/GhostUser')) {
+      return new Response(JSON.stringify({ code: 404, message: 'User not found' }), { status: 404 });
+    }
+    if (s.includes('/2/profile/Qw1ko_qvq/media')) {
+      return new Response(
+        JSON.stringify({
+          code: 200,
+          results: [
+            {
+              id: '9001',
+              text: 'hi',
+              author: { id: '1606597395894222848', screen_name: 'Qw1ko_qvq' },
+              media: { all: [{ type: 'photo', id: 'p1', url: 'https://pbs.twimg.com/media/p1.jpg' }] },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (s.includes('api.telegram.org/bot')) {
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 99 } }), { status: 200 });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  for (const mode of ['timeout', '429', '500']) {
+    const res = await lookupProfileDetailed('SlowUser', {
+      fetchImpl: makeTransientFetch(mode),
+      maxAttempts: 1,
+      timeoutMs: 1000,
+      baseDelayMs: 0,
+    });
+    assert.equal(res.status, 'error', `Expected error for v1 ${mode}, got ${res.status}`);
+    assert.notEqual(res.errorCode, 'FX_404_NOT_FOUND');
+  }
+
+  // /add SlowUser with v1 timeout adds as unverified instead of rejecting, and logs to error_logs (component='bot')
+  const tgCalls = [];
+  const addFetch = async (url, init = {}) => {
+    const s = String(url);
+    if (s.includes('api.telegram.org/bot')) {
+      tgCalls.push({ method: s.split('/').pop(), body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 101 } }), { status: 200 });
+    }
+    return makeTransientFetch('timeout')(url, init);
+  };
+  await handleTelegramUpdate(
+    { message: { text: '/add SlowUser', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+    env,
+    { fetchImpl: addFetch }
+  );
+  assert.ok((await getEffectiveAccounts(db, env)).includes('SlowUser'));
+  const slowErr = await db
+    .prepare("SELECT component, account_key, error_code FROM error_logs WHERE account_key = 'slowuser' ORDER BY id DESC LIMIT 1")
+    .first();
+  assert.equal(slowErr?.component, 'bot');
+  assert.equal(slowErr?.error_code, 'FX_TIMEOUT');
+
+  // 2) /add rejects confirmed dual-404 (GhostUser) AND writes component='bot' to error_logs
+  await handleTelegramUpdate(
+    { message: { text: '/add GhostUser', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+    env,
+    { fetchImpl: addFetch }
+  );
+  assert.ok(!(await getEffectiveAccounts(db, env)).includes('GhostUser'));
+  const ghostErr = await db
+    .prepare("SELECT component, account_key, error_code FROM error_logs WHERE account_key = 'ghostuser' ORDER BY id DESC LIMIT 1")
+    .first();
+  assert.equal(ghostErr?.component, 'bot');
+  assert.equal(ghostErr?.error_code, 'FX_404_NOT_FOUND');
+
+  // 3) /add sanitizes zero-width chars, bare x.com/, mobile.x.com/, and fxtwitter.com/
+  for (const variant of [
+    '\u200BQw1ko_qvq\uFEFF',
+    'x.com/Qw1ko_qvq',
+    'https://mobile.x.com/Qw1ko_qvq?s=20',
+    'fxtwitter.com/Qw1ko_qvq',
+  ]) {
+    await db.prepare('DELETE FROM accounts WHERE account_key = ?').bind('qw1ko_qvq').run();
+    await handleTelegramUpdate(
+      { message: { text: `/add ${variant}`, from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+      env,
+      { fetchImpl: addFetch }
+    );
+    const added = await db.prepare('SELECT username, x_user_id FROM accounts WHERE account_key = ?').bind('qw1ko_qvq').first();
+    assert.equal(added?.username, 'Qw1ko_qvq', `Failed to sanitize input: ${JSON.stringify(variant)}`);
+    assert.equal(added?.x_user_id, '1606597395894222848');
+  }
+
+  // 4) GET /probe?user=Qw1ko_qvq enforces X-Trigger-Key and returns lookup result
+  const origFetch = globalThis.fetch;
+  const webhookTgCalls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const s = String(url);
+    if (s.includes('api.telegram.org/bot')) {
+      webhookTgCalls.push({ method: s.split('/').pop(), body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 202 } }), { status: 200 });
+    }
+    return makeTransientFetch('timeout')(url, init);
+  };
+  try {
+    const unauth = await worker.fetch(new Request('https://example.workers.dev/probe?user=Qw1ko_qvq'), env, null);
+    assert.equal(unauth.status, 401);
+
+    const badUser = await worker.fetch(
+      new Request('https://example.workers.dev/probe?user=bad-user-name!', {
+        headers: { 'X-Trigger-Key': env.TRIGGER_KEY },
+      }),
+      env,
+      null
+    );
+    assert.equal(badUser.status, 400);
+
+    const probeRes = await worker.fetch(
+      new Request('https://example.workers.dev/probe?user=Qw1ko_qvq', {
+        headers: { 'X-Trigger-Key': env.TRIGGER_KEY },
+      }),
+      env,
+      null
+    );
+    assert.equal(probeRes.status, 200);
+    const probeJson = await probeRes.json();
+    assert.equal(probeJson.ok, true);
+    assert.equal(probeJson.username, 'Qw1ko_qvq');
+    assert.equal(probeJson.lookup.status, 'ok');
+    assert.equal(probeJson.lookup.user.id, '1606597395894222848');
+
+    // 5) POST /webhook persists uncaught handler error into D1 error_logs (component='bot') and replies to admin
+    let failOnce = true;
+    const crashingDb = new Proxy(db, {
+      get(target, prop) {
+        if (prop === 'prepare') {
+          return (sql) => {
+            if (failOnce && String(sql).includes('SELECT account_key, username, status, sent_count')) {
+              failOnce = false;
+              throw new Error('Simulated webhook crash');
+            }
+            return target.prepare(sql);
+          };
+        }
+        const val = target[prop];
+        return typeof val === 'function' ? val.bind(target) : val;
+      },
+    });
+    const secret = await deriveWebhookSecret(env);
+    const whRes = await worker.fetch(
+      new Request('https://example.workers.dev/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Telegram-Bot-Api-Secret-Token': secret,
+        },
+        body: JSON.stringify({
+          message: { text: '/list', from: { id: 42 }, chat: { id: 42, type: 'private' } },
+        }),
+      }),
+      { ...env, STATE_DB: crashingDb },
+      null
+    );
+    assert.equal(whRes.status, 200);
+    const whErr = await db
+      .prepare("SELECT component, error_code, reason FROM error_logs WHERE error_code = 'WEBHOOK_ERROR' ORDER BY id DESC LIMIT 1")
+      .first();
+    assert.equal(whErr?.component, 'bot');
+    assert.match(whErr?.reason || '', /Simulated webhook crash/);
+    assert.ok(webhookTgCalls.some((c) => c.method === 'sendMessage' && /Command error/i.test(c.body.text)));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 6) /backfill resume @user resumes a cancelled backfill job
+  await db
+    .prepare(
+      `INSERT INTO backfill_jobs (job_id, account_key, username, requested_count, delivered_count, status, created_at, updated_at)
+       VALUES ('bf_cancel_test', 'qw1ko_qvq', 'Qw1ko_qvq', 5, 1, 'cancelled', ?, ?)`
+    )
+    .bind(new Date().toISOString(), new Date().toISOString())
+    .run();
+  await handleTelegramUpdate(
+    { message: { text: '/backfill resume @Qw1ko_qvq', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+    env,
+    { fetchImpl: addFetch }
+  );
+  const resumedJob = await db
+    .prepare('SELECT status FROM backfill_jobs WHERE job_id = ?')
+    .bind('bf_cancel_test')
+    .first();
+  assert.equal(resumedJob?.status, 'running');
+});

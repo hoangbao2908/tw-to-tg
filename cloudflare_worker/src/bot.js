@@ -1012,6 +1012,15 @@ async function formatAccountsList(db, env, lang) {
   return lines.join('\n');
 }
 
+function sanitizeUsernameInput(input) {
+  return String(input || '')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g, '')
+    .trim()
+    .replace(/^(?:https?:\/\/)?(?:www\.|mobile\.)?(?:x|twitter|fxtwitter|fixupx|vxtwitter)\.com\//i, '')
+    .replace(/^@+/, '')
+    .split(/[/?#]/)[0];
+}
+
 function parseCommand(text) {
   const trimmed = String(text || '').trim();
   if (!trimmed.startsWith('/')) return null;
@@ -1446,7 +1455,7 @@ export async function handleCallbackQuery(callbackQuery, env, { fetchImpl = fetc
   }
 
   if (parts[0] === 'ac' && parts[1] === 'add' && parts.length >= 3) {
-    const target = String(parts[2] || '').trim().replace(/^@+/, '');
+    const target = sanitizeUsernameInput(parts[2]);
     if (!/^[A-Za-z0-9_]{1,15}$/.test(target)) {
       await answerCallback(env, cbId, s.invalidUser(target), true, fetchImpl);
       return { handled: true, action: 'ac:add', added: false };
@@ -1581,12 +1590,14 @@ export async function handleTelegramUpdate(
     const baseUrls = [...getFxBaseUrls(env), ...getFxMirrorUrls(env)];
     const notes = [];
     const rejectedUsers = [];
+    const logger = createLogger({
+      env,
+      runId: `bot_add_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      db,
+    });
 
     for (const input of rawInputs) {
-      const stripped = input
-        .replace(/^https?:\/\/(?:www\.)?(?:x|twitter)\.com\//i, '')
-        .replace(/^@+/, '')
-        .split(/[/?#]/)[0];
+      const stripped = sanitizeUsernameInput(input);
 
       if (!/^[A-Za-z0-9_]{1,15}$/.test(stripped)) {
         notes.push(s.invalidUser(escapeHtml(input)));
@@ -1596,10 +1607,24 @@ export async function handleTelegramUpdate(
       const lookup = await lookupProfileDetailed(stripped, {
         baseUrls,
         fetchImpl,
-        maxAttempts: 2,
-        timeoutMs: 7000,
-        baseDelayMs: 300,
+        maxAttempts: force ? 1 : 2,
+        timeoutMs: force ? 3000 : 7000,
+        baseDelayMs: force ? 0 : 300,
       });
+
+      if (lookup.status === 'not_found' || lookup.status === 'suspended' || lookup.status === 'error') {
+        try {
+          await logger.recordError({
+            component: 'bot',
+            accountKey: stripped.toLowerCase(),
+            errorCode: lookup.errorCode || lookup.status,
+            reason: redactSecrets(lookup.message || `Profile lookup ${lookup.status} for @${stripped}`, env).slice(0, 500),
+          });
+        } catch {
+          // Never let error logging break /add
+        }
+      }
+
       if ((lookup.status === 'not_found' || lookup.status === 'suspended') && !force) {
         notes.push(s.rejectedMissing(escapeHtml(stripped), escapeHtml(lookup.errorCode || lookup.status)));
         rejectedUsers.push(stripped);

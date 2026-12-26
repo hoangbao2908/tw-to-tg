@@ -1,5 +1,12 @@
-import { handleTelegramUpdate, setupTelegramWebhook } from './bot.js';
-import { isNewerId, tweetIdBigInt, videoCandidates } from './fx.js';
+import { handleTelegramUpdate, isAuthorizedMessage, setupTelegramWebhook } from './bot.js';
+import {
+  getFxBaseUrls,
+  getFxMirrorUrls,
+  isNewerId,
+  lookupProfileDetailed,
+  tweetIdBigInt,
+  videoCandidates,
+} from './fx.js';
 import { createLogger, sendAdminAlert } from './logger.js';
 import {
   areAllTimelineProvidersOpen,
@@ -1997,7 +2004,31 @@ export default {
           processBackfillJobFn: processBackfillJob,
         });
       } catch (err) {
-        console.error('Webhook handling error:', redactSecrets(err.message, env));
+        const safeErr = redactSecrets(err?.message || String(err), env);
+        console.error('Webhook handling error:', safeErr);
+        try {
+          const db = await initStorage(env);
+          const logger = createLogger({ env, runId: makeRunId('webhook'), db });
+          await logger.recordError({
+            component: 'bot',
+            errorCode: err?.errorCode || 'WEBHOOK_ERROR',
+            reason: safeErr.slice(0, 500),
+          });
+        } catch {
+          // Best-effort logging only
+        }
+        const msg = verified.update?.message;
+        if (msg?.chat?.id && isAuthorizedMessage(msg, env)) {
+          try {
+            await callTelegram(env.TELEGRAM_BOT_TOKEN, 'sendMessage', {
+              chat_id: msg.chat.id,
+              text: `❌ Command error: <code>${escapeHtml(safeErr.slice(0, 200))}</code>`,
+              parse_mode: 'HTML',
+            });
+          } catch {
+            // Best-effort admin reply only
+          }
+        }
       }
       return Response.json({ ok: true });
     }
@@ -2076,6 +2107,22 @@ export default {
       const limit = Number(url.searchParams.get('limit') || 20);
       const entries = await queryLogs(db, { type, account, code, limit });
       return Response.json({ ok: true, type, entries });
+    }
+
+    if (url.pathname === '/probe') {
+      const user = String(url.searchParams.get('user') || '').trim().replace(/^@+/, '');
+      if (!/^[A-Za-z0-9_]{1,15}$/.test(user)) {
+        return Response.json({ ok: false, error: 'Invalid username parameter' }, { status: 400 });
+      }
+      const baseUrls = [...getFxBaseUrls(env), ...getFxMirrorUrls(env)];
+      const t0 = Date.now();
+      const lookup = await lookupProfileDetailed(user, {
+        baseUrls,
+        maxAttempts: 2,
+        timeoutMs: 7000,
+        baseDelayMs: 300,
+      });
+      return Response.json({ ok: true, username: user, durationMs: Date.now() - t0, lookup });
     }
 
     if (url.pathname === '/export') {
@@ -2159,6 +2206,7 @@ export default {
         'GET /dl (Signed HMAC MP4 download proxy)',
         'GET /status (Header: X-Trigger-Key)',
         'GET /logs?type=errors|runs&account=&code=&limit=20 (Header: X-Trigger-Key)',
+        'GET /probe?user=<handle> (Header: X-Trigger-Key)',
         'GET /export (Header: X-Trigger-Key)',
         'POST /run?backfill=0&dry_run=0 (Header: X-Trigger-Key)',
         'POST /restore?dry_run=1 (Header: X-Trigger-Key)',

@@ -1,6 +1,6 @@
 # tw-to-tg
 
-[![Version](https://img.shields.io/badge/version-v1.1.3-blue)](https://github.com/hoangbao2908/tw-to-tg/releases)
+[![Version](https://img.shields.io/badge/version-v1.1.4-blue)](https://github.com/hoangbao2908/tw-to-tg/releases)
 [![CI Tests](https://github.com/hoangbao2908/tw-to-tg/actions/workflows/test.yml/badge.svg)](https://github.com/hoangbao2908/tw-to-tg/actions/workflows/test.yml)
 [![Cloudflare Workers + D1](https://img.shields.io/badge/Cloudflare-Workers_%2B_D1-F38020?logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/workers/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -94,7 +94,7 @@ Send commands in a **direct private chat with your bot** (restricted to `ADMIN_U
 
 | Command | Purpose |
 |---|---|
-| `/add @user1 [user2] [--force]` | Validate profile (deduped by username & X User ID) and start monitoring |
+| `/add @user1 [user2] [--force]` | Validate profile (accepts @user or X/mirror URLs; deduped by username & X User ID) and start monitoring |
 | `/list` | Show monitored accounts, status icons, sent counts, `/doc`, and `/language` |
 | `/route` *(alias: `/listchat`)* | Choose which X accounts each chat/topic receives via Inline Keyboard |
 | `/grab <x_status_url>` | Archive a single X post immediately (or paste an X link directly) |
@@ -129,7 +129,7 @@ Send commands in a **direct private chat with your bot** (restricted to `ADMIN_U
 | Command | Aliases | Description |
 |---|---|---|
 | `/list` | `/accounts` | Show monitored accounts (`🟢` active, `⏸` paused, `⚠️` error, `🔒` protected, `🚫` suspended), sent counts, errors, `/doc`, `/language` |
-| `/add @user1 [user2] [--force]` | — | Validate profile via FxTwitter (deduped by both username & X User ID) and add to D1 |
+| `/add @user1 [user2] [--force]` | — | Validate profile via FxTwitter (accepts @user or X/mirror URLs, sanitizes invisible chars, deduped by username & X User ID; logs rejections/errors to `/logs`) and add to D1 |
 | `/remove @user1 [user2]` | `/del`, `/rm` | Stop monitoring account(s) |
 | `/pause @user` | — | Pause polling an account without losing its bookmark or history |
 | `/resume @user` | — | Resume polling a paused account |
@@ -208,6 +208,7 @@ All protected endpoints use **fail-closed authentication**: if `TRIGGER_KEY` is 
 | `GET \| HEAD /dl?t=...&u=...&m=...&p=...&fn=...&exp=...&sig=...` | Signed HMAC-SHA256 | Zero-RAM streaming MP4 download proxy (`Content-Disposition: attachment`, `Range` support, strict `https://video.twimg.com` allowlist, auto-refreshes expired URLs via Pipeline B) |
 | `GET /status` | Header | D1 state, accounts, recipients, polling budget, video config, provider circuit breakers & metrics, pending hydration/retry/DLQ/backfill counts |
 | `GET /logs?type=errors\|runs&account=&code=&limit=20` | Header | Query structured poll runs or error history |
+| `GET /probe?user=<handle>` | Header | Run live `lookupProfileDetailed` check from the Worker edge for diagnostics |
 | `GET /export` *(optional `?full=1`)* | Header | Download D1 state backup JSON (`version: 2`) |
 | `POST /run?backfill=0&dry_run=0` | Header | Trigger a poll manually (`GET /run` returns `405`) |
 | `POST /restore?dry_run=1` | Header | Validate (`dry_run=1`) or restore a `version: 2` JSON backup (`<= 10 MB`; acquires poll lock, `409` on conflict; `GET` returns `405`) |

@@ -4853,3 +4853,305 @@ test('v1.1.4 /add false-404 fix, input sanitization, bot/webhook error logging, 
     .first();
   assert.equal(resumedJob?.status, 'running');
 });
+
+test('v1.1.5 bookmark & baseline regressions: /backfill seeds last_tweet_id, first-poll failure baselines cleanly, pinned tweet max-ID & monotonic guard', async () => {
+  const makeMediaTweetLocal = (id, { pinned = false, user = 'Qw1ko_qvq', uid = '1606597395894222848' } = {}) => ({
+    id: String(id),
+    text: `Post ${id}`,
+    url: `https://x.com/${user}/status/${id}`,
+    created_timestamp: 1735000000 + Number(id),
+    author: { screen_name: user, name: user, id: uid },
+    ...(pinned ? { pinned: true } : {}),
+    media: {
+      all: [
+        {
+          id: `m${id}`,
+          type: 'photo',
+          url: `https://pbs.twimg.com/media/img_${id}.jpg`,
+        },
+      ],
+    },
+  });
+
+  // 1) Exact @Qw1ko_qvq scenario: /add -> /backfill 5 -> cron poll must send 0 extra tweets;
+  //    then genuinely new tweet 112 arrives -> cron sends only 112;
+  //    then another /backfill 5 still delivers older undelivered tweets 106..102 while keeping last_tweet_id = 112.
+  {
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TELEGRAM_BOT_TOKEN: '123:ABC',
+      TELEGRAM_CHAT_ID: '-100111',
+      ADMIN_USER_ID: '42',
+      FXTWITTER_BASE_URL: 'https://fx.test',
+      ENABLE_SYNDICATION_FALLBACK: 'false',
+      ENABLE_VXTWITTER_FALLBACK: 'false',
+      MAX_TWEETS_PER_RUN: '5',
+      SEND_DELAY_MS: '0',
+    };
+    await initStorage(env);
+    await addTargetAccount(db, env, 'Qw1ko_qvq', { xUserId: '1606597395894222848' });
+
+    const timeline = Array.from({ length: 11 }, (_, idx) => makeMediaTweetLocal(111 - idx));
+    const sentIds = [];
+    const mockFetch = async (url, init) => {
+      const s = String(url);
+      if (s.includes('/2/profile/Qw1ko_qvq/media')) {
+        return new Response(JSON.stringify({ code: 200, results: timeline }), { status: 200 });
+      }
+      if (s.includes('api.telegram.org')) {
+        const body = JSON.parse(String(init?.body || '{}'));
+        const m = /status\/(\d+)/.exec(String(body.caption || ''));
+        if (m) sentIds.push(m[1]);
+        return new Response(JSON.stringify({ ok: true, result: { message_id: sentIds.length } }), { status: 200 });
+      }
+      return new Response('unexpected', { status: 500 });
+    };
+
+    const bf1 = await processBackfillJob(
+      {
+        job_id: 'bf_q1',
+        account_key: 'qw1ko_qvq',
+        username: 'Qw1ko_qvq',
+        requested_count: 5,
+        delivered_count: 0,
+        cursor: null,
+        status: 'running',
+      },
+      db,
+      env,
+      { fetchImpl: mockFetch, sendDelayMs: 0, maxPerBatch: 5 }
+    );
+    assert.equal(bf1.status, 'done');
+    assert.equal(bf1.deliveredCount, 5);
+    assert.deepEqual(sentIds, ['111', '110', '109', '108', '107']);
+
+    const accAfterBf1 = await db.prepare("SELECT last_tweet_id FROM accounts WHERE account_key = 'qw1ko_qvq'").first();
+    assert.equal(accAfterBf1.last_tweet_id, '111');
+
+    // Follow-up cron poll with no new tweets must send 0 posts (NOT 5 extra!)
+    const poll1 = await pollAccount('Qw1ko_qvq', db, env, { fetchImpl: mockFetch, sendDelayMs: 0 });
+    assert.equal(poll1.baseline, false);
+    assert.equal(poll1.deliveredTweets, 0);
+    assert.equal(sentIds.length, 5);
+
+    // Genuinely new tweet 112 arrives -> cron delivers ONLY 112 and advances bookmark to 112
+    timeline.unshift(makeMediaTweetLocal(112));
+    const poll2 = await pollAccount('Qw1ko_qvq', db, env, { fetchImpl: mockFetch, sendDelayMs: 0 });
+    assert.equal(poll2.deliveredTweets, 1);
+    assert.deepEqual(sentIds.slice(5), ['112']);
+    const accAfterPoll2 = await db.prepare("SELECT last_tweet_id FROM accounts WHERE account_key = 'qw1ko_qvq'").first();
+    assert.equal(accAfterPoll2.last_tweet_id, '112');
+
+    // Subsequent backfill 5 still delivers older undelivered tweets 106..102 and preserves last_tweet_id = 112
+    const bf2 = await processBackfillJob(
+      {
+        job_id: 'bf_q2',
+        account_key: 'qw1ko_qvq',
+        username: 'Qw1ko_qvq',
+        requested_count: 5,
+        delivered_count: 0,
+        cursor: null,
+        status: 'running',
+      },
+      db,
+      env,
+      { fetchImpl: mockFetch, sendDelayMs: 0, maxPerBatch: 5 }
+    );
+    assert.equal(bf2.status, 'done');
+    assert.equal(bf2.deliveredCount, 5);
+    assert.deepEqual(sentIds.slice(6), ['106', '105', '104', '103', '102']);
+    const accAfterBf2 = await db.prepare("SELECT last_tweet_id FROM accounts WHERE account_key = 'qw1ko_qvq'").first();
+    assert.equal(accAfterBf2.last_tweet_id, '112');
+  }
+
+  // 2) Multi-batch backfill on a brand-new account: batch 1 immediately seeds last_tweet_id,
+  //    intervening cron poll sends 0, batch 2 completes remaining items cleanly.
+  {
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TELEGRAM_BOT_TOKEN: '123:ABC',
+      TELEGRAM_CHAT_ID: '-100111',
+      ADMIN_USER_ID: '42',
+      FXTWITTER_BASE_URL: 'https://fx.test',
+      ENABLE_SYNDICATION_FALLBACK: 'false',
+      ENABLE_VXTWITTER_FALLBACK: 'false',
+      MAX_TWEETS_PER_RUN: '5',
+      SEND_DELAY_MS: '0',
+    };
+    await initStorage(env);
+    await addTargetAccount(db, env, 'MultiBatchUser');
+
+    const timeline = Array.from({ length: 10 }, (_, idx) => makeMediaTweetLocal(210 - idx, { user: 'MultiBatchUser', uid: '202' }));
+    const sentIds = [];
+    const mockFetch = async (url, init) => {
+      const s = String(url);
+      if (s.includes('/2/profile/MultiBatchUser/media')) {
+        return new Response(JSON.stringify({ code: 200, results: timeline }), { status: 200 });
+      }
+      if (s.includes('api.telegram.org')) {
+        const body = JSON.parse(String(init?.body || '{}'));
+        const m = /status\/(\d+)/.exec(String(body.caption || ''));
+        if (m) sentIds.push(m[1]);
+        return new Response(JSON.stringify({ ok: true, result: { message_id: sentIds.length } }), { status: 200 });
+      }
+      return new Response('unexpected', { status: 500 });
+    };
+
+    const batch1 = await processBackfillJob(
+      {
+        job_id: 'bf_mb1',
+        account_key: 'multibatchuser',
+        username: 'MultiBatchUser',
+        requested_count: 7,
+        delivered_count: 0,
+        cursor: null,
+        status: 'running',
+      },
+      db,
+      env,
+      { fetchImpl: mockFetch, sendDelayMs: 0, maxPerBatch: 4 }
+    );
+    assert.equal(batch1.status, 'running');
+    assert.equal(batch1.deliveredCount, 4);
+    const accMid = await db.prepare("SELECT last_tweet_id FROM accounts WHERE account_key = 'multibatchuser'").first();
+    assert.equal(accMid.last_tweet_id, '210');
+
+    const midPoll = await pollAccount('MultiBatchUser', db, env, { fetchImpl: mockFetch, sendDelayMs: 0 });
+    assert.equal(midPoll.deliveredTweets, 0);
+
+    const jobRow = await db.prepare("SELECT * FROM backfill_jobs WHERE job_id = 'bf_mb1'").first();
+    const batch2 = await processBackfillJob(jobRow, db, env, { fetchImpl: mockFetch, sendDelayMs: 0, maxPerBatch: 4 });
+    assert.equal(batch2.status, 'done');
+    assert.equal(batch2.deliveredCount, 7);
+    assert.deepEqual(sentIds, ['210', '209', '208', '207', '206', '205', '204']);
+  }
+
+  // 3) First-poll failure (recordAccountFailure sets last_checked_at while last_tweet_id is NULL)
+  //    must still baseline cleanly on recovery without dumping historical posts.
+  {
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TELEGRAM_BOT_TOKEN: '123:ABC',
+      TELEGRAM_CHAT_ID: '-100111',
+      ADMIN_USER_ID: '42',
+      FXTWITTER_BASE_URL: 'https://fx.test',
+      ENABLE_SYNDICATION_FALLBACK: 'false',
+      ENABLE_VXTWITTER_FALLBACK: 'false',
+      MAX_TWEETS_PER_RUN: '5',
+      SEND_DELAY_MS: '0',
+    };
+    await initStorage(env);
+    await addTargetAccount(db, env, 'FlakyFirst');
+    await recordAccountFailure(db, 'FlakyFirst', { errorCode: 'FX_5XX', errorMessage: 'temporary outage' });
+
+    const preRow = await db.prepare("SELECT last_checked_at, last_tweet_id FROM accounts WHERE account_key = 'flakyfirst'").first();
+    assert.ok(preRow.last_checked_at);
+    assert.equal(preRow.last_tweet_id, null);
+
+    let tgCalls = 0;
+    const timeline = Array.from({ length: 6 }, (_, idx) => makeMediaTweetLocal(306 - idx, { user: 'FlakyFirst', uid: '303' }));
+    const mockFetch = async (url) => {
+      const s = String(url);
+      if (s.includes('/2/profile/FlakyFirst/media')) {
+        return new Response(JSON.stringify({ code: 200, results: timeline }), { status: 200 });
+      }
+      if (s.includes('api.telegram.org')) {
+        tgCalls++;
+        return new Response(JSON.stringify({ ok: true, result: { message_id: tgCalls } }), { status: 200 });
+      }
+      return new Response('unexpected', { status: 500 });
+    };
+
+    const recPoll = await pollAccount('FlakyFirst', db, env, { fetchImpl: mockFetch, sendDelayMs: 0 });
+    assert.equal(recPoll.baseline, true);
+    assert.equal(recPoll.deliveredTweets, 0);
+    assert.equal(tgCalls, 0);
+    const postRow = await db.prepare("SELECT last_tweet_id FROM accounts WHERE account_key = 'flakyfirst'").first();
+    assert.equal(postRow.last_tweet_id, '306');
+  }
+
+  // 4) Pinned older tweet at index 0 must NOT poison last_tweet_id on either pollAccount baseline or processBackfillJob
+  {
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TELEGRAM_BOT_TOKEN: '123:ABC',
+      TELEGRAM_CHAT_ID: '-100111',
+      ADMIN_USER_ID: '42',
+      FXTWITTER_BASE_URL: 'https://fx.test',
+      ENABLE_SYNDICATION_FALLBACK: 'false',
+      ENABLE_VXTWITTER_FALLBACK: 'false',
+      SEND_DELAY_MS: '0',
+    };
+    await initStorage(env);
+    await addTargetAccount(db, env, 'PinnedPoll');
+    await addTargetAccount(db, env, 'PinnedBf');
+
+    const makePinnedTimeline = (user, uid) => [
+      makeMediaTweetLocal(100, { pinned: true, user, uid }),
+      makeMediaTweetLocal(505, { user, uid }),
+      makeMediaTweetLocal(504, { user, uid }),
+      makeMediaTweetLocal(503, { user, uid }),
+    ];
+
+    const sentBf = [];
+    const mockFetch = async (url, init) => {
+      const s = String(url);
+      if (s.includes('/2/profile/PinnedPoll/media')) {
+        return new Response(JSON.stringify({ code: 200, results: makePinnedTimeline('PinnedPoll', '404') }), { status: 200 });
+      }
+      if (s.includes('/2/profile/PinnedBf/media')) {
+        return new Response(JSON.stringify({ code: 200, results: makePinnedTimeline('PinnedBf', '505') }), { status: 200 });
+      }
+      if (s.includes('api.telegram.org')) {
+        const body = JSON.parse(String(init?.body || '{}'));
+        const m = /status\/(\d+)/.exec(String(body.caption || ''));
+        if (m) sentBf.push(m[1]);
+        return new Response(JSON.stringify({ ok: true, result: { message_id: sentBf.length } }), { status: 200 });
+      }
+      return new Response('unexpected', { status: 500 });
+    };
+
+    const pBase = await pollAccount('PinnedPoll', db, env, { fetchImpl: mockFetch, sendDelayMs: 0 });
+    assert.equal(pBase.baseline, true);
+    const pRow = await db.prepare("SELECT last_tweet_id FROM accounts WHERE account_key = 'pinnedpoll'").first();
+    assert.equal(pRow.last_tweet_id, '505');
+
+    const bfPin = await processBackfillJob(
+      {
+        job_id: 'bf_pin',
+        account_key: 'pinnedbf',
+        username: 'PinnedBf',
+        requested_count: 2,
+        delivered_count: 0,
+        cursor: null,
+        status: 'running',
+      },
+      db,
+      env,
+      { fetchImpl: mockFetch, sendDelayMs: 0, maxPerBatch: 2 }
+    );
+    assert.equal(bfPin.deliveredCount, 2);
+    const bfRow = await db.prepare("SELECT last_tweet_id FROM accounts WHERE account_key = 'pinnedbf'").first();
+    assert.equal(bfRow.last_tweet_id, '505');
+
+    const sentBefore = sentBf.length;
+    const followPoll = await pollAccount('PinnedBf', db, env, { fetchImpl: mockFetch, sendDelayMs: 0 });
+    assert.equal(followPoll.deliveredTweets, 0);
+    assert.equal(sentBf.length, sentBefore);
+  }
+
+  // 5) Monotonic recordAccountSuccess guard: older lastTweetId must never roll bookmark backwards
+  {
+    const db = createMemoryD1();
+    const env = { STATE_DB: db, TELEGRAM_CHAT_ID: '-100111' };
+    await initStorage(env);
+    await recordAccountSuccess(db, 'MonoUser', { lastTweetId: '505' });
+    await recordAccountSuccess(db, 'MonoUser', { lastTweetId: '400' });
+    const row = await db.prepare("SELECT last_tweet_id FROM accounts WHERE account_key = 'monouser'").first();
+    assert.equal(row.last_tweet_id, '505');
+  }
+});

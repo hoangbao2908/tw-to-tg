@@ -214,6 +214,27 @@ function newerId(a, b) {
   return isNewerId(a, b) ? a : b;
 }
 
+function pickNewestBookmark(tweets) {
+  const nonReposts = (tweets || []).filter((t) => !t.isRepost);
+  let newestNonRepost = null;
+  let authorMeta = {};
+  for (const t of nonReposts) {
+    if (!newestNonRepost || isNewerId(t.tweetId, newestNonRepost)) {
+      newestNonRepost = t.tweetId;
+      authorMeta = { xUserId: t.authorId || null, canonicalUsername: t.authorUsername || null };
+    }
+  }
+  let baselineBookmark = newestNonRepost;
+  if (!baselineBookmark) {
+    for (const t of tweets || []) {
+      if (!baselineBookmark || isNewerId(t.tweetId, baselineBookmark)) {
+        baselineBookmark = t.tweetId;
+      }
+    }
+  }
+  return { newestNonRepost, baselineBookmark, authorMeta };
+}
+
 function makeRunId(source = 'cron') {
   return `${source}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
@@ -968,6 +989,21 @@ export async function processBackfillJob(
   );
 
   let totalFetched = pageRes.tweets.length;
+  // Seed last_tweet_id on page 1 when an account has no bookmark yet so subsequent cron polls
+  // never mistake undelivered older timeline posts for brand-new tweets.
+  if (!cursor && !dryRun && pageRes.tweets.length > 0) {
+    const existingLastId = accountRow?.lastTweetId || (await getLastTweetId(db, accountKey));
+    if (!existingLastId) {
+      const { baselineBookmark, authorMeta } = pickNewestBookmark(pageRes.tweets);
+      if (baselineBookmark) {
+        await recordAccountSuccess(db, accountKey, {
+          lastTweetId: baselineBookmark,
+          xUserId: authorMeta.xUserId,
+          canonicalUsername: authorMeta.canonicalUsername || username,
+        });
+      }
+    }
+  }
   const p1 = await collectPendingFromPage(pageRes.tweets);
   let skippedAlreadySent = p1.alreadySent;
   let skippedFiltered = p1.filtered;
@@ -1211,6 +1247,7 @@ export async function pollAccount(
 
   const isNew = !(await hasAccount(db, accountKey));
   const lastId = await getLastTweetId(db, accountKey);
+  const needsBaseline = isNew || !lastId;
 
   // Early skip when account has 0 active recipients (#5): avoid wasting subrequests, NEVER advance last_tweet_id,
   // and STILL advance next_scheduled_poll_at so Zero-Write Idle Fast Path stays effective!
@@ -1246,8 +1283,8 @@ export async function pollAccount(
       includeReposts,
       includeQuoteMedia: includeQuotes,
       maxPages: backfill > 0 ? Math.max(maxPages, 2) : maxPages,
-      stopBeforeId: backfill > 0 || isNew ? null : lastId,
-      autoExpandPages: backfill === 0 && !isNew,
+      stopBeforeId: backfill > 0 || needsBaseline ? null : lastId,
+      autoExpandPages: backfill === 0 && !needsBaseline,
       allowedTypes,
       fetchImpl: wrappedFetch,
       dryRun,
@@ -1259,7 +1296,7 @@ export async function pollAccount(
   const tweets = pageRes.tweets;
   const providerUsed = pageRes.provider || 'fxtwitter';
   const pendingIdsToEnqueue =
-    !dryRun && !isNew && backfill === 0 && Array.isArray(pageRes.pendingIds) ? pageRes.pendingIds : [];
+    !dryRun && !needsBaseline && backfill === 0 && Array.isArray(pageRes.pendingIds) ? pageRes.pendingIds : [];
 
   // Persist-Before-Bookmark (fail-closed): enqueue pending RSS IDs BEFORE advancing last_tweet_id.
   // If enqueuePendingTweets fails, throw so the bookmark is NOT advanced and IDs are never lost.
@@ -1304,14 +1341,9 @@ export async function pollAccount(
     };
   }
 
-  const nonReposts = tweets.filter((t) => !t.isRepost);
-  const newestNonRepost = nonReposts.length ? nonReposts[0].tweetId : null;
-  const baselineBookmark = newestNonRepost || tweets[0].tweetId;
-  const authorMeta = nonReposts[0]
-    ? { xUserId: nonReposts[0].authorId || null, canonicalUsername: nonReposts[0].authorUsername || null }
-    : {};
+  const { newestNonRepost, baselineBookmark, authorMeta } = pickNewestBookmark(tweets);
 
-  if (isNew && backfill === 0) {
+  if (needsBaseline && backfill === 0) {
     const mediaKeys = tweets.flatMap((t) => t.media.map((m) => [t.tweetId, m.mediaId]));
     if (!dryRun) {
       await markBaseline(db, accountKey, baselineBookmark, mediaKeys);
@@ -1336,7 +1368,7 @@ export async function pollAccount(
   }
 
   if (backfill > 0) {
-    if (isNew && !dryRun) {
+    if (needsBaseline && !dryRun) {
       await recordAccountSuccess(db, accountKey, {
         lastTweetId: baselineBookmark,
         xUserId: authorMeta.xUserId,

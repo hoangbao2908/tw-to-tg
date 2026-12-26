@@ -1,3 +1,4 @@
+import { isNewerId } from './providers/contract.js';
 import {
   DEFAULT_POLL_INTERVAL_SEC,
   clampPollIntervalSec,
@@ -1064,6 +1065,15 @@ export async function recordAccountSuccess(
         ? null
         : clampPollIntervalSec(adaptiveIntervalSec, DEFAULT_POLL_INTERVAL_SEC);
 
+  const existingLastId = existing?.last_tweet_id ? String(existing.last_tweet_id) : null;
+  const incomingLastId = lastTweetId !== null && lastTweetId !== undefined ? String(lastTweetId) : null;
+  const finalLastId =
+    incomingLastId && existingLastId
+      ? isNewerId(incomingLastId, existingLastId)
+        ? incomingLastId
+        : existingLastId
+      : incomingLastId || existingLastId;
+
   await db
     .prepare(
       `INSERT INTO accounts (
@@ -1106,7 +1116,7 @@ export async function recordAccountSuccess(
       finalUsername,
       xUserId ? String(xUserId) : null,
       JSON.stringify(aliases),
-      lastTweetId !== null && lastTweetId !== undefined ? String(lastTweetId) : null,
+      finalLastId,
       ts,
       ts,
       nextSchedVal,

@@ -1,6 +1,16 @@
 {
   "name": "tw-to-tg-worker",
   "version": "1.1.5",
+  "description": "Zero-auth, 24/7 X (Twitter) to Telegram media archiver running on Cloudflare Workers + D1",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hoangbao2908/tw-to-tg.git",
+    "directory": "cloudflare_worker"
+  },
   "private": true,
   "type": "module",
   "scripts": {

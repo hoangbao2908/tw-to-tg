@@ -253,7 +253,11 @@ tw-to-tg/
 │   │   ├── 0001_init.sql             # Cloudflare D1 SQLite schema (11 tables)
 │   │   ├── 0002_topics_and_filters.sql # Forum Topics, /sensitive, and per-account filters
 │   │   ├── 0003_polling_scheduler.sql  # Global/Fixed polling scheduler columns & index
-│   │   └── 0004_adaptive_polling.sql   # Adaptive polling columns & account_daily_stats table
+│   │   ├── 0004_adaptive_polling.sql   # Adaptive polling columns & account_daily_stats table
+│   │   ├── 0005_pending_hydration_and_providers.sql # Pending hydration queue & provider_metrics table
+│   │   └── 0006_backfill_ux_and_notify.sql # Backfill force/notify/skipped/reason columns
+│   ├── scripts/
+│   │   └── smoke-providers.mjs       # Optional manual live smoke test for zero-auth providers
 │   ├── src/
 │   │   ├── providers/
 │   │   │   ├── contract.js           # NormalizedTweet schema, photo URL & video candidate helpers
@@ -272,7 +276,7 @@ tw-to-tg/
 │   │   ├── logger.js                 # Structured JSON logger & Admin Alert Digest
 │   │   └── security.js               # Fail-closed auth, timingSafeEqual, /dl HMAC & secret redaction
 │   ├── tests/worker.test.mjs         # Unit & failure-injection tests (node:sqlite)
-│   ├── schema.sql                    # Consolidated D1 schema for fresh installs (v1.0.0)
+│   ├── schema.sql                    # Consolidated D1 schema for fresh installs (14 tables, v1.1.5)
 │   ├── wrangler.toml.example         # Copy to wrangler.toml & set your D1 database_id
 │   ├── package.json
 │   └── README.md

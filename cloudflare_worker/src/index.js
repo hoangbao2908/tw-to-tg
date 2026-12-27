@@ -36,11 +36,13 @@ import {
   claimPendingTweet,
   clearBackfillRetryMeta,
   createOrUpdateBackfillJob,
+  createTrackedD1,
   deletePendingTweet,
   deleteRetryItem,
   disableRecipientChat,
   enqueuePendingTweets,
   exportBackup,
+  exportBackupTablePage,
   getAccountTweets7d,
   getActiveBackfillJobs,
   getCircuitState,
@@ -74,6 +76,7 @@ import {
   listRecipientChats,
   markBaseline,
   markMedia,
+  markMediaBatch,
   normUser,
   queryLogs,
   recordAccountDailyStat,
@@ -81,6 +84,7 @@ import {
   recordAccountSuccess,
   recordBackfillJobError,
   recordBackfillRetryBackoff,
+  recordDailyD1Writes,
   recordPendingTweetFailure,
   recordPollRun,
   releasePendingTweetClaim,
@@ -289,11 +293,14 @@ async function handleDeliveryOutcome(
   let deliveredMediaCount = 0;
 
   if (!dryRun) {
+    const batchEntries = [];
     for (const [chatId, mediaMap] of Object.entries(res.deliveredByChat || {})) {
       for (const [mid, st] of Object.entries(mediaMap)) {
-        await markMedia(db, username, tweet.tweetId, mid, st, chatId);
-        deliveredMediaCount++;
+        batchEntries.push({ username, tweetId: tweet.tweetId, mediaId: mid, status: st, chatId });
       }
+    }
+    if (batchEntries.length) {
+      deliveredMediaCount = await markMediaBatch(db, batchEntries);
     }
 
     for (const dc of res.disabledChats || []) {
@@ -390,10 +397,10 @@ export async function processRetryQueue(
   if (!due.length) return { processed: 0, succeeded: 0, failed: 0, rateLimited: false, authError: false, deferred: false };
 
   const startUsed = budget ? budget.used : 0;
-  const sendAsDocument = await getEffectiveSendAsDocument(db, env);
-  const language = await getEffectiveLanguage(db, env);
-  const effVideoConfig = videoConfig || (await getEffectiveVideoConfig(db, env));
-  const effPublicUrl = workerPublicUrl || (await getEffectiveWorkerPublicUrl(db, env));
+  const sendAsDocument = runContext?.sendAsDocument ?? (await getEffectiveSendAsDocument(db, env));
+  const language = runContext?.language ?? (await getEffectiveLanguage(db, env));
+  const effVideoConfig = videoConfig || runContext?.videoConfig || (await getEffectiveVideoConfig(db, env));
+  const effPublicUrl = workerPublicUrl || runContext?.workerPublicUrl || (await getEffectiveWorkerPublicUrl(db, env));
   const effRunContext = runContext || {
     largeVideoUploads: 0,
     maxLargeVideoUploads: effVideoConfig.maxLargeUploadsPerRun,
@@ -535,10 +542,10 @@ export async function processPendingHydrations(
   const owner = claimOwner || `pending_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const startUsed = budget ? budget.used : 0;
   const maxRetries = Math.max(1, Number(env?.MAX_PENDING_RETRIES) || 5);
-  const sendAsDocument = await getEffectiveSendAsDocument(db, env);
-  const language = await getEffectiveLanguage(db, env);
-  const effVideoConfig = videoConfig || (await getEffectiveVideoConfig(db, env));
-  const effPublicUrl = workerPublicUrl || (await getEffectiveWorkerPublicUrl(db, env));
+  const sendAsDocument = runContext?.sendAsDocument ?? (await getEffectiveSendAsDocument(db, env));
+  const language = runContext?.language ?? (await getEffectiveLanguage(db, env));
+  const effVideoConfig = videoConfig || runContext?.videoConfig || (await getEffectiveVideoConfig(db, env));
+  const effPublicUrl = workerPublicUrl || runContext?.workerPublicUrl || (await getEffectiveWorkerPublicUrl(db, env));
   const effRunContext = runContext || {
     largeVideoUploads: 0,
     maxLargeVideoUploads: effVideoConfig.maxLargeUploadsPerRun,
@@ -779,16 +786,23 @@ export async function processBackfillJob(
       ? accountRow.includeQuotes
       : parseBoolEnv(env.INCLUDE_QUOTE_MEDIA, false);
   const includeAltText = parseBoolEnv(env.INCLUDE_ALT_TEXT, false);
-  const sendAsDocument = await getEffectiveSendAsDocument(db, env);
-  const language = await getEffectiveLanguage(db, env);
-  const sensitiveMode = await getEffectiveSensitiveMode(db, env, accountRow);
-  const effVideoConfig = videoConfig || (await getEffectiveVideoConfig(db, env));
-  const effPublicUrl = workerPublicUrl || (await getEffectiveWorkerPublicUrl(db, env));
+  const sendAsDocument = runContext?.sendAsDocument ?? (await getEffectiveSendAsDocument(db, env));
+  const language = runContext?.language ?? (await getEffectiveLanguage(db, env));
+  const sensitiveMode =
+    accountRow && (accountRow.sensitiveMode || accountRow.sensitive_mode)
+      ? await getEffectiveSensitiveMode(db, env, accountRow)
+      : runContext?.sensitiveMode ?? (await getEffectiveSensitiveMode(db, env, accountRow));
+  const effVideoConfig = videoConfig || runContext?.videoConfig || (await getEffectiveVideoConfig(db, env));
+  const effPublicUrl = workerPublicUrl || runContext?.workerPublicUrl || (await getEffectiveWorkerPublicUrl(db, env));
   const effRunContext = runContext || {
     largeVideoUploads: 0,
     maxLargeVideoUploads: effVideoConfig.maxLargeUploadsPerRun,
   };
-  const recipients = await getRecipientsForAccount(db, env, accountKey);
+  const recipients = Array.isArray(runContext?.activeRecipients)
+    ? runContext.activeRecipients
+        .filter((c) => c.allowedAccounts === null || (accountKey && c.allowedAccounts.includes(accountKey)))
+        .map((c) => c.chatId)
+    : await getRecipientsForAccount(db, env, accountKey);
   const recipientDetails = await listRecipientChats(db, env, { includeDisabled: false }).catch(() => []);
   const recipientLabelMap = new Map(
     recipientDetails.map((c) => [String(c.chatId), c.topicTitle ? `${c.title || c.chatId} › ${c.topicTitle}` : c.title || String(c.chatId)])
@@ -1270,16 +1284,23 @@ export async function pollAccount(
       ? accountRow.includeQuotes
       : parseBoolEnv(env.INCLUDE_QUOTE_MEDIA, false);
   const includeAltText = parseBoolEnv(env.INCLUDE_ALT_TEXT, false);
-  const sendAsDocument = await getEffectiveSendAsDocument(db, env);
-  const language = await getEffectiveLanguage(db, env);
-  const sensitiveMode = await getEffectiveSensitiveMode(db, env, accountRow);
-  const effVideoConfig = videoConfig || (await getEffectiveVideoConfig(db, env));
-  const effPublicUrl = workerPublicUrl || (await getEffectiveWorkerPublicUrl(db, env));
+  const sendAsDocument = runContext?.sendAsDocument ?? (await getEffectiveSendAsDocument(db, env));
+  const language = runContext?.language ?? (await getEffectiveLanguage(db, env));
+  const sensitiveMode =
+    accountRow && (accountRow.sensitiveMode || accountRow.sensitive_mode)
+      ? await getEffectiveSensitiveMode(db, env, accountRow)
+      : runContext?.sensitiveMode ?? (await getEffectiveSensitiveMode(db, env, accountRow));
+  const effVideoConfig = videoConfig || runContext?.videoConfig || (await getEffectiveVideoConfig(db, env));
+  const effPublicUrl = workerPublicUrl || runContext?.workerPublicUrl || (await getEffectiveWorkerPublicUrl(db, env));
   const effRunContext = runContext || {
     largeVideoUploads: 0,
     maxLargeVideoUploads: effVideoConfig.maxLargeUploadsPerRun,
   };
-  const recipients = await getRecipientsForAccount(db, env, accountKey);
+  const recipients = Array.isArray(runContext?.activeRecipients)
+    ? runContext.activeRecipients
+        .filter((c) => c.allowedAccounts === null || (accountKey && c.allowedAccounts.includes(accountKey)))
+        .map((c) => c.chatId)
+    : await getRecipientsForAccount(db, env, accountKey);
   const noRecipients = recipients.length === 0;
   const maxPages = Math.max(1, Number(env.MAX_PAGES_PER_POLL) || 1);
   const maxTweets = Math.max(1, Number(env.MAX_TWEETS_PER_RUN) || 5);
@@ -1425,11 +1446,13 @@ export async function pollAccount(
       if (!Object.keys(pendingByChat).length) continue;
       if (sensitiveMode === 'skip' && t.isSensitive) {
         if (!dryRun) {
+          const skipEntries = [];
           for (const cid of Object.keys(pendingByChat)) {
             for (const m of pendingByChat[cid]) {
-              await markMedia(db, accountKey, t.tweetId, m.mediaId, 'skipped_nsfw', cid);
+              skipEntries.push({ username: accountKey, tweetId: t.tweetId, mediaId: m.mediaId, status: 'skipped_nsfw', chatId: cid });
             }
           }
+          if (skipEntries.length) await markMediaBatch(db, skipEntries);
         }
         continue;
       }
@@ -1507,11 +1530,13 @@ export async function pollAccount(
     if (t.isRepost || isNewerId(t.tweetId, lastId)) {
       if (sensitiveMode === 'skip' && t.isSensitive) {
         if (!dryRun) {
+          const skipEntries = [];
           for (const cid of Object.keys(pendingByChat)) {
             for (const m of pendingByChat[cid]) {
-              await markMedia(db, accountKey, t.tweetId, m.mediaId, 'skipped_nsfw', cid);
+              skipEntries.push({ username: accountKey, tweetId: t.tweetId, mediaId: m.mediaId, status: 'skipped_nsfw', chatId: cid });
             }
           }
+          if (skipEntries.length) await markMediaBatch(db, skipEntries);
         }
         continue;
       }
@@ -1662,9 +1687,9 @@ export async function runPoll(
     throw new Error('Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID');
   }
 
-  let db;
+  let rawDb;
   try {
-    db = await initStorage(env);
+    rawDb = await initStorage(env);
   } catch (err) {
     await sendAdminAlert(null, env, {
       alertKey: 'critical:DB_WRITE_FAIL',
@@ -1674,6 +1699,9 @@ export async function runPoll(
     });
     throw err;
   }
+
+  const d1Stats = { rowsWritten: 0, rowsRead: 0 };
+  const db = createTrackedD1(rawDb, d1Stats);
 
   const effIgnoreSchedule = ignoreSchedule !== undefined ? Boolean(ignoreSchedule) : source !== 'cron';
   const effInteractive = interactive !== undefined ? Boolean(interactive) : source === 'bot';
@@ -1694,12 +1722,27 @@ export async function runPoll(
   const budget = new SubrequestBudget(Number(env.MAX_SUBREQUESTS_PER_RUN) || 40);
   const lastSendRef = { at: 0 };
 
-  const videoConfig = await getEffectiveVideoConfig(db, env);
-  const workerPublicUrl = await getEffectiveWorkerPublicUrl(db, env);
-  const globalIntervalSec = await getGlobalPollIntervalSec(db, env);
+  const [videoConfig, workerPublicUrl, globalIntervalSec, sendAsDocument, language, sensitiveMode, activeRecipients] =
+    await Promise.all([
+      getEffectiveVideoConfig(db, env),
+      getEffectiveWorkerPublicUrl(db, env),
+      getGlobalPollIntervalSec(db, env),
+      getEffectiveSendAsDocument(db, env),
+      getEffectiveLanguage(db, env),
+      getEffectiveSensitiveMode(db, env, null),
+      listRecipientChats(db, env, { includeDisabled: false }),
+    ]);
   const runContext = {
     largeVideoUploads: 0,
     maxLargeVideoUploads: videoConfig.maxLargeUploadsPerRun,
+    sendAsDocument,
+    language,
+    sensitiveMode,
+    videoConfig,
+    workerPublicUrl,
+    globalIntervalSec,
+    activeRecipients,
+    d1Stats,
   };
   const lockTtl = videoConfig.mode === 'off' ? 90 : Math.max(90, 60 + videoConfig.maxLargeUploadsPerRun * 70);
 
@@ -2041,20 +2084,64 @@ export async function runPoll(
     summary.finishedAt = new Date().toISOString();
     summary.durationMs = Date.now() - startMs;
     summary.subrequestsUsed = budget.used;
+    summary.d1RowsWritten = d1Stats.rowsWritten;
+    summary.d1RowsRead = d1Stats.rowsRead;
     if (!dryRun) {
       try {
         await recordPollRun(db, summary);
+        if (d1Stats.rowsWritten > 0) {
+          await recordDailyD1Writes(rawDb, d1Stats.rowsWritten);
+        }
       } catch (err) {
         logger.log('ERROR', 'storage', `Failed saving poll_run: ${err.message}`, {
           errorCode: ErrorCodes.DB_WRITE_FAIL,
         });
       }
     }
+    logger.log('INFO', 'poll', 'Poll summary', {
+      durationMs: summary.durationMs,
+      subrequestsUsed: summary.subrequestsUsed,
+      d1RowsWritten: summary.d1RowsWritten,
+      d1RowsRead: summary.d1RowsRead,
+      delivered: summary.delivered,
+      failed: summary.failed,
+    });
     await releasePollLock(db, 'poll', runId);
   }
 }
 
-export async function handleDownloadRequest(request, env, { fetchImpl = fetch } = {}) {
+async function fetchTwimgVideoManualRedirect(targetUrl, method, headers, fetchImpl) {
+  let currentUrl = targetUrl;
+  for (let hop = 0; hop <= 1; hop++) {
+    const res = await fetchWithTimeout(
+      currentUrl,
+      { method, headers, redirect: 'manual' },
+      { timeoutMs: 30000, fetchImpl }
+    );
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location') || '';
+      await res.body?.cancel?.().catch(() => {});
+      if (hop >= 1 || !loc) {
+        return { errorStatus: 502 };
+      }
+      let nextUrl;
+      try {
+        nextUrl = new URL(loc, currentUrl).toString();
+      } catch {
+        return { errorStatus: 502 };
+      }
+      if (!extractTwimgVideoPath(nextUrl)) {
+        return { errorStatus: 502 };
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+    return { response: res };
+  }
+  return { errorStatus: 502 };
+}
+
+export async function handleDownloadRequest(request, env, { fetchImpl = fetch, cacheImpl = undefined } = {}) {
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     return Response.json({ ok: false, error: 'Method Not Allowed' }, { status: 405 });
   }
@@ -2069,37 +2156,89 @@ export async function handleDownloadRequest(request, env, { fetchImpl = fetch } 
 
   let upstream;
   try {
-    upstream = await fetchWithTimeout(
-      verified.targetUrl,
-      { method: request.method, headers: reqHeaders },
-      { timeoutMs: 30000, fetchImpl }
-    );
+    const out = await fetchTwimgVideoManualRedirect(verified.targetUrl, request.method, reqHeaders, fetchImpl);
+    if (!out.response) {
+      return Response.json({ ok: false, error: 'Upstream video redirect blocked' }, { status: out.errorStatus || 502 });
+    }
+    upstream = out.response;
   } catch {
     return Response.json({ ok: false, error: 'Upstream video fetch failed' }, { status: 502 });
   }
 
-  // Auto-refresh expired video.twimg.com URL via Pipeline B (zero-auth)
+  // Auto-refresh expired video.twimg.com URL via Pipeline B (zero-auth, dryRun, edge cached)
   if ((upstream.status === 403 || upstream.status === 404 || upstream.status === 410) && verified.tweetId && verified.username) {
     await upstream.body?.cancel?.().catch(() => {});
-    try {
-      const db = env?.STATE_DB ? await initStorage(env) : null;
-      const freshTweet = await fetchSingleTweetWithFallback(verified.username, verified.tweetId, db, env, {
-        allowedTypes: new Set(['video', 'gif']),
-        fetchImpl,
-      });
-      const matched =
-        freshTweet?.media?.find((m) => verified.mediaId && m.mediaId === verified.mediaId) ||
-        freshTweet?.media?.find((m) => m.type === 'video' || m.type === 'gif');
-      const bestUrl = matched ? videoCandidates(matched)[0]?.url || matched.url : null;
-      if (bestUrl && extractTwimgVideoPath(bestUrl)) {
-        upstream = await fetchWithTimeout(
-          bestUrl,
-          { method: request.method, headers: reqHeaders },
-          { timeoutMs: 30000, fetchImpl }
-        );
+    const cache = cacheImpl !== undefined ? cacheImpl : globalThis.caches?.default || null;
+    const cacheKey = new Request(
+      `https://dl-cache.internal/refresh/${encodeURIComponent(verified.tweetId)}/${encodeURIComponent(verified.mediaId || 'default')}`
+    );
+    let cachedEntry = null;
+    if (cache?.match) {
+      try {
+        const hit = await cache.match(cacheKey);
+        if (hit) cachedEntry = await hit.json();
+      } catch {
+        cachedEntry = null;
       }
-    } catch {
-      // fall through to 502 below
+    }
+
+    if (cachedEntry?.notFound) {
+      return Response.json({ ok: false, error: 'Video no longer available upstream' }, { status: 410 });
+    }
+
+    let bestUrl = cachedEntry?.url && extractTwimgVideoPath(cachedEntry.url) ? cachedEntry.url : null;
+    if (!bestUrl) {
+      try {
+        const db = env?.STATE_DB ? await initStorage(env) : null;
+        const freshTweet = await fetchSingleTweetWithFallback(verified.username, verified.tweetId, db, env, {
+          allowedTypes: new Set(['video', 'gif']),
+          fetchImpl,
+          dryRun: true,
+        });
+        const matched =
+          freshTweet?.media?.find((m) => verified.mediaId && m.mediaId === verified.mediaId) ||
+          freshTweet?.media?.find((m) => m.type === 'video' || m.type === 'gif');
+        const candidateUrl = matched ? videoCandidates(matched)[0]?.url || matched.url : null;
+        if (candidateUrl && extractTwimgVideoPath(candidateUrl)) {
+          bestUrl = candidateUrl;
+          if (cache?.put) {
+            await cache
+              .put(
+                cacheKey,
+                new Response(JSON.stringify({ url: bestUrl }), {
+                  headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=600' },
+                })
+              )
+              .catch(() => {});
+          }
+        } else {
+          if (cache?.put) {
+            await cache
+              .put(
+                cacheKey,
+                new Response(JSON.stringify({ notFound: true }), {
+                  headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=300' },
+                })
+              )
+              .catch(() => {});
+          }
+          return Response.json({ ok: false, error: 'Video no longer available upstream' }, { status: 410 });
+        }
+      } catch {
+        // fall through to 502 below
+      }
+    }
+
+    if (bestUrl) {
+      try {
+        const out2 = await fetchTwimgVideoManualRedirect(bestUrl, request.method, reqHeaders, fetchImpl);
+        if (!out2.response) {
+          return Response.json({ ok: false, error: 'Upstream video redirect blocked' }, { status: out2.errorStatus || 502 });
+        }
+        upstream = out2.response;
+      } catch {
+        return Response.json({ ok: false, error: 'Upstream video fetch failed' }, { status: 502 });
+      }
     }
   }
 
@@ -2288,9 +2427,25 @@ export default {
 
     if (url.pathname === '/export') {
       const db = await initStorage(env);
+      const table = url.searchParams.get('table');
+      if (table) {
+        try {
+          const page = await exportBackupTablePage(db, {
+            table,
+            limit: url.searchParams.get('limit'),
+            cursor: url.searchParams.get('cursor'),
+          });
+          return new Response(JSON.stringify(page), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json; charset=utf-8' },
+          });
+        } catch (err) {
+          return Response.json({ ok: false, error: err.message }, { status: 400 });
+        }
+      }
       const full = url.searchParams.get('full') === '1';
       const backup = await exportBackup(db, env, { full });
-      return new Response(JSON.stringify(backup, null, 2), {
+      return new Response(JSON.stringify(backup), {
         status: 200,
         headers: {
           'Content-Type': 'application/json; charset=utf-8',

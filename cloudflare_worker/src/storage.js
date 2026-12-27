@@ -13,6 +13,62 @@ const ERROR_BACKOFF_MINUTES = [15, 60, 360, 1440]; // 15m -> 1h -> 6h -> 24h
 const RETRY_BACKOFF_MINUTES = [5, 15, 30, 60, 120];
 
 const initializedDbs = new WeakSet();
+const D1_RAW = Symbol('d1_raw');
+
+export const EXPECTED_SCHEMA_VERSION = '6';
+
+/**
+ * Lightweight D1 wrapper that accumulates real meta.rows_written / meta.rows_read
+ * returned by Cloudflare D1 without altering storage function signatures.
+ */
+export function createTrackedD1(db, counter = { rowsWritten: 0, rowsRead: 0 }) {
+  if (!db) return db;
+  const raw = db[D1_RAW] || db;
+  const recordMeta = (res) => {
+    const meta = res?.meta;
+    if (!meta) return;
+    const rw = Number(meta.rows_written);
+    if (Number.isFinite(rw) && rw > 0) counter.rowsWritten += rw;
+    const rr = Number(meta.rows_read);
+    if (Number.isFinite(rr) && rr > 0) counter.rowsRead += rr;
+  };
+  const wrapStmt = (stmt) =>
+    new Proxy(stmt, {
+      get(target, prop) {
+        const val = target[prop];
+        if (prop === 'bind') {
+          return (...args) => wrapStmt(val.apply(target, args));
+        }
+        if (prop === 'run' || prop === 'first' || prop === 'all' || prop === 'raw') {
+          return async (...args) => {
+            const res = await val.apply(target, args);
+            recordMeta(res);
+            return res;
+          };
+        }
+        return typeof val === 'function' ? val.bind(target) : val;
+      },
+    });
+  return new Proxy(raw, {
+    get(target, prop) {
+      if (prop === D1_RAW) return raw;
+      const val = target[prop];
+      if (prop === 'prepare') {
+        return (...args) => wrapStmt(val.apply(target, args));
+      }
+      if (prop === 'batch') {
+        return async (stmts) => {
+          const results = await val.apply(target, [stmts]);
+          if (Array.isArray(results)) {
+            for (const r of results) recordMeta(r);
+          }
+          return results;
+        };
+      }
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  });
+}
 
 export const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS settings (
@@ -469,10 +525,58 @@ async function ensureAdditiveColumns(db) {
 
 export async function ensureSchema(db) {
   if (!db) throw new Error('Missing D1 binding STATE_DB');
-  if (initializedDbs.has(db)) return;
+  const rawDb = db[D1_RAW] || db;
+  if (initializedDbs.has(rawDb)) return;
+  try {
+    const row = await db.prepare("SELECT value FROM settings WHERE key = 'schema_version'").first();
+    if (row?.value === EXPECTED_SCHEMA_VERSION) {
+      initializedDbs.add(rawDb);
+      return;
+    }
+  } catch {
+    // Table may not exist yet on fresh DB — fall through to full DDL bootstrap.
+  }
   await db.batch(SCHEMA_STATEMENTS.map((stmt) => db.prepare(stmt)));
   await ensureAdditiveColumns(db);
-  initializedDbs.add(db);
+  await setSetting(db, 'schema_version', EXPECTED_SCHEMA_VERSION);
+  initializedDbs.add(rawDb);
+}
+
+export async function recordDailyD1Writes(db, rowsWritten, nowMs = Date.now()) {
+  const delta = Math.max(0, Math.floor(Number(rowsWritten) || 0));
+  if (!db || delta === 0) return { day: utcDayString(nowMs), rowsWritten: 0 };
+  const day = utcDayString(nowMs);
+  let prev = 0;
+  try {
+    const raw = await getSetting(db, 'daily_d1_writes');
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.day === day && Number.isFinite(Number(parsed.rowsWritten))) {
+        prev = Math.max(0, Math.floor(Number(parsed.rowsWritten)));
+      }
+    }
+  } catch {
+    prev = 0;
+  }
+  const total = prev + delta;
+  await setSetting(db, 'daily_d1_writes', JSON.stringify({ day, rowsWritten: total }));
+  return { day, rowsWritten: total };
+}
+
+export async function getDailyD1Writes(db, nowMs = Date.now()) {
+  const day = utcDayString(nowMs);
+  if (!db) return { day, rowsWritten: 0 };
+  try {
+    const raw = await getSetting(db, 'daily_d1_writes');
+    if (!raw) return { day, rowsWritten: 0 };
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.day === day && Number.isFinite(Number(parsed.rowsWritten))) {
+      return { day, rowsWritten: Math.max(0, Math.floor(Number(parsed.rowsWritten))) };
+    }
+  } catch {
+    // ignore malformed counter
+  }
+  return { day, rowsWritten: 0 };
 }
 
 export async function getSetting(db, key) {
@@ -2203,6 +2307,32 @@ export async function markMedia(db, username, tweetId, mediaId, status = 'sent',
     .run();
 }
 
+export async function markMediaBatch(db, entries) {
+  if (!Array.isArray(entries) || entries.length === 0) return 0;
+  const ts = nowIso();
+  const stmts = entries.map((e) =>
+    db
+      .prepare(
+        `INSERT INTO sent_media (tweet_id, media_id, chat_id, account_key, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(tweet_id, media_id, chat_id) DO UPDATE SET
+           account_key = excluded.account_key,
+           status = excluded.status,
+           created_at = excluded.created_at`
+      )
+      .bind(
+        String(e.tweetId),
+        String(e.mediaId),
+        String(e.chatId ?? '*'),
+        normUser(e.username),
+        String(e.status || 'sent'),
+        ts
+      )
+  );
+  await runBatchChunked(db, stmts, 50);
+  return stmts.length;
+}
+
 export async function markBaseline(db, username, lastTweetId, mediaKeys) {
   const key = normUser(username);
   const ts = nowIso();
@@ -2282,22 +2412,20 @@ export async function upsertRetryItem(
   const ts = nowIso();
 
   if (retryCount >= maxRetries) {
-    await db
-      .prepare('DELETE FROM retry_queue WHERE tweet_id = ?')
-      .bind(tid)
-      .run();
-    await db
-      .prepare(
-        `INSERT INTO dead_letter (tweet_id, account_key, payload_json, retry_count, last_error_code, last_error, failed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(tweet_id) DO UPDATE SET
-           retry_count = excluded.retry_count,
-           last_error_code = excluded.last_error_code,
-           last_error = excluded.last_error,
-           failed_at = excluded.failed_at`
-      )
-      .bind(tid, normUser(accountKey), JSON.stringify(payload), retryCount, String(errorCode), safeErr, ts)
-      .run();
+    await db.batch([
+      db.prepare('DELETE FROM retry_queue WHERE tweet_id = ?').bind(tid),
+      db
+        .prepare(
+          `INSERT INTO dead_letter (tweet_id, account_key, payload_json, retry_count, last_error_code, last_error, failed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(tweet_id) DO UPDATE SET
+             retry_count = excluded.retry_count,
+             last_error_code = excluded.last_error_code,
+             last_error = excluded.last_error,
+             failed_at = excluded.failed_at`
+        )
+        .bind(tid, normUser(accountKey), JSON.stringify(payload), retryCount, String(errorCode), safeErr, ts),
+    ]);
     return { movedToDlq: true, retryCount, nextRetryAt: null };
   }
 
@@ -3274,6 +3402,41 @@ export async function exportBackup(db, env, { full = false } = {}) {
   };
 }
 
+const EXPORTABLE_BACKUP_TABLES = new Set([
+  'settings',
+  'accounts',
+  'recipient_chats',
+  'sent_media',
+  'retry_queue',
+  'dead_letter',
+  'backfill_jobs',
+  'pending_tweets',
+]);
+
+export async function exportBackupTablePage(db, { table, limit = 1000, cursor = 0 } = {}) {
+  const cleanTable = String(table || '').trim();
+  if (!EXPORTABLE_BACKUP_TABLES.has(cleanTable)) {
+    throw new Error(`Unsupported export table: ${cleanTable}`);
+  }
+  const safeLimit = Math.max(1, Math.min(5000, Math.floor(Number(limit) || 1000)));
+  const safeCursor = Math.max(0, Math.floor(Number(cursor) || 0));
+  const res = await db
+    .prepare(`SELECT rowid AS _rowid, * FROM ${cleanTable} WHERE rowid > ? ORDER BY rowid ASC LIMIT ?`)
+    .bind(safeCursor, safeLimit + 1)
+    .all();
+  const rawRows = res?.results || [];
+  const hasMore = rawRows.length > safeLimit;
+  const pageRows = hasMore ? rawRows.slice(0, safeLimit) : rawRows;
+  const nextCursor = pageRows.length ? Number(pageRows[pageRows.length - 1]._rowid) || safeCursor : safeCursor;
+  const rows = pageRows.map(({ _rowid, ...rest }) => rest);
+  return {
+    table: cleanTable,
+    rows,
+    nextCursor: hasMore ? nextCursor : null,
+    hasMore,
+  };
+}
+
 export function validateBackupPayload(payload) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     throw new Error('Backup payload must be a JSON object');
@@ -3289,40 +3452,81 @@ export function validateBackupPayload(payload) {
   }
 }
 
-export async function restoreBackup(db, payload, { dryRun = false } = {}) {
-  validateBackupPayload(payload);
-  const counts = {
-    settings: payload.settings.length,
-    accounts: payload.accounts.length,
-    recipientChats: payload.recipientChats.length,
-    sentMedia: payload.sentMedia.length,
-    retryQueue: Array.isArray(payload.retryQueue) ? payload.retryQueue.length : 0,
-    deadLetter: Array.isArray(payload.deadLetter) ? payload.deadLetter.length : 0,
-    backfillJobs: Array.isArray(payload.backfillJobs) ? payload.backfillJobs.length : 0,
-    pendingTweets: Array.isArray(payload.pendingTweets) ? payload.pendingTweets.length : 0,
-  };
-
-  if (dryRun) {
-    return { ok: true, restored: false, dryRun: true, counts };
+function assertValidJsonString(raw, fieldName) {
+  if (raw === null || raw === undefined || raw === '') return;
+  if (typeof raw !== 'string') {
+    throw new Error(`Backup field "${fieldName}" must be a JSON string`);
   }
+  try {
+    JSON.parse(raw);
+  } catch {
+    throw new Error(`Backup field "${fieldName}" contains invalid JSON`);
+  }
+}
 
-  const ts = nowIso();
-  const stmts = [
-    db.prepare('DELETE FROM settings'),
-    db.prepare('DELETE FROM accounts'),
-    db.prepare('DELETE FROM recipient_chats'),
-    db.prepare('DELETE FROM sent_media'),
-    db.prepare('DELETE FROM retry_queue'),
-    db.prepare('DELETE FROM dead_letter'),
-    db.prepare('DELETE FROM backfill_jobs'),
-    db.prepare('DELETE FROM pending_tweets'),
-  ];
+export function validateBackupPayloadStrict(payload) {
+  validateBackupPayload(payload);
+  for (const [i, row] of payload.settings.entries()) {
+    if (!row || typeof row !== 'object' || !String(row.key || '').trim()) {
+      throw new Error(`settings[${i}] is missing required key`);
+    }
+  }
+  for (const [i, row] of payload.accounts.entries()) {
+    if (!row || typeof row !== 'object' || !String(row.account_key || '').trim() || !String(row.username || '').trim()) {
+      throw new Error(`accounts[${i}] is missing required account_key or username`);
+    }
+    assertValidJsonString(row.aliases_json, `accounts[${i}].aliases_json`);
+    assertValidJsonString(row.keyword_allow_json, `accounts[${i}].keyword_allow_json`);
+    assertValidJsonString(row.keyword_block_json, `accounts[${i}].keyword_block_json`);
+    if (row.sent_count !== undefined && !Number.isFinite(Number(row.sent_count))) {
+      throw new Error(`accounts[${i}].sent_count must be numeric`);
+    }
+  }
+  for (const [i, row] of payload.recipientChats.entries()) {
+    if (!row || typeof row !== 'object' || !String(row.chat_id || '').trim()) {
+      throw new Error(`recipientChats[${i}] is missing required chat_id`);
+    }
+    assertValidJsonString(row.allowed_accounts_json, `recipientChats[${i}].allowed_accounts_json`);
+  }
+  for (const [i, row] of payload.sentMedia.entries()) {
+    if (!row || typeof row !== 'object' || !String(row.tweet_id || '').trim() || !String(row.media_id || '').trim()) {
+      throw new Error(`sentMedia[${i}] is missing required tweet_id or media_id`);
+    }
+  }
+  for (const [i, row] of (payload.retryQueue || []).entries()) {
+    if (!row || typeof row !== 'object' || !String(row.tweet_id || '').trim()) {
+      throw new Error(`retryQueue[${i}] is missing required tweet_id`);
+    }
+    assertValidJsonString(row.payload_json, `retryQueue[${i}].payload_json`);
+  }
+  for (const [i, row] of (payload.deadLetter || []).entries()) {
+    if (!row || typeof row !== 'object' || !String(row.tweet_id || '').trim()) {
+      throw new Error(`deadLetter[${i}] is missing required tweet_id`);
+    }
+    assertValidJsonString(row.payload_json, `deadLetter[${i}].payload_json`);
+  }
+  for (const [i, row] of (payload.backfillJobs || []).entries()) {
+    if (!row || typeof row !== 'object' || !String(row.job_id || '').trim()) {
+      throw new Error(`backfillJobs[${i}] is missing required job_id`);
+    }
+  }
+  for (const [i, row] of (payload.pendingTweets || []).entries()) {
+    if (!row || typeof row !== 'object' || !String(row.tweet_id || '').trim()) {
+      throw new Error(`pendingTweets[${i}] is missing required tweet_id`);
+    }
+  }
+}
 
+function buildRestoreUpsertStatements(db, payload, ts) {
+  const stmts = [];
   for (const row of payload.settings) {
     if (!row?.key) continue;
     stmts.push(
       db
-        .prepare('INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)')
+        .prepare(
+          `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+        )
         .bind(String(row.key), String(row.value ?? ''), row.updated_at || ts)
     );
   }
@@ -3339,7 +3543,35 @@ export async function restoreBackup(db, payload, { dryRun = false } = {}) {
             keyword_allow_json, keyword_block_json,
             poll_mode, poll_interval_sec, next_scheduled_poll_at, last_new_tweet_at,
             empty_polls_streak, adaptive_interval_sec
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(account_key) DO UPDATE SET
+            username = excluded.username,
+            x_user_id = excluded.x_user_id,
+            aliases_json = excluded.aliases_json,
+            status = excluded.status,
+            is_monitored = excluded.is_monitored,
+            last_tweet_id = excluded.last_tweet_id,
+            last_checked_at = excluded.last_checked_at,
+            last_success_at = excluded.last_success_at,
+            consecutive_errors = excluded.consecutive_errors,
+            consecutive_404 = excluded.consecutive_404,
+            next_poll_at = excluded.next_poll_at,
+            last_error_code = excluded.last_error_code,
+            last_error = excluded.last_error,
+            sent_count = excluded.sent_count,
+            added_at = excluded.added_at,
+            sensitive_mode = excluded.sensitive_mode,
+            media_types_override = excluded.media_types_override,
+            include_reposts = excluded.include_reposts,
+            include_quotes = excluded.include_quotes,
+            keyword_allow_json = excluded.keyword_allow_json,
+            keyword_block_json = excluded.keyword_block_json,
+            poll_mode = excluded.poll_mode,
+            poll_interval_sec = excluded.poll_interval_sec,
+            next_scheduled_poll_at = excluded.next_scheduled_poll_at,
+            last_new_tweet_at = excluded.last_new_tweet_at,
+            empty_polls_streak = excluded.empty_polls_streak,
+            adaptive_interval_sec = excluded.adaptive_interval_sec`
         )
         .bind(
           normUser(row.account_key),
@@ -3381,7 +3613,15 @@ export async function restoreBackup(db, payload, { dryRun = false } = {}) {
       db
         .prepare(
           `INSERT INTO recipient_chats (chat_id, title, chat_type, status, allowed_accounts_json, added_at, thread_id, topic_title)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(chat_id) DO UPDATE SET
+             title = excluded.title,
+             chat_type = excluded.chat_type,
+             status = excluded.status,
+             allowed_accounts_json = excluded.allowed_accounts_json,
+             added_at = excluded.added_at,
+             thread_id = excluded.thread_id,
+             topic_title = excluded.topic_title`
         )
         .bind(
           String(row.chat_id),
@@ -3481,7 +3721,6 @@ export async function restoreBackup(db, payload, { dryRun = false } = {}) {
         )
     );
   }
-
   for (const row of payload.pendingTweets || []) {
     if (!row?.tweet_id) continue;
     stmts.push(
@@ -3507,7 +3746,84 @@ export async function restoreBackup(db, payload, { dryRun = false } = {}) {
         )
     );
   }
+  return stmts;
+}
 
-  await runBatchChunked(db, stmts);
-  return { ok: true, restored: true, dryRun: false, counts };
+async function pruneRestoredTableByKey(db, table, keyCol, keepKeys) {
+  const existingRes = await db.prepare(`SELECT ${keyCol} AS k FROM ${table}`).all();
+  const toDelete = [];
+  for (const r of existingRes?.results || []) {
+    if (!keepKeys.has(String(r.k))) toDelete.push(r.k);
+  }
+  if (!toDelete.length) return;
+  const delStmts = toDelete.map((k) => db.prepare(`DELETE FROM ${table} WHERE ${keyCol} = ?`).bind(k));
+  await runBatchChunked(db, delStmts, 50);
+}
+
+export async function restoreBackup(db, payload, { dryRun = false } = {}) {
+  validateBackupPayloadStrict(payload);
+  const counts = {
+    settings: payload.settings.length,
+    accounts: payload.accounts.length,
+    recipientChats: payload.recipientChats.length,
+    sentMedia: payload.sentMedia.length,
+    retryQueue: Array.isArray(payload.retryQueue) ? payload.retryQueue.length : 0,
+    deadLetter: Array.isArray(payload.deadLetter) ? payload.deadLetter.length : 0,
+    backfillJobs: Array.isArray(payload.backfillJobs) ? payload.backfillJobs.length : 0,
+    pendingTweets: Array.isArray(payload.pendingTweets) ? payload.pendingTweets.length : 0,
+  };
+
+  if (dryRun) {
+    return { ok: true, restored: false, dryRun: true, counts };
+  }
+
+  const ts = nowIso();
+  const upsertStmts = buildRestoreUpsertStatements(db, payload, ts);
+  const schemaVersionStmt = db
+    .prepare(
+      `INSERT INTO settings (key, value, updated_at) VALUES ('schema_version', ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    )
+    .bind(EXPECTED_SCHEMA_VERSION, ts);
+
+  const deleteStmts = [
+    db.prepare('DELETE FROM settings'),
+    db.prepare('DELETE FROM accounts'),
+    db.prepare('DELETE FROM recipient_chats'),
+    db.prepare('DELETE FROM sent_media'),
+    db.prepare('DELETE FROM retry_queue'),
+    db.prepare('DELETE FROM dead_letter'),
+    db.prepare('DELETE FROM backfill_jobs'),
+    db.prepare('DELETE FROM pending_tweets'),
+  ];
+
+  // Atomic path: fits safely inside a single D1 batch transaction (<= 90 statements).
+  if (deleteStmts.length + upsertStmts.length + 1 <= 90) {
+    await db.batch([...deleteStmts, ...upsertStmts, schemaVersionStmt]);
+    return { ok: true, restored: true, dryRun: false, counts, mode: 'atomic_batch' };
+  }
+
+  // Non-destructive path for large backups: upsert everything first, then prune stale keys.
+  const runId = `restore_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  await setSetting(db, 'restore_in_progress', runId);
+  await runBatchChunked(db, upsertStmts, 50);
+
+  await pruneRestoredTableByKey(
+    db,
+    'settings',
+    'key',
+    new Set([...payload.settings.map((r) => String(r.key)), 'schema_version', 'restore_in_progress'])
+  );
+  await pruneRestoredTableByKey(db, 'accounts', 'account_key', new Set(payload.accounts.map((r) => normUser(r.account_key))));
+  await pruneRestoredTableByKey(db, 'recipient_chats', 'chat_id', new Set(payload.recipientChats.map((r) => String(r.chat_id))));
+  await pruneRestoredTableByKey(db, 'retry_queue', 'tweet_id', new Set((payload.retryQueue || []).map((r) => String(r.tweet_id))));
+  await pruneRestoredTableByKey(db, 'dead_letter', 'tweet_id', new Set((payload.deadLetter || []).map((r) => String(r.tweet_id))));
+  await pruneRestoredTableByKey(db, 'backfill_jobs', 'job_id', new Set((payload.backfillJobs || []).map((r) => String(r.job_id))));
+  await pruneRestoredTableByKey(db, 'pending_tweets', 'tweet_id', new Set((payload.pendingTweets || []).map((r) => String(r.tweet_id))));
+
+  await db.batch([
+    schemaVersionStmt,
+    db.prepare("DELETE FROM settings WHERE key = 'restore_in_progress'"),
+  ]);
+  return { ok: true, restored: true, dryRun: false, counts, mode: 'upsert_then_prune' };
 }

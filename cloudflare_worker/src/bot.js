@@ -2055,35 +2055,50 @@ export async function handleCallbackQuery(
       await answerCallback(env, cbId, s.toastChatNotFound, true, fetchImpl);
       return { handled: true, action: 'gr:f', ok: false };
     }
-    const allowedTypes = new Set(['photo', 'video', 'gif']);
-    const includeQuoteMedia = String(env.INCLUDE_QUOTE_MEDIA || 'false').toLowerCase() === 'true';
-    const tweet = await fetchSingleTweetWithFallback('i', tweetId, db, env, {
-      allowedTypes,
-      includeQuoteMedia,
-      fetchImpl,
-    });
-    if (!tweet) {
-      await answerCallback(env, cbId, s.grabNotFound, true, fetchImpl);
-      return { handled: true, action: 'gr:f', ok: false };
+    const budget = new SubrequestBudget(Number(env.MAX_SUBREQUESTS_PER_RUN) || 40);
+    const wrappedFetch = budget.wrapFetch(fetchImpl);
+    try {
+      const allowedTypes = new Set(['photo', 'video', 'gif']);
+      const includeQuoteMedia = String(env.INCLUDE_QUOTE_MEDIA || 'false').toLowerCase() === 'true';
+      const tweet = await fetchSingleTweetWithFallback('i', tweetId, db, env, {
+        allowedTypes,
+        includeQuoteMedia,
+        fetchImpl: wrappedFetch,
+      });
+      if (!tweet) {
+        await answerCallback(env, cbId, s.grabNotFound, true, fetchImpl);
+        return { handled: true, action: 'gr:f', ok: false };
+      }
+      const sendAsDocument = await getEffectiveSendAsDocument(db, env);
+      const sensitiveMode = await getEffectiveSensitiveMode(db, env);
+      const videoConfig = await getEffectiveVideoConfig(db, env);
+      const workerPublicUrl = await getEffectiveWorkerPublicUrl(db, env);
+      const includeAltText = String(env.INCLUDE_ALT_TEXT || 'false').toLowerCase() === 'true';
+      await deliverTweet(tweet, { [targetChat.chatId]: tweet.media }, env, {
+        fetchImpl: wrappedFetch,
+        sendAsDocument,
+        language: lang,
+        sensitiveMode,
+        includeAltText,
+        sendDelayMs: 0,
+        videoConfig,
+        runContext: { largeVideoUploads: 0, maxLargeVideoUploads: 5 },
+        workerPublicUrl,
+        budget,
+      });
+      await answerCallback(env, cbId, s.grabForwarded(formatChatLabel(targetChat)), false, fetchImpl);
+      return { handled: true, action: 'gr:f', ok: true, tweetId, targetKey: targetChat.chatId };
+    } catch (err) {
+      if (err?.isBudgetExceeded) {
+        const msg =
+          lang === 'vi'
+            ? '⚠️ Đã chạm giới hạn subrequest cho lượt forward này.'
+            : '⚠️ Subrequest budget reached for this forward.';
+        await answerCallback(env, cbId, msg, true, fetchImpl);
+        return { handled: true, action: 'gr:f', ok: false, reason: 'SUBREQUEST_BUDGET_EXCEEDED' };
+      }
+      throw err;
     }
-    const sendAsDocument = await getEffectiveSendAsDocument(db, env);
-    const sensitiveMode = await getEffectiveSensitiveMode(db, env);
-    const videoConfig = await getEffectiveVideoConfig(db, env);
-    const workerPublicUrl = await getEffectiveWorkerPublicUrl(db, env);
-    const includeAltText = String(env.INCLUDE_ALT_TEXT || 'false').toLowerCase() === 'true';
-    await deliverTweet(tweet, { [targetChat.chatId]: tweet.media }, env, {
-      fetchImpl,
-      sendAsDocument,
-      language: lang,
-      sensitiveMode,
-      includeAltText,
-      sendDelayMs: 0,
-      videoConfig,
-      runContext: { largeVideoUploads: 0, maxLargeVideoUploads: 5 },
-      workerPublicUrl,
-    });
-    await answerCallback(env, cbId, s.grabForwarded(formatChatLabel(targetChat)), false, fetchImpl);
-    return { handled: true, action: 'gr:f', ok: true, tweetId, targetKey: targetChat.chatId };
   }
 
   if (parts[0] === 'tz' && parts[1] === 'set' && parts.length >= 3) {
@@ -3203,48 +3218,63 @@ export async function handleTelegramUpdate(
     }
     await replyText(env, chatId, s.grabbing, fetchImpl);
     const task = (async () => {
-      const allowedTypes = new Set(['photo', 'video', 'gif']);
-      const includeQuoteMedia = String(env.INCLUDE_QUOTE_MEDIA || 'false').toLowerCase() === 'true';
-      const tweet = await fetchSingleTweetWithFallback(link.username, link.tweetId, db, env, {
-        allowedTypes,
-        includeQuoteMedia,
-        fetchImpl,
-      });
-      if (!tweet) {
-        await replyText(env, chatId, s.grabNotFound, fetchImpl);
-        return;
-      }
-      const sendAsDocument = await getEffectiveSendAsDocument(db, env);
-      const sensitiveMode = await getEffectiveSensitiveMode(db, env);
-      const videoConfig = await getEffectiveVideoConfig(db, env);
-      const workerPublicUrl = await getEffectiveWorkerPublicUrl(db, env);
-      const includeAltText = String(env.INCLUDE_ALT_TEXT || 'false').toLowerCase() === 'true';
-      await deliverTweet(tweet, { [String(chatId)]: tweet.media }, env, {
-        fetchImpl,
-        sendAsDocument,
-        language: lang,
-        sensitiveMode,
-        includeAltText,
-        sendDelayMs: 0,
-        videoConfig,
-        runContext: { largeVideoUploads: 0, maxLargeVideoUploads: 5 },
-        workerPublicUrl,
-      });
-      const activeChats = await listRecipientChats(db, env, { includeDisabled: false });
-      if (activeChats.length) {
-        const kb = activeChats.slice(0, 6).map((c) => [
-          {
-            text: `📤 ${truncateLabel(formatChatLabel(c), 24)}`,
-            callback_data: `gr:f:${tweet.tweetId}:${c.chatId}`,
-          },
-        ]);
-        await replyText(
-          env,
-          chatId,
-          `<i>${escapeHtml(tweet.provider || 'fxtwitter')}</i> · @${escapeHtml(tweet.authorUsername)}`,
-          fetchImpl,
-          { inline_keyboard: kb }
-        );
+      const budget = new SubrequestBudget(Number(env.MAX_SUBREQUESTS_PER_RUN) || 40);
+      const wrappedFetch = budget.wrapFetch(fetchImpl);
+      try {
+        const allowedTypes = new Set(['photo', 'video', 'gif']);
+        const includeQuoteMedia = String(env.INCLUDE_QUOTE_MEDIA || 'false').toLowerCase() === 'true';
+        const tweet = await fetchSingleTweetWithFallback(link.username, link.tweetId, db, env, {
+          allowedTypes,
+          includeQuoteMedia,
+          fetchImpl: wrappedFetch,
+        });
+        if (!tweet) {
+          await replyText(env, chatId, s.grabNotFound, fetchImpl);
+          return;
+        }
+        const sendAsDocument = await getEffectiveSendAsDocument(db, env);
+        const sensitiveMode = await getEffectiveSensitiveMode(db, env);
+        const videoConfig = await getEffectiveVideoConfig(db, env);
+        const workerPublicUrl = await getEffectiveWorkerPublicUrl(db, env);
+        const includeAltText = String(env.INCLUDE_ALT_TEXT || 'false').toLowerCase() === 'true';
+        await deliverTweet(tweet, { [String(chatId)]: tweet.media }, env, {
+          fetchImpl: wrappedFetch,
+          sendAsDocument,
+          language: lang,
+          sensitiveMode,
+          includeAltText,
+          sendDelayMs: 0,
+          videoConfig,
+          runContext: { largeVideoUploads: 0, maxLargeVideoUploads: 5 },
+          workerPublicUrl,
+          budget,
+        });
+        const activeChats = await listRecipientChats(db, env, { includeDisabled: false });
+        if (activeChats.length) {
+          const kb = activeChats.slice(0, 6).map((c) => [
+            {
+              text: `📤 ${truncateLabel(formatChatLabel(c), 24)}`,
+              callback_data: `gr:f:${tweet.tweetId}:${c.chatId}`,
+            },
+          ]);
+          await replyText(
+            env,
+            chatId,
+            `<i>${escapeHtml(tweet.provider || 'fxtwitter')}</i> · @${escapeHtml(tweet.authorUsername)}`,
+            fetchImpl,
+            { inline_keyboard: kb }
+          );
+        }
+      } catch (err) {
+        if (err?.isBudgetExceeded) {
+          const msg =
+            lang === 'vi'
+              ? '⚠️ Đã chạm giới hạn subrequest của Worker cho lượt /grab này. Thử lại sau hoặc giảm số video.'
+              : '⚠️ Subrequest budget reached for this /grab request. Please retry shortly.';
+          await replyText(env, chatId, msg, fetchImpl);
+          return;
+        }
+        throw err;
       }
     })();
     if (ctx?.waitUntil) ctx.waitUntil(task);

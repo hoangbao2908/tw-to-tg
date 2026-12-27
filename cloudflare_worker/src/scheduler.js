@@ -283,7 +283,8 @@ export function calculateResourceBudget({
   const estSubreqPerDay = Math.round(pollsPerDay * safeAvgSubreq);
   const burstNoStagger = accountCount * 3;
   const burstStaggered = Math.ceil(pollsPerDay / cronPerDay) * 3;
-  const estD1WritesPerDay = Math.round(busyRunsPerDay * 4 + pollsPerDay * 2);
+  // Includes secondary index writes, provider_metrics & amortized circuit updates (~6 writes/poll).
+  const estD1WritesPerDay = Math.round(busyRunsPerDay * 4 + pollsPerDay * 6);
   const estD1ReadsPerDay = Math.round(cronPerDay * 12 + pollsPerDay * (15 + 2 * safeChats));
 
   const invocationsPct = Number(((cronPerDay / CF_FREE_LIMITS.invocationsPerDay) * 100).toFixed(2));

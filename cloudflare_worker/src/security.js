@@ -266,9 +266,9 @@ export async function signDownloadUrl({
   const safeDays = Math.max(1, Math.min(30, Number(ttlDays) || 7));
   const exp = Math.floor(nowSec) + Math.floor(safeDays * 86400);
   const fn = sanitizeDownloadFilename(filename || `${u || 'x'}_${t || 'video'}.mp4`);
-  const sig = await computeDownloadSignature(secret, `${t}|${u}|${m}|${p}|${exp}`);
+  const sig = await computeDownloadSignature(secret, `${t}|${u}|${m}|${p}|${fn}|${exp}`);
 
-  const qs = new URLSearchParams({ t, u, m, p, fn, exp: String(exp), sig });
+  const qs = new URLSearchParams({ t, u, m, p, fn, exp: String(exp), v: '2', sig });
   return `${base}/dl?${qs.toString()}`;
 }
 
@@ -283,6 +283,7 @@ export async function verifyDownloadRequest(request, env, { nowSec = Math.floor(
   const m = url.searchParams.get('m') || '';
   const p = url.searchParams.get('p') || '';
   const fn = url.searchParams.get('fn') || '';
+  const v = url.searchParams.get('v') || '';
   const expRaw = url.searchParams.get('exp') || '';
   const sig = url.searchParams.get('sig') || '';
 
@@ -297,7 +298,12 @@ export async function verifyDownloadRequest(request, env, { nowSec = Math.floor(
   if (!Number.isSafeInteger(exp) || exp <= nowSec) {
     return { ok: false, status: 403, error: 'Download link expired' };
   }
-  const expectedSig = await computeDownloadSignature(secret, `${t}|${u}|${m}|${p}|${exp}`);
+  // v=2 binds filename (fn) into HMAC; legacy v=1 fallback kept temporarily until v1.3.0.
+  const payloadStr = v === '2' ? `${t}|${u}|${m}|${p}|${fn}|${exp}` : `${t}|${u}|${m}|${p}|${exp}`;
+  if (v && v !== '1' && v !== '2') {
+    return { ok: false, status: 403, error: 'Unsupported signature version' };
+  }
+  const expectedSig = await computeDownloadSignature(secret, payloadStr);
   if (!sig || !timingSafeEqual(sig, expectedSig)) {
     return { ok: false, status: 403, error: 'Invalid signature' };
   }

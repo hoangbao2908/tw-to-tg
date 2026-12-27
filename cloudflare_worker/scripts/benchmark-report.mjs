@@ -12,8 +12,8 @@ import path from 'node:path';
 
 function printHelp() {
   console.log(`Usage:
-  node scripts/benchmark-report.mjs --file <metrics.json>
-  node scripts/benchmark-report.mjs --remote [--binding STATE_DB] [--hours 24]
+  node scripts/benchmark-report.mjs --file <metrics.json> [--version <label>]
+  node scripts/benchmark-report.mjs --remote [--binding STATE_DB] [--hours 24] [--version <label>]
   node scripts/benchmark-report.mjs --help
 
 Options:
@@ -21,6 +21,7 @@ Options:
   --remote           Query Cloudflare D1 read-only via wrangler CLI.
   --binding <name>   D1 binding/database name for --remote (default: STATE_DB).
   --hours <n>        Lookback window in hours for --remote (default: 24).
+  --version <label>  Optional version label shown in the report header.
   --help             Show this help message.
 
 All @handles, numeric chat IDs, URLs, and secret-like strings are redacted before output.`);
@@ -138,6 +139,9 @@ function main() {
     return;
   }
 
+  const versionIdx = args.indexOf('--version');
+  const versionArg = versionIdx !== -1 && args[versionIdx + 1] ? args[versionIdx + 1] : null;
+
   const fileIdx = args.indexOf('--file');
   if (fileIdx !== -1) {
     const filePath = args[fileIdx + 1];
@@ -147,6 +151,9 @@ function main() {
     }
     const raw = fs.readFileSync(path.resolve(process.cwd(), filePath), 'utf8');
     const snapshot = JSON.parse(raw);
+    if (versionArg) {
+      snapshot.version = versionArg;
+    }
     console.log(formatMarkdownReport(snapshot));
     return;
   }
@@ -182,7 +189,7 @@ function main() {
     const r = runsQ.results?.[0] || {};
     console.log(
       formatMarkdownReport({
-        version: 'remote',
+        version: versionArg || 'remote',
         monitoredAccounts: Number(accQ.results?.[0]?.cnt || 0),
         activeChats: Number(chatQ.results?.[0]?.cnt || 0),
         colo: runsQ.meta?.served_by_colo || null,

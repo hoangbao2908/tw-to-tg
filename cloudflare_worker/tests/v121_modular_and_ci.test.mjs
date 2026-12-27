@@ -196,6 +196,14 @@ test('v1.2.1 benchmark-report.mjs redacts sensitive identifiers and produces Mar
     });
     assert.match(cliOut, /Real-World Benchmark Snapshot/);
     assert.ok(!cliOut.includes('@secret_handle'));
+
+    const versionedOut = execFileSync(
+      process.execPath,
+      [path.join(WORKER_ROOT, 'scripts/benchmark-report.mjs'), '--file', tmpFile, '--version', 'v1.2.1 @leak'],
+      { encoding: 'utf8' }
+    );
+    assert.match(versionedOut, /Version: `v1\.2\.1 @\[redacted\]`/);
+    assert.ok(!versionedOut.includes('@leak'));
   } finally {
     fs.rmSync(tmpFile, { force: true });
   }

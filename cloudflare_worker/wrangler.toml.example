@@ -33,6 +33,7 @@ BOT_LANGUAGE = "en"
 # Empty = auto ("Asia/Ho_Chi_Minh" when language is vi, else "UTC"). Can also be set via /tz.
 BOT_TIMEZONE = ""
 INCLUDE_REPOSTS = "false"
+INCLUDE_REPLIES = "false"
 MAX_PAGES_PER_POLL = "1"
 MAX_TWEETS_PER_RUN = "5"
 MAX_SUBREQUESTS_PER_RUN = "40"

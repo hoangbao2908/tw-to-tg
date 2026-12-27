@@ -1685,6 +1685,7 @@ test('v1.1.3 schema parity: consolidated schema.sql matches sequential migration
     '0004_adaptive_polling.sql',
     '0005_pending_hydration_and_providers.sql',
     '0006_backfill_ux_and_notify.sql',
+    '0007_text_voice_and_chat_media_types.sql',
   ]) {
     dbB.exec(fs.readFileSync(path.join(WORKER_ROOT, 'migrations', mig), 'utf8'));
   }

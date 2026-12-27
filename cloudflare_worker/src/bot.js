@@ -2,6 +2,14 @@ import { describeError, isTransientErrorCode } from './error_ux.js';
 import { getFxBaseUrls, getFxMirrorUrls, lookupProfileDetailed } from './fx.js';
 import { createLogger } from './logger.js';
 import {
+  CONTENT_TYPE_BITS,
+  DEFAULT_CONTENT_TYPES,
+  VALID_CONTENT_TYPES,
+  contentTypesToMask,
+  maskToContentTypes,
+  parseContentTypes,
+} from './providers/contract.js';
+import {
   fetchSingleTweetWithFallback,
   formatCircuitWait,
   getAllProviderStates,
@@ -32,6 +40,7 @@ import {
   getAccountDailyStatsSummary,
   getAccountRow,
   getBackfillJobById,
+  getDefaultMediaTypes,
   getEffectiveAccounts,
   getEffectiveLanguage,
   getEffectiveRecipients,
@@ -75,6 +84,8 @@ import {
   setAccountStatus,
   setAllNonFixedPollMode,
   setChatAllowedAccounts,
+  setChatAllowedMediaTypes,
+  setDefaultMediaTypes,
   setGlobalSensitiveMode,
   setLanguage,
   setSendAsDocument,
@@ -118,6 +129,7 @@ function extractXStatusLink(text) {
 const BOT_COMMANDS = [
   { command: 'list', description: 'List monitored X accounts & status' },
   { command: 'route', description: 'Select X accounts per chat (inline menu)' },
+  { command: 'chatmedia', description: 'Configure media types per chat/topic or global default' },
   { command: 'add', description: 'Add X account(s): /add user1 [--force]' },
   { command: 'remove', description: 'Remove X account(s): /remove user1' },
   { command: 'pause', description: 'Pause monitoring an account: /pause user' },
@@ -165,6 +177,7 @@ const BOT_STRINGS = {
       '/account <code>@user</code> — Inspect account details',
       '/listchat — List recipient chats &amp; channels',
       '/route — Select which X accounts each chat receives (inline menu)',
+      '/chatmedia <code>[default|&lt;chat_id[_topic_id]&gt; csv|inherit]</code> — Configure media types per chat/topic',
       '/addchat <code>&lt;chat_id&gt;</code> — Add a recipient chat or channel (max {MAX})',
       '/removechat <code>&lt;chat_id&gt;</code> — Remove a recipient chat or channel',
       '/check <code>[user]</code> — Poll for new media right now',
@@ -173,7 +186,7 @@ const BOT_STRINGS = {
       '/poll <code>[set &lt;iv&gt;|@user fixed &lt;iv&gt;|adaptive|global|all adaptive|global|budget|stats [7d|30d|@user]]</code> — Polling &amp; analytics',
       '/video <code>[mode best|eco|off|max 20-45]</code> — Streaming video upload settings',
       '/sensitive <code>[@user] [off|on|skip|inherit]</code> — NSFW spoiler/skip mode (default: off)',
-      '/filter <code>@user [media|reposts|quotes|allow|block|reset]</code> — Per-account filters',
+      '/filter <code>@user [media|reposts|replies|quotes|allow|block|reset]</code> — Per-account filters',
       '/providers <code>[reset [name|all]|shadow @user]</code> — Show provider health/metrics, reset CBs &amp; shadow diff',
       '/dlq — View Dead-Letter Queue',
       '/retry <code>&lt;tweet_id|all&gt;</code> — Requeue failed tweet(s) from DLQ',
@@ -279,7 +292,7 @@ const BOT_STRINGS = {
     grabbing: '⏳ Fetching post via zero-auth pipeline...',
     grabNotFound: '❌ Could not fetch media for this X post across all enabled providers.',
     grabForwarded: (label) => `✅ Sent to <b>${label}</b>.`,
-    filterUsage: 'Usage:\n• <code>/filter @user</code>\n• <code>/filter @user media photo,video</code>\n• <code>/filter @user reposts on|off|default</code>\n• <code>/filter @user quotes on|off|default</code>\n• <code>/filter @user allow kw1,kw2|clear</code>\n• <code>/filter @user block kw1,kw2|clear</code>\n• <code>/filter @user reset</code>',
+    filterUsage: 'Usage:\n• <code>/filter @user</code>\n• <code>/filter @user media photo,video,gif,voice,text</code>\n• <code>/filter @user reposts on|off|default</code>\n• <code>/filter @user replies on|off|default</code>\n• <code>/filter @user quotes on|off|default</code>\n• <code>/filter @user allow kw1,kw2|clear</code>\n• <code>/filter @user block kw1,kw2|clear</code>\n• <code>/filter @user reset</code>',
     filterUpdated: (u) => `✅ Updated filters for <b>@${u}</b>.`,
     accMonitored: (v) => `• Monitored: <b>${v ? 'yes' : 'no'}</b>`,
     accXId: (id) => `• X User ID: <code>${id}</code>`,
@@ -353,6 +366,7 @@ const BOT_STRINGS = {
       '/account <code>@user</code> — Xem chi tiết tài khoản',
       '/listchat — Xem danh sách chat/channel nhận ảnh',
       '/route — Chọn tài khoản X cho từng kênh bằng nút bấm',
+      '/chatmedia <code>[default|&lt;chat_id[_topic_id]&gt; csv|inherit]</code> — Chọn loại media cho từng kênh/topic',
       '/addchat <code>&lt;chat_id&gt;</code> — Thêm chat/channel nhận ảnh (tối đa {MAX})',
       '/removechat <code>&lt;chat_id&gt;</code> — Xóa chat/channel nhận ảnh',
       '/check <code>[user]</code> — Quét bài mới ngay lập tức',
@@ -361,7 +375,7 @@ const BOT_STRINGS = {
       '/poll <code>[set &lt;iv&gt;|@user fixed &lt;iv&gt;|adaptive|global|all adaptive|global|budget|stats [7d|30d|@user]]</code> — Lịch quét &amp; thống kê',
       '/video <code>[mode best|eco|off|max 20-45]</code> — Cấu hình upload video streaming',
       '/sensitive <code>[@user] [off|on|skip|inherit]</code> — Làm mờ/bỏ qua bài nhạy cảm (mặc định: off)',
-      '/filter <code>@user [media|reposts|quotes|allow|block|reset]</code> — Bộ lọc riêng theo tài khoản',
+      '/filter <code>@user [media|reposts|replies|quotes|allow|block|reset]</code> — Bộ lọc riêng theo tài khoản',
       '/providers <code>[reset [name|all]|shadow @user]</code> — Xem sức khỏe/metrics, reset CB &amp; so sánh shadow',
       '/dlq — Xem danh sách bài lỗi trong DLQ',
       '/retry <code>&lt;tweet_id|all&gt;</code> — Thử gửi lại bài từ DLQ',
@@ -467,7 +481,7 @@ const BOT_STRINGS = {
     grabbing: '⏳ Đang tải bài X qua pipeline zero-auth...',
     grabNotFound: '❌ Không lấy được media của bài X này trên tất cả nguồn fallback.',
     grabForwarded: (label) => `✅ Đã chuyển vào <b>${label}</b>.`,
-    filterUsage: 'Cách dùng:\n• <code>/filter @user</code>\n• <code>/filter @user media photo,video</code>\n• <code>/filter @user reposts on|off|default</code>\n• <code>/filter @user quotes on|off|default</code>\n• <code>/filter @user allow kw1,kw2|clear</code>\n• <code>/filter @user block kw1,kw2|clear</code>\n• <code>/filter @user reset</code>',
+    filterUsage: 'Cách dùng:\n• <code>/filter @user</code>\n• <code>/filter @user media photo,video,gif,voice,text</code>\n• <code>/filter @user reposts on|off|default</code>\n• <code>/filter @user replies on|off|default</code>\n• <code>/filter @user quotes on|off|default</code>\n• <code>/filter @user allow kw1,kw2|clear</code>\n• <code>/filter @user block kw1,kw2|clear</code>\n• <code>/filter @user reset</code>',
     filterUpdated: (u) => `✅ Đã cập nhật bộ lọc cho <b>@${u}</b>.`,
     accMonitored: (v) => `• Đang theo dõi: <b>${v ? 'có' : 'không'}</b>`,
     accXId: (id) => `• X User ID: <code>${id}</code>`,
@@ -789,11 +803,132 @@ async function renderChannelConfigView(db, env, chatId, page, lang) {
     { text: isMuted ? `• ${s.btnClearAll} •` : s.btnClearAll, callback_data: `rt:none:${chat.chatId}:${safePage}` },
   ]);
   keyboard.push([
+    { text: lang === 'vi' ? '🎛 Loại media' : '🎛 Media types', callback_data: `cm:o:${chat.chatId}` },
+  ]);
+  keyboard.push([
     { text: s.btnBackToChats, callback_data: 'rt:ls' },
     { text: s.btnDone, callback_data: 'rt:x' },
   ]);
 
   return { text: lines.join('\n'), replyMarkup: { inline_keyboard: keyboard } };
+}
+
+const CONTENT_TYPE_LABELS = {
+  photo: { en: '📷 Photo', vi: '📷 Ảnh' },
+  video: { en: '🎬 Video', vi: '🎬 Video' },
+  gif: { en: '🎞 GIF', vi: '🎞 GIF' },
+  voice: { en: '🎙 Voice', vi: '🎙 Voice' },
+  text: { en: '📝 Text', vi: '📝 Chữ' },
+};
+
+async function renderChatMediaOverview(db, env, lang) {
+  const isVi = lang === 'vi';
+  const [globalSet, chats] = await Promise.all([
+    getDefaultMediaTypes(db, env),
+    listRecipientChats(db, env, { includeDisabled: true }),
+  ]);
+  const globalCsv = VALID_CONTENT_TYPES.filter((t) => globalSet.has(t)).join(',');
+  const lines = [
+    isVi ? '<b>🎛 Cấu hình loại media theo kênh/topic</b>' : '<b>🎛 Media types by chat/topic</b>',
+    isVi
+      ? `• Mặc định toàn cục: <code>${escapeHtml(globalCsv)}</code>`
+      : `• Global default: <code>${escapeHtml(globalCsv)}</code>`,
+    '',
+  ];
+  const keyboard = [];
+  if (!chats.length) {
+    lines.push(isVi ? '<i>Chưa có kênh nhận nào.</i>' : '<i>No recipient chats configured.</i>');
+  } else {
+    for (const c of chats) {
+      const label = formatChatLabel(c);
+      const val = c.allowedMediaTypes
+        ? `<code>${escapeHtml(c.allowedMediaTypes)}</code>`
+        : isVi
+          ? `<i>kế thừa (${escapeHtml(globalCsv)})</i>`
+          : `<i>inherit (${escapeHtml(globalCsv)})</i>`;
+      lines.push(`• <b>${escapeHtml(label)}</b> — ${val}`);
+      keyboard.push([
+        {
+          text: `🎛 ${truncateLabel(label, 28)}`,
+          callback_data: `cm:o:${c.chatId}`,
+        },
+      ]);
+    }
+  }
+  lines.push(
+    '',
+    isVi
+      ? 'Cách dùng:\n• <code>/chatmedia default photo,video,gif</code>\n• <code>/chatmedia &lt;chat_id[_topic_id]&gt; photo,video,gif,voice,text</code>\n• <code>/chatmedia &lt;chat_id[_topic_id]&gt; inherit</code>'
+      : 'Usage:\n• <code>/chatmedia default photo,video,gif</code>\n• <code>/chatmedia &lt;chat_id[_topic_id]&gt; photo,video,gif,voice,text</code>\n• <code>/chatmedia &lt;chat_id[_topic_id]&gt; inherit</code>'
+  );
+  return {
+    text: lines.join('\n'),
+    replyMarkup: keyboard.length ? { inline_keyboard: keyboard } : null,
+  };
+}
+
+async function renderChannelMediaTypesView(db, env, targetChatId, draftMask, lang) {
+  const isVi = lang === 'vi';
+  const [chat, globalSet] = await Promise.all([
+    getRecipientChat(db, env, targetChatId),
+    getDefaultMediaTypes(db, env),
+  ]);
+  if (!chat) return null;
+
+  const savedMask = chat.allowedMediaTypes
+    ? contentTypesToMask(parseContentTypes(chat.allowedMediaTypes, DEFAULT_CONTENT_TYPES))
+    : contentTypesToMask(globalSet);
+  const currentMask = draftMask === null || draftMask === undefined ? savedMask : Number(draftMask) & 31;
+  const isDirty = draftMask !== null && draftMask !== undefined && currentMask !== savedMask;
+  const globalCsv = VALID_CONTENT_TYPES.filter((t) => globalSet.has(t)).join(',');
+  const activeList = maskToContentTypes(currentMask);
+
+  const lines = [
+    isVi
+      ? `<b>🎛 Loại media — ${escapeHtml(formatChatLabel(chat))}</b>`
+      : `<b>🎛 Media types — ${escapeHtml(formatChatLabel(chat))}</b>`,
+    `ID: <code>${escapeHtml(chat.chatId)}</code>`,
+    chat.allowedMediaTypes
+      ? isVi
+        ? `Trạng thái lưu: <b>Override</b> (<code>${escapeHtml(chat.allowedMediaTypes)}</code>)`
+        : `Saved mode: <b>Override</b> (<code>${escapeHtml(chat.allowedMediaTypes)}</code>)`
+      : isVi
+        ? `Trạng thái lưu: <b>Kế thừa</b> (<code>${escapeHtml(globalCsv)}</code>)`
+        : `Saved mode: <b>Inherit</b> (<code>${escapeHtml(globalCsv)}</code>)`,
+    isVi
+      ? `Đang chọn: <code>${escapeHtml(activeList.join(',') || 'none')}</code>`
+      : `Draft selection: <code>${escapeHtml(activeList.join(',') || 'none')}</code>`,
+  ];
+  if (isDirty) {
+    lines.push(
+      '',
+      isVi
+        ? '⚠️ <b>Chưa lưu — nhấn Lưu để áp dụng</b>'
+        : '⚠️ <b>Unsaved changes — tap Save to apply</b>'
+    );
+  }
+
+  const toggleBtn = (type) => {
+    const bit = CONTENT_TYPE_BITS[type];
+    const on = (currentMask & bit) !== 0;
+    const nextMask = currentMask ^ bit;
+    const lbl = CONTENT_TYPE_LABELS[type][isVi ? 'vi' : 'en'];
+    return {
+      text: `${on ? '✅' : '☐'} ${lbl}`,
+      callback_data: `cm:t:${chat.chatId}:${nextMask}`,
+    };
+  };
+
+  const keyboard = [
+    [toggleBtn('photo'), toggleBtn('video'), toggleBtn('gif')],
+    [toggleBtn('voice'), toggleBtn('text')],
+    [
+      { text: isVi ? '💾 Lưu' : '💾 Save', callback_data: `cm:s:${chat.chatId}:${currentMask}` },
+      { text: isVi ? '↩️ Kế thừa' : '↩️ Inherit', callback_data: `cm:i:${chat.chatId}` },
+      { text: isVi ? '✖ Hủy' : '✖ Cancel', callback_data: `cm:c:${chat.chatId}` },
+    ],
+  ];
+  return { text: lines.join('\n'), replyMarkup: { inline_keyboard: keyboard }, savedMask, currentMask, isDirty };
 }
 
 function formatHelp(lang, maxRecipients = DEFAULT_MAX_RECIPIENTS) {
@@ -1880,6 +2015,97 @@ export async function handleCallbackQuery(
   }
 
   const parts = data.split(':');
+  if (parts[0] === 'cm' && parts.length >= 3) {
+    const isVi = lang === 'vi';
+    const subAction = parts[1];
+
+    if (subAction === 'o') {
+      const targetChatId = parts.slice(2).join(':');
+      const view = await renderChannelMediaTypesView(db, env, targetChatId, null, lang);
+      if (!view) {
+        await answerCallback(env, cbId, s.toastChatNotFound, true, fetchImpl);
+        return { handled: true, action: 'cm:o', ok: false };
+      }
+      await Promise.all([
+        editMessage(env, chatId, messageId, view.text, view.replyMarkup, fetchImpl),
+        answerCallback(env, cbId, '', false, fetchImpl),
+      ]);
+      return { handled: true, action: 'cm:o', ok: true, targetChatId };
+    }
+
+    if (subAction === 't' && parts.length >= 4) {
+      // Stateless toggle: 0 D1 writes!
+      const nextMask = Number(parts[parts.length - 1]) & 31;
+      const targetChatId = parts.slice(2, -1).join(':');
+      const view = await renderChannelMediaTypesView(db, env, targetChatId, nextMask, lang);
+      if (!view) {
+        await answerCallback(env, cbId, s.toastChatNotFound, true, fetchImpl);
+        return { handled: true, action: 'cm:t', ok: false };
+      }
+      await Promise.all([
+        editMessage(env, chatId, messageId, view.text, view.replyMarkup, fetchImpl),
+        answerCallback(env, cbId, '', false, fetchImpl),
+      ]);
+      return { handled: true, action: 'cm:t', ok: true, targetChatId, mask: nextMask };
+    }
+
+    if (subAction === 's' && parts.length >= 4) {
+      const mask = Number(parts[parts.length - 1]) & 31;
+      const targetChatId = parts.slice(2, -1).join(':');
+      if (mask === 0) {
+        await answerCallback(
+          env,
+          cbId,
+          isVi ? 'Chọn ít nhất 1 loại media trước khi lưu.' : 'Select at least 1 media type before saving.',
+          true,
+          fetchImpl
+        );
+        return { handled: true, action: 'cm:s', ok: false, reason: 'empty_mask' };
+      }
+      const types = maskToContentTypes(mask);
+      const saved = await setChatAllowedMediaTypes(db, env, targetChatId, types);
+      if (!saved.updated) {
+        await answerCallback(env, cbId, s.toastChatNotFound, true, fetchImpl);
+        return { handled: true, action: 'cm:s', ok: false };
+      }
+      const view = await renderChannelMediaTypesView(db, env, targetChatId, null, lang);
+      await Promise.all([
+        editMessage(env, chatId, messageId, view.text, view.replyMarkup, fetchImpl),
+        answerCallback(env, cbId, isVi ? `✅ Đã lưu: ${saved.allowedMediaTypes}` : `✅ Saved: ${saved.allowedMediaTypes}`, false, fetchImpl),
+      ]);
+      return { handled: true, action: 'cm:s', ok: true, targetChatId, allowedMediaTypes: saved.allowedMediaTypes };
+    }
+
+    if (subAction === 'i') {
+      const targetChatId = parts.slice(2).join(':');
+      const saved = await setChatAllowedMediaTypes(db, env, targetChatId, null);
+      if (!saved.updated) {
+        await answerCallback(env, cbId, s.toastChatNotFound, true, fetchImpl);
+        return { handled: true, action: 'cm:i', ok: false };
+      }
+      const view = await renderChannelMediaTypesView(db, env, targetChatId, null, lang);
+      await Promise.all([
+        editMessage(env, chatId, messageId, view.text, view.replyMarkup, fetchImpl),
+        answerCallback(env, cbId, isVi ? '↩️ Đã đặt về kế thừa' : '↩️ Reset to inherit', false, fetchImpl),
+      ]);
+      return { handled: true, action: 'cm:i', ok: true, targetChatId, allowedMediaTypes: null };
+    }
+
+    if (subAction === 'c') {
+      const targetChatId = parts.slice(2).join(':');
+      const backView = await renderChannelConfigView(db, env, targetChatId, 0, lang);
+      if (backView) {
+        await Promise.all([
+          editMessage(env, chatId, messageId, backView.text, backView.replyMarkup, fetchImpl),
+          answerCallback(env, cbId, isVi ? 'Đã hủy thay đổi' : 'Changes discarded', false, fetchImpl),
+        ]);
+      } else {
+        await answerCallback(env, cbId, isVi ? 'Đã hủy' : 'Cancelled', false, fetchImpl);
+      }
+      return { handled: true, action: 'cm:c', ok: true, targetChatId };
+    }
+  }
+
   if (parts[0] === 'rt' && parts[1] === 'c' && parts.length >= 4) {
     const targetChatId = parts[2];
     const page = Number(parts[3]) || 0;
@@ -2058,7 +2284,7 @@ export async function handleCallbackQuery(
     const budget = new SubrequestBudget(Number(env.MAX_SUBREQUESTS_PER_RUN) || 40);
     const wrappedFetch = budget.wrapFetch(fetchImpl);
     try {
-      const allowedTypes = new Set(['photo', 'video', 'gif']);
+      const allowedTypes = new Set(VALID_CONTENT_TYPES);
       const includeQuoteMedia = String(env.INCLUDE_QUOTE_MEDIA || 'false').toLowerCase() === 'true';
       const tweet = await fetchSingleTweetWithFallback('i', tweetId, db, env, {
         allowedTypes,
@@ -3153,6 +3379,85 @@ export async function handleTelegramUpdate(
     return { handled: true, command: 'providers' };
   }
 
+  if (cmd === 'chatmedia') {
+    const isVi = lang === 'vi';
+    if (!args.length) {
+      const view = await renderChatMediaOverview(db, env, lang);
+      await replyText(env, chatId, view.text, fetchImpl, view.replyMarkup);
+      return { handled: true, command: 'chatmedia' };
+    }
+    const target = String(args[0] || '').trim();
+    const val = String(args.slice(1).join(',') || '').trim().toLowerCase();
+    if (target.toLowerCase() === 'default') {
+      if (!val) {
+        const g = await getDefaultMediaTypes(db, env);
+        await replyText(
+          env,
+          chatId,
+          `<code>${escapeHtml(VALID_CONTENT_TYPES.filter((t) => g.has(t)).join(','))}</code>`,
+          fetchImpl
+        );
+        return { handled: true, command: 'chatmedia' };
+      }
+      const saved = await setDefaultMediaTypes(db, val);
+      if (!saved.updated) {
+        await replyText(
+          env,
+          chatId,
+          isVi
+            ? `❌ Giá trị không hợp lệ. Chọn từ: <code>${VALID_CONTENT_TYPES.join(',')}</code>`
+            : `❌ Invalid media types. Allowed: <code>${VALID_CONTENT_TYPES.join(',')}</code>`,
+          fetchImpl
+        );
+        return { handled: true, command: 'chatmedia', ok: false };
+      }
+      await replyText(
+        env,
+        chatId,
+        isVi
+          ? `✅ Mặc định toàn cục: <code>${escapeHtml(saved.csv)}</code>`
+          : `✅ Global default updated: <code>${escapeHtml(saved.csv)}</code>`,
+        fetchImpl
+      );
+      return { handled: true, command: 'chatmedia', ok: true, defaultMediaTypes: saved.csv };
+    }
+
+    if (!val) {
+      const view = await renderChannelMediaTypesView(db, env, target, null, lang);
+      if (!view) {
+        await replyText(env, chatId, s.toastChatNotFound, fetchImpl);
+        return { handled: true, command: 'chatmedia', ok: false };
+      }
+      await replyText(env, chatId, view.text, fetchImpl, view.replyMarkup);
+      return { handled: true, command: 'chatmedia', ok: true };
+    }
+
+    const res = await setChatAllowedMediaTypes(db, env, target, val === 'inherit' || val === 'default' ? null : val);
+    if (!res.updated) {
+      const msg =
+        res.reason === 'empty'
+          ? isVi
+            ? `❌ Chọn ít nhất 1 loại từ: <code>${VALID_CONTENT_TYPES.join(',')}</code> (hoặc <code>inherit</code>).`
+            : `❌ Choose at least 1 type from: <code>${VALID_CONTENT_TYPES.join(',')}</code> (or <code>inherit</code>).`
+          : s.toastChatNotFound;
+      await replyText(env, chatId, msg, fetchImpl);
+      return { handled: true, command: 'chatmedia', ok: false };
+    }
+    await replyText(
+      env,
+      chatId,
+      res.allowedMediaTypes === null
+        ? isVi
+          ? `↩️ <code>${escapeHtml(res.chatId)}</code> đã đặt về kế thừa.`
+          : `↩️ <code>${escapeHtml(res.chatId)}</code> reset to inherit.`
+        : isVi
+          ? `✅ <code>${escapeHtml(res.chatId)}</code> → <code>${escapeHtml(res.allowedMediaTypes)}</code>`
+          : `✅ <code>${escapeHtml(res.chatId)}</code> → <code>${escapeHtml(res.allowedMediaTypes)}</code>`,
+      fetchImpl
+    );
+    return { handled: true, command: 'chatmedia', ok: true, chatId: res.chatId, allowedMediaTypes: res.allowedMediaTypes };
+  }
+
   if (cmd === 'filter') {
     const target = args[0] ? args[0].trim().replace(/^@+/, '') : '';
     if (!target) {
@@ -3170,6 +3475,7 @@ export async function handleTelegramUpdate(
         `<b>🎛 Filters: @${escapeHtml(row.username)}</b>`,
         `• media: <code>${escapeHtml(row.mediaTypesOverride || 'default')}</code>`,
         `• reposts: <code>${row.includeReposts === null ? 'default' : row.includeReposts ? 'on' : 'off'}</code>`,
+        `• replies: <code>${row.includeReplies === null ? 'default' : row.includeReplies ? 'on' : 'off'}</code>`,
         `• quotes: <code>${row.includeQuotes === null ? 'default' : row.includeQuotes ? 'on' : 'off'}</code>`,
         `• allow: <code>${escapeHtml(row.keywordAllow?.length ? row.keywordAllow.join(', ') : '-')}</code>`,
         `• block: <code>${escapeHtml(row.keywordBlock?.length ? row.keywordBlock.join(', ') : '-')}</code>`,
@@ -3189,6 +3495,10 @@ export async function handleTelegramUpdate(
     } else if (sub === 'reposts') {
       await updateAccountFilters(db, row.accountKey, {
         includeReposts: val === 'on' || val === 'true' ? true : val === 'off' || val === 'false' ? false : null,
+      });
+    } else if (sub === 'replies') {
+      await updateAccountFilters(db, row.accountKey, {
+        includeReplies: val === 'on' || val === 'true' ? true : val === 'off' || val === 'false' ? false : null,
       });
     } else if (sub === 'quotes') {
       await updateAccountFilters(db, row.accountKey, {
@@ -3221,7 +3531,7 @@ export async function handleTelegramUpdate(
       const budget = new SubrequestBudget(Number(env.MAX_SUBREQUESTS_PER_RUN) || 40);
       const wrappedFetch = budget.wrapFetch(fetchImpl);
       try {
-        const allowedTypes = new Set(['photo', 'video', 'gif']);
+        const allowedTypes = new Set(VALID_CONTENT_TYPES);
         const includeQuoteMedia = String(env.INCLUDE_QUOTE_MEDIA || 'false').toLowerCase() === 'true';
         const tweet = await fetchSingleTweetWithFallback(link.username, link.tweetId, db, env, {
           allowedTypes,

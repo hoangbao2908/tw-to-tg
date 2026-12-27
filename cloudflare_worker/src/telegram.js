@@ -118,6 +118,8 @@ const STRINGS = {
     playFullVideo: '▶️ Play full video',
     downloadMp4: '⬇️ Download MP4',
     downloadHd: (size) => (size ? `⬇️ Download HD (${size})` : '⬇️ Download HD'),
+    listenOnX: '🎧 Listen on X',
+    voiceLabel: 'Voice',
     openOnX: '🔗 Open on X',
     openPhoto: '🖼️ Open original photo',
     originalDoc: '📎 Original uncompressed file',
@@ -133,6 +135,8 @@ const STRINGS = {
     playFullVideo: '▶️ Xem video đầy đủ',
     downloadMp4: '⬇️ Tải MP4',
     downloadHd: (size) => (size ? `⬇️ Tải bản HD (${size})` : '⬇️ Tải bản HD'),
+    listenOnX: '🎧 Nghe trên X',
+    voiceLabel: 'Voice',
     openOnX: '🔗 Mở trên X',
     openPhoto: '🖼️ Mở ảnh gốc',
     originalDoc: '📎 File gốc không nén',
@@ -155,6 +159,8 @@ export function buildCaption(tweet, note = '', mediaTypes = null, language = 'en
     if (types.has('photo')) icon = '📸';
     else if (types.has('video')) icon = '🎬';
     else if (types.has('gif')) icon = '🎞️';
+    else if (types.has('voice')) icon = '🎙️';
+    else if (types.has('text')) icon = '📝';
   }
 
   const ts = formatDate(tweet.createdTimestamp);
@@ -202,6 +208,45 @@ export function buildCaption(tweet, note = '', mediaTypes = null, language = 'en
     }
   }
   return best.length <= MAX_CAPTION_LEN ? best : `${header}\n\n${footer}`.slice(0, MAX_CAPTION_LEN);
+}
+
+const MAX_TEXT_MSG_LEN = 4096;
+
+export function buildTextPostMessage(tweet, { language = 'en', sensitiveMode = 'off' } = {}) {
+  const s = getStrings(language);
+  const ts = formatDate(tweet.createdTimestamp);
+  let header = `📝 <b>@${escapeHtml(tweet.username)}</b>${ts ? ` · ${ts}` : ''}`;
+  if (tweet.isRepost && tweet.authorUsername && tweet.authorUsername.toLowerCase() !== tweet.username.toLowerCase()) {
+    header += `\n🔁 ${s.repostedFrom} <b>@${escapeHtml(tweet.authorUsername)}</b>`;
+  }
+  const footer = `<a href="${escapeHtml(tweet.url)}">🔗 ${s.viewOriginal}</a>`;
+  const rawBody = String(tweet.text || '').trim();
+  const useSpoiler = sensitiveMode === 'on' && Boolean(tweet?.isSensitive);
+
+  const compose = (body) => {
+    const escaped = escapeHtml(body);
+    const bodyBlock = body ? `\n\n${useSpoiler ? `<tg-spoiler>${escaped}</tg-spoiler>` : escaped}` : '';
+    return `${header}${bodyBlock}\n\n${footer}`;
+  };
+
+  const full = compose(rawBody);
+  if (full.length <= MAX_TEXT_MSG_LEN) return full;
+
+  let lo = 0;
+  let hi = rawBody.length;
+  let best = compose('');
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const slice = rawBody.slice(0, mid).trimEnd() + (mid < rawBody.length ? '…' : '');
+    const candidate = compose(slice);
+    if (candidate.length <= MAX_TEXT_MSG_LEN) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best.length <= MAX_TEXT_MSG_LEN ? best : `${header}\n\n${footer}`.slice(0, MAX_TEXT_MSG_LEN);
 }
 
 function classifyTelegramError(status, description, method) {
@@ -1079,8 +1124,11 @@ async function deliverTweetToChat(
   };
 
   const photos = pendingMedia.filter((m) => m.type === 'photo');
-  const videos = pendingMedia.filter((m) => m.type === 'video');
+  const voiceLinkItems = pendingMedia.filter((m) => m.type === 'voice' && m.isLinkOnly);
+  const voiceVideoItems = pendingMedia.filter((m) => m.type === 'voice' && !m.isLinkOnly);
+  const videos = [...pendingMedia.filter((m) => m.type === 'video'), ...voiceVideoItems];
   const gifs = pendingMedia.filter((m) => m.type === 'gif');
+  const textItems = pendingMedia.filter((m) => m.type === 'text');
 
   // 3-Tier Lazy Probe for videos (v0.9.0)
   const readyVideos = [];
@@ -1659,6 +1707,65 @@ async function deliverTweetToChat(
       if (isCriticalOrStopError(err)) throw err;
       failed.push({
         mediaId: g.mediaId,
+        errorCode: err?.errorCode || ErrorCodes.TG_400_BAD_MEDIA,
+        error: redactSecrets(err.message, { TELEGRAM_BOT_TOKEN: botToken }),
+      });
+    }
+  }
+
+  // 4) Voice / X Space link-only cards -> sendMessage with inline Listen on X button
+  for (const vi of voiceLinkItems) {
+    try {
+      await pace();
+      const listenUrl = vi.url || tweet.url;
+      const caption = buildCaption(tweet, `🎙 ${s.voiceLabel}`, new Set(['voice']), lang, { includeAltText });
+      const payload = {
+        chat_id: target.chatId,
+        text: caption,
+        parse_mode: 'HTML',
+        disable_web_page_preview: true,
+        reply_markup: {
+          inline_keyboard: [[{ text: s.listenOnX, url: listenUrl }]],
+        },
+      };
+      if (target.threadId) payload.message_thread_id = target.threadId;
+      await callTelegram(botToken, 'sendMessage', payload, fetchImpl, false, { apiBaseUrl });
+      markSentTime();
+      delivered[vi.mediaId] = 'link';
+      mainCaptionSent = true;
+    } catch (err) {
+      if (isCriticalOrStopError(err)) throw err;
+      failed.push({
+        mediaId: vi.mediaId,
+        errorCode: err?.errorCode || ErrorCodes.TG_400_BAD_MEDIA,
+        error: redactSecrets(err.message, { TELEGRAM_BOT_TOKEN: botToken }),
+      });
+    }
+  }
+
+  // 5) Text-only tweets -> sendMessage (<= 4096 chars + <tg-spoiler> when sensitiveMode='on')
+  for (const ti of textItems) {
+    try {
+      await pace();
+      const textMsg = buildTextPostMessage(tweet, {
+        language: lang,
+        sensitiveMode: useSpoiler ? 'on' : 'off',
+      });
+      const payload = {
+        chat_id: target.chatId,
+        text: textMsg,
+        parse_mode: 'HTML',
+        disable_web_page_preview: true,
+      };
+      if (target.threadId) payload.message_thread_id = target.threadId;
+      await callTelegram(botToken, 'sendMessage', payload, fetchImpl, false, { apiBaseUrl });
+      markSentTime();
+      delivered[ti.mediaId] = 'sent';
+      mainCaptionSent = true;
+    } catch (err) {
+      if (isCriticalOrStopError(err)) throw err;
+      failed.push({
+        mediaId: ti.mediaId,
         errorCode: err?.errorCode || ErrorCodes.TG_400_BAD_MEDIA,
         error: redactSecrets(err.message, { TELEGRAM_BOT_TOKEN: botToken }),
       });

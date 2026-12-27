@@ -1,4 +1,9 @@
-import { isNewerId } from './providers/contract.js';
+import {
+  DEFAULT_CONTENT_TYPES,
+  VALID_CONTENT_TYPES,
+  isNewerId,
+  parseContentTypes,
+} from './providers/contract.js';
 import {
   DEFAULT_POLL_INTERVAL_SEC,
   clampPollIntervalSec,
@@ -15,7 +20,7 @@ const RETRY_BACKOFF_MINUTES = [5, 15, 30, 60, 120];
 const initializedDbs = new WeakSet();
 const D1_RAW = Symbol('d1_raw');
 
-export const EXPECTED_SCHEMA_VERSION = '6';
+export const EXPECTED_SCHEMA_VERSION = '7';
 
 /**
  * Lightweight D1 wrapper that accumulates real meta.rows_written / meta.rows_read
@@ -104,7 +109,8 @@ export const SCHEMA_STATEMENTS = [
     next_scheduled_poll_at TEXT,
     last_new_tweet_at TEXT,
     empty_polls_streak INTEGER NOT NULL DEFAULT 0,
-    adaptive_interval_sec INTEGER
+    adaptive_interval_sec INTEGER,
+    include_replies INTEGER
   )`,
   `CREATE INDEX IF NOT EXISTS idx_accounts_next_sched
     ON accounts (is_monitored, status, next_scheduled_poll_at)`,
@@ -128,7 +134,8 @@ export const SCHEMA_STATEMENTS = [
     allowed_accounts_json TEXT,
     added_at TEXT NOT NULL,
     thread_id INTEGER,
-    topic_title TEXT
+    topic_title TEXT,
+    allowed_media_types TEXT
   )`,
   `CREATE TABLE IF NOT EXISTS sent_media (
     tweet_id TEXT NOT NULL,
@@ -399,6 +406,7 @@ function formatAccountRow(row) {
     sensitiveMode: normalizeSensitiveMode(row.sensitive_mode),
     mediaTypesOverride: row.media_types_override || null,
     includeReposts: row.include_reposts === null || row.include_reposts === undefined ? null : Number(row.include_reposts) === 1,
+    includeReplies: row.include_replies === null || row.include_replies === undefined ? null : Number(row.include_replies) === 1,
     includeQuotes: row.include_quotes === null || row.include_quotes === undefined ? null : Number(row.include_quotes) === 1,
     keywordAllow: row.keyword_allow_json ? parseKeywordList(row.keyword_allow_json) : null,
     keywordBlock: row.keyword_block_json ? parseKeywordList(row.keyword_block_json) : null,
@@ -474,10 +482,12 @@ async function ensureAdditiveColumns(db) {
     ['last_new_tweet_at', 'TEXT'],
     ['empty_polls_streak', 'INTEGER NOT NULL DEFAULT 0'],
     ['adaptive_interval_sec', 'INTEGER'],
+    ['include_replies', 'INTEGER'],
   ];
   const chatCols = [
     ['thread_id', 'INTEGER'],
     ['topic_title', 'TEXT'],
+    ['allowed_media_types', 'TEXT'],
   ];
   const backfillCols = [
     ['notify_chat_id', 'TEXT'],
@@ -1852,6 +1862,77 @@ export async function listAccountSensitiveOverrides(db) {
   }));
 }
 
+export function normalizeContentTypeList(rawOrArray) {
+  const validSet = new Set(VALID_CONTENT_TYPES);
+  const items = Array.isArray(rawOrArray)
+    ? rawOrArray
+    : rawOrArray instanceof Set
+      ? [...rawOrArray]
+      : String(rawOrArray || '').split(',');
+  const chosen = new Set();
+  for (const item of items) {
+    const clean = String(item || '').trim().toLowerCase();
+    if (validSet.has(clean)) chosen.add(clean);
+  }
+  return VALID_CONTENT_TYPES.filter((t) => chosen.has(t));
+}
+
+export async function getDefaultMediaTypes(db, env) {
+  if (db) {
+    const fromDb = await getSetting(db, 'default_media_types');
+    if (fromDb) return parseContentTypes(fromDb, DEFAULT_CONTENT_TYPES);
+  }
+  return parseContentTypes(env?.MEDIA_TYPES, DEFAULT_CONTENT_TYPES);
+}
+
+export async function setDefaultMediaTypes(db, rawOrArray) {
+  const normalized = normalizeContentTypeList(rawOrArray);
+  if (!normalized.length) return { updated: false, reason: 'empty' };
+  const csv = normalized.join(',');
+  await setSetting(db, 'default_media_types', csv);
+  return { updated: true, types: normalized, csv };
+}
+
+export async function setChatAllowedMediaTypes(db, env, rawChatId, typesOrNull) {
+  const chat = await getRecipientChat(db, env, rawChatId);
+  if (!chat) return { updated: false, reason: 'chat_not_found' };
+  if (typesOrNull === null || typesOrNull === undefined || String(typesOrNull).trim().toLowerCase() === 'inherit') {
+    await db
+      .prepare('UPDATE recipient_chats SET allowed_media_types = NULL WHERE chat_id = ?')
+      .bind(chat.chatId)
+      .run();
+    return { updated: true, chatId: chat.chatId, allowedMediaTypes: null };
+  }
+  const normalized = normalizeContentTypeList(typesOrNull);
+  if (!normalized.length) {
+    return { updated: false, reason: 'empty' };
+  }
+  const csv = normalized.join(',');
+  await db
+    .prepare('UPDATE recipient_chats SET allowed_media_types = ? WHERE chat_id = ?')
+    .bind(csv, chat.chatId)
+    .run();
+  return { updated: true, chatId: chat.chatId, allowedMediaTypes: csv, types: normalized };
+}
+
+export function resolveChatMediaTypes(chatRow, accountRow, globalDefaultTypes = new Set(DEFAULT_CONTENT_TYPES)) {
+  const baseGlobal =
+    globalDefaultTypes instanceof Set && globalDefaultTypes.size
+      ? globalDefaultTypes
+      : parseContentTypes(globalDefaultTypes, DEFAULT_CONTENT_TYPES);
+  if (chatRow?.allowedMediaTypes) {
+    return parseContentTypes(chatRow.allowedMediaTypes, [...baseGlobal]);
+  }
+  if (chatRow?.allowed_media_types) {
+    return parseContentTypes(chatRow.allowed_media_types, [...baseGlobal]);
+  }
+  const accOverride = accountRow?.mediaTypesOverride ?? accountRow?.media_types_override;
+  if (accOverride) {
+    return parseContentTypes(accOverride, [...baseGlobal]);
+  }
+  return new Set(baseGlobal);
+}
+
 export async function updateAccountFilters(db, accountKeyOrUsername, patch = {}) {
   const row = await resolveAccountRow(db, accountKeyOrUsername);
   if (!row) return { updated: false };
@@ -1859,7 +1940,7 @@ export async function updateAccountFilters(db, accountKeyOrUsername, patch = {})
     await db
       .prepare(
         `UPDATE accounts
-         SET media_types_override = NULL, include_reposts = NULL, include_quotes = NULL,
+         SET media_types_override = NULL, include_reposts = NULL, include_replies = NULL, include_quotes = NULL,
              keyword_allow_json = NULL, keyword_block_json = NULL
          WHERE account_key = ?`
       )
@@ -1875,6 +1956,14 @@ export async function updateAccountFilters(db, accountKeyOrUsername, patch = {})
       : patch.includeReposts === null
         ? null
         : patch.includeReposts
+          ? 1
+          : 0;
+  const nextReplies =
+    patch.includeReplies === undefined
+      ? row.include_replies
+      : patch.includeReplies === null
+        ? null
+        : patch.includeReplies
           ? 1
           : 0;
   const nextQuotes =
@@ -1901,11 +1990,11 @@ export async function updateAccountFilters(db, accountKeyOrUsername, patch = {})
   await db
     .prepare(
       `UPDATE accounts
-       SET media_types_override = ?, include_reposts = ?, include_quotes = ?,
+       SET media_types_override = ?, include_reposts = ?, include_replies = ?, include_quotes = ?,
            keyword_allow_json = ?, keyword_block_json = ?
        WHERE account_key = ?`
     )
-    .bind(nextMedia, nextReposts, nextQuotes, nextAllow, nextBlock, row.accountKey)
+    .bind(nextMedia, nextReposts, nextReplies, nextQuotes, nextAllow, nextBlock, row.accountKey)
     .run();
 
   return { updated: true, account: await resolveAccountRow(db, row.accountKey) };
@@ -1925,8 +2014,8 @@ export async function getEffectiveRecipients(db, env) {
 export async function listRecipientChats(db, env, { includeDisabled = false } = {}) {
   await seedRecipientsIfNeeded(db, env);
   const sql = includeDisabled
-    ? 'SELECT chat_id, title, chat_type, status, allowed_accounts_json, added_at, thread_id, topic_title FROM recipient_chats ORDER BY added_at ASC, chat_id ASC'
-    : "SELECT chat_id, title, chat_type, status, allowed_accounts_json, added_at, thread_id, topic_title FROM recipient_chats WHERE status = 'active' ORDER BY added_at ASC, chat_id ASC";
+    ? 'SELECT chat_id, title, chat_type, status, allowed_accounts_json, added_at, thread_id, topic_title, allowed_media_types FROM recipient_chats ORDER BY added_at ASC, chat_id ASC'
+    : "SELECT chat_id, title, chat_type, status, allowed_accounts_json, added_at, thread_id, topic_title, allowed_media_types FROM recipient_chats WHERE status = 'active' ORDER BY added_at ASC, chat_id ASC";
   const res = await db.prepare(sql).all();
   return (res?.results || []).map((r) => {
     const parsed = parseRecipientTarget(r.chat_id);
@@ -1940,6 +2029,7 @@ export async function listRecipientChats(db, env, { includeDisabled = false } = 
       chatType: r.chat_type || null,
       status: r.status || 'active',
       allowedAccounts: parseAllowedAccounts(r.allowed_accounts_json),
+      allowedMediaTypes: r.allowed_media_types ? String(r.allowed_media_types) : null,
       addedAt: r.added_at || null,
     };
   });
@@ -1951,7 +2041,7 @@ export async function getRecipientChat(db, env, rawChatId) {
   if (!clean) return null;
   const r = await db
     .prepare(
-      'SELECT chat_id, title, chat_type, status, allowed_accounts_json, added_at, thread_id, topic_title FROM recipient_chats WHERE chat_id = ? LIMIT 1'
+      'SELECT chat_id, title, chat_type, status, allowed_accounts_json, added_at, thread_id, topic_title, allowed_media_types FROM recipient_chats WHERE chat_id = ? LIMIT 1'
     )
     .bind(clean)
     .first();
@@ -1967,6 +2057,7 @@ export async function getRecipientChat(db, env, rawChatId) {
     chatType: r.chat_type || null,
     status: r.status || 'active',
     allowedAccounts: parseAllowedAccounts(r.allowed_accounts_json),
+    allowedMediaTypes: r.allowed_media_types ? String(r.allowed_media_types) : null,
     addedAt: r.added_at || null,
   };
 }
@@ -2186,6 +2277,7 @@ export async function listAccountsMap(db) {
       sensitiveMode: normalizeSensitiveMode(r.sensitive_mode),
       mediaTypesOverride: r.media_types_override || null,
       includeReposts: r.include_reposts === null || r.include_reposts === undefined ? null : Number(r.include_reposts) === 1,
+      includeReplies: r.include_replies === null || r.include_replies === undefined ? null : Number(r.include_replies) === 1,
       includeQuotes: r.include_quotes === null || r.include_quotes === undefined ? null : Number(r.include_quotes) === 1,
       keywordAllow: r.keyword_allow_json ? parseKeywordList(r.keyword_allow_json) : null,
       keywordBlock: r.keyword_block_json ? parseKeywordList(r.keyword_block_json) : null,
@@ -2251,14 +2343,22 @@ export async function getPendingMediaByChat(
   db,
   tweet,
   recipients,
-  { mode = 'poll', includeBaseline = false, force = false } = {}
+  { mode = 'poll', includeBaseline = false, force = false, chatMediaTypesMap = null } = {}
 ) {
   const map = {};
   if (!recipients?.length || !tweet?.media?.length) return map;
 
+  const getAllowedForChat = (cid) => {
+    if (!chatMediaTypesMap) return null;
+    const val = chatMediaTypesMap instanceof Map ? chatMediaTypesMap.get(cid) : chatMediaTypesMap[cid];
+    return val instanceof Set ? val : null;
+  };
+
   if (force && mode === 'backfill') {
     for (const cid of recipients) {
-      map[cid] = [...tweet.media];
+      const allowed = getAllowedForChat(cid);
+      const filtered = allowed ? tweet.media.filter((m) => allowed.has(m.type)) : [...tweet.media];
+      if (filtered.length) map[cid] = filtered;
     }
     return map;
   }
@@ -2274,13 +2374,13 @@ export async function getPendingMediaByChat(
   }
 
   for (const cid of recipients) {
+    const allowed = getAllowedForChat(cid);
     const pending = [];
     for (const m of tweet.media) {
+      if (allowed && !allowed.has(m.type)) continue;
       const exact = statusLookup.get(`${m.mediaId}|${cid}`);
       const wildcard = statusLookup.get(`${m.mediaId}|*`);
       if (mode === 'backfill' || includeBaseline) {
-        // On backfill, check ONLY exact chat_id when concrete chat is targeted so legacy wildcard '*'
-        // rows never permanently block concrete channels from backfilling missed media.
         const st = cid !== '*' ? exact || null : wildcard || null;
         if (st !== 'sent' && st !== 'link') pending.push(m);
       } else {
@@ -3542,8 +3642,8 @@ function buildRestoreUpsertStatements(db, payload, ts) {
             sensitive_mode, media_types_override, include_reposts, include_quotes,
             keyword_allow_json, keyword_block_json,
             poll_mode, poll_interval_sec, next_scheduled_poll_at, last_new_tweet_at,
-            empty_polls_streak, adaptive_interval_sec
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            empty_polls_streak, adaptive_interval_sec, include_replies
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(account_key) DO UPDATE SET
             username = excluded.username,
             x_user_id = excluded.x_user_id,
@@ -3571,7 +3671,8 @@ function buildRestoreUpsertStatements(db, payload, ts) {
             next_scheduled_poll_at = excluded.next_scheduled_poll_at,
             last_new_tweet_at = excluded.last_new_tweet_at,
             empty_polls_streak = excluded.empty_polls_streak,
-            adaptive_interval_sec = excluded.adaptive_interval_sec`
+            adaptive_interval_sec = excluded.adaptive_interval_sec,
+            include_replies = excluded.include_replies`
         )
         .bind(
           normUser(row.account_key),
@@ -3603,7 +3704,8 @@ function buildRestoreUpsertStatements(db, payload, ts) {
           Math.max(0, Number(row.empty_polls_streak) || 0),
           row.adaptive_interval_sec === undefined || row.adaptive_interval_sec === null
             ? null
-            : Number(row.adaptive_interval_sec) || null
+            : Number(row.adaptive_interval_sec) || null,
+          row.include_replies === undefined || row.include_replies === null ? null : Number(row.include_replies) ? 1 : 0
         )
     );
   }
@@ -3612,8 +3714,8 @@ function buildRestoreUpsertStatements(db, payload, ts) {
     stmts.push(
       db
         .prepare(
-          `INSERT INTO recipient_chats (chat_id, title, chat_type, status, allowed_accounts_json, added_at, thread_id, topic_title)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO recipient_chats (chat_id, title, chat_type, status, allowed_accounts_json, added_at, thread_id, topic_title, allowed_media_types)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(chat_id) DO UPDATE SET
              title = excluded.title,
              chat_type = excluded.chat_type,
@@ -3621,7 +3723,8 @@ function buildRestoreUpsertStatements(db, payload, ts) {
              allowed_accounts_json = excluded.allowed_accounts_json,
              added_at = excluded.added_at,
              thread_id = excluded.thread_id,
-             topic_title = excluded.topic_title`
+             topic_title = excluded.topic_title,
+             allowed_media_types = excluded.allowed_media_types`
         )
         .bind(
           String(row.chat_id),
@@ -3631,7 +3734,8 @@ function buildRestoreUpsertStatements(db, payload, ts) {
           row.allowed_accounts_json || null,
           row.added_at || ts,
           row.thread_id ?? null,
-          row.topic_title || null
+          row.topic_title || null,
+          row.allowed_media_types ? String(row.allowed_media_types) : null
         )
     );
   }

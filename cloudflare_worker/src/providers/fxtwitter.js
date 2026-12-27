@@ -1,6 +1,8 @@
 import { ErrorCodes, computeBackoffMs, fetchWithTimeout, parseRetryAfterSeconds, sleep } from '../retry.js';
 import {
+  attachVoiceOrTextItems,
   buildNormalizedTweet,
+  detectNativeMediaPresence,
   isNewerId,
   normalizeMediaItem,
   normalizePhotoUrl,
@@ -99,7 +101,9 @@ export function parseFxTwitterStatus(
   const tweetId = String(raw.id || '').trim();
   if (!tweetId) return null;
 
-  const media = extractFxMediaItems(raw.media, allowedTypes, false);
+  const hasAnyNativeMedia =
+    detectNativeMediaPresence(raw) || Boolean(includeQuoteMedia && raw.quote && detectNativeMediaPresence(raw.quote));
+  let media = extractFxMediaItems(raw.media, allowedTypes, false);
   if (includeQuoteMedia && raw.quote?.media) {
     const existingIds = new Set(media.map((m) => m.mediaId));
     for (const qm of extractFxMediaItems(raw.quote.media, allowedTypes, true)) {
@@ -109,15 +113,18 @@ export function parseFxTwitterStatus(
       }
     }
   }
-  if (!media.length) return null;
 
   const authorUsername = String(raw.author?.screen_name || '').trim() || monitoredUsername;
   const authorId = raw.author?.id ? String(raw.author.id).trim() : null;
   const isRepost = Boolean(raw.reposted_by);
+  const isReply = Boolean(raw.replying_to || raw.in_reply_to_status_id || raw.in_reply_to_screen_name);
   const pinned = Boolean(isPinned || raw.pinned || raw.is_pinned);
   const isSensitive = Boolean(raw.possibly_sensitive);
   const text = String(raw.text || raw.raw_text?.text || '');
   const url = String(raw.url || `https://x.com/${authorUsername}/status/${tweetId}`);
+
+  media = attachVoiceOrTextItems({ media, raw, tweetUrl: url, text, allowedTypes, hasAnyNativeMedia });
+  if (!media.length) return null;
 
   return buildNormalizedTweet({
     tweetId,
@@ -128,6 +135,7 @@ export function parseFxTwitterStatus(
     url,
     createdTimestamp: Number(raw.created_timestamp) || 0,
     isRepost,
+    isReply,
     isPinned: pinned,
     isSensitive,
     provider,
@@ -546,7 +554,9 @@ export async function fetchUserMediaWithCursor(username, options = {}) {
 
   const attemptTarget = async (upstream, handleOrId, onRetryableError = null, { overrideMaxAttempts = null } = {}) => {
     const effAttempts = overrideMaxAttempts !== null ? overrideMaxAttempts : maxAttempts;
-    if (includeReposts) {
+    const needsStatuses =
+      includeReposts || Boolean(allowedTypes?.has('text')) || Boolean(allowedTypes?.has('voice'));
+    if (needsStatuses) {
       try {
         return await fetchEndpointWithCursor(upstream, handleOrId, username, 'statuses', {
           maxPages,

@@ -1,5 +1,11 @@
 import { ErrorCodes, fetchWithTimeout } from '../retry.js';
-import { buildNormalizedTweet, normalizeMediaItem, tweetIdBigInt } from './contract.js';
+import {
+  attachVoiceOrTextItems,
+  buildNormalizedTweet,
+  detectNativeMediaPresence,
+  normalizeMediaItem,
+  tweetIdBigInt,
+} from './contract.js';
 
 const USER_AGENT = 'Mozilla/5.0 (compatible; TwitterHarvestWorker/2.0)';
 const TWEET_RESULT_BASE = 'https://cdn.syndication.twimg.com/tweet-result';
@@ -80,16 +86,18 @@ export function parseSyndicationTweet(
   const tweetId = String(raw.id_str || raw.id || '').trim();
   if (!tweetId) return null;
 
+  const quoted = raw.quoted_tweet || raw.quoted_status;
+  const hasAnyNativeMedia =
+    detectNativeMediaPresence(raw) || Boolean(includeQuoteMedia && quoted && detectNativeMediaPresence(quoted));
   const rawMedia =
     Array.isArray(raw.mediaDetails) && raw.mediaDetails.length
       ? raw.mediaDetails
       : Array.isArray(raw.extended_entities?.media)
         ? raw.extended_entities.media
         : [];
-  const media = extractSyndicationMedia(rawMedia, allowedTypes, false);
+  let media = extractSyndicationMedia(rawMedia, allowedTypes, false);
 
   if (includeQuoteMedia) {
-    const quoted = raw.quoted_tweet || raw.quoted_status;
     const quotedMedia =
       Array.isArray(quoted?.mediaDetails) && quoted.mediaDetails.length
         ? quoted.mediaDetails
@@ -104,21 +112,27 @@ export function parseSyndicationTweet(
       }
     }
   }
-  if (!media.length) return null;
 
   const authorUsername = String(raw.user?.screen_name || '').trim() || monitoredUsername;
   const authorId = raw.user?.id_str ? String(raw.user.id_str).trim() : null;
   const createdTimestamp = raw.created_at ? Math.floor(Date.parse(raw.created_at) / 1000) || 0 : 0;
+  const text = String(raw.full_text || raw.text || '');
+  const tweetUrl = `https://x.com/${authorUsername}/status/${tweetId}`;
+  const isReply = Boolean(raw.in_reply_to_status_id_str || raw.in_reply_to_status_id || raw.in_reply_to_screen_name);
+
+  media = attachVoiceOrTextItems({ media, raw, tweetUrl, text, allowedTypes, hasAnyNativeMedia });
+  if (!media.length) return null;
 
   return buildNormalizedTweet({
     tweetId,
     username: monitoredUsername || authorUsername,
     authorUsername,
     authorId,
-    text: String(raw.full_text || raw.text || ''),
-    url: `https://x.com/${authorUsername}/status/${tweetId}`,
+    text,
+    url: tweetUrl,
     createdTimestamp,
     isRepost: Boolean(raw.retweeted_status),
+    isReply,
     isPinned: false,
     isSensitive: Boolean(raw.possibly_sensitive),
     provider,

@@ -10,6 +10,10 @@ import {
 } from './fx.js';
 import { createLogger, sendAdminAlert } from './logger.js';
 import {
+  DEFAULT_CONTENT_TYPES,
+  parseContentTypes,
+} from './providers/contract.js';
+import {
   areAllTimelineProvidersOpen,
   fetchSingleTweetDetailed,
   fetchSingleTweetWithFallback,
@@ -47,6 +51,7 @@ import {
   getActiveBackfillJobs,
   getCircuitState,
   getDeadLetterCount,
+  getDefaultMediaTypes,
   getDuePendingTweets,
   getDueRetryItems,
   getEffectiveAccounts,
@@ -90,6 +95,7 @@ import {
   releasePendingTweetClaim,
   releasePollLock,
   resolveAccountRow,
+  resolveChatMediaTypes,
   restoreBackup,
   runPeriodicMaintenance,
   touchAccountChecked,
@@ -227,9 +233,10 @@ function matchesKeywordFilters(tweet, accountObj) {
   return true;
 }
 
-function filterTweetForAccount(tweet, accountObj, allowedTypes, includeReposts, includeQuotes) {
+function filterTweetForAccount(tweet, accountObj, allowedTypes, includeReposts, includeQuotes, includeReplies = false) {
   if (!tweet) return null;
   if (tweet.isRepost && !includeReposts) return null;
+  if (tweet.isReply && !includeReplies) return null;
   if (!matchesKeywordFilters(tweet, accountObj)) return null;
   const media = (tweet.media || []).filter((m) => {
     if (!allowedTypes.has(m.type)) return false;
@@ -240,15 +247,36 @@ function filterTweetForAccount(tweet, accountObj, allowedTypes, includeReposts, 
   return { ...tweet, media };
 }
 
-function parseMediaTypes(raw) {
-  const valid = new Set(['photo', 'video', 'gif']);
-  const chosen = new Set(
-    String(raw || 'photo,video,gif')
-      .split(',')
-      .map((s) => s.trim().toLowerCase())
-      .filter((s) => valid.has(s))
-  );
-  return chosen.size ? chosen : valid;
+function resolveIncludeReplies(accountObj, env) {
+  if (accountObj?.includeReplies !== null && accountObj?.includeReplies !== undefined) {
+    return Boolean(accountObj.includeReplies);
+  }
+  return parseBoolEnv(env?.INCLUDE_REPLIES, false);
+}
+
+function resolveEffectiveChatTypesForAccount(activeRecipientRows, targetChatIds, accountRow, globalDefaultTypes) {
+  const baseDefault =
+    globalDefaultTypes instanceof Set && globalDefaultTypes.size
+      ? globalDefaultTypes
+      : new Set(DEFAULT_CONTENT_TYPES);
+  const byId = new Map((activeRecipientRows || []).map((c) => [String(c.chatId), c]));
+  const chatMediaTypesMap = {};
+  const unionTypes = new Set();
+
+  for (const cid of targetChatIds || []) {
+    const resolved = resolveChatMediaTypes(byId.get(String(cid)) || null, accountRow, baseDefault);
+    chatMediaTypesMap[cid] = resolved;
+    for (const t of resolved) unionTypes.add(t);
+  }
+
+  if (!unionTypes.size) {
+    const accTypes = accountRow?.mediaTypesOverride
+      ? parseContentTypes(accountRow.mediaTypesOverride, [...baseDefault])
+      : baseDefault;
+    for (const t of accTypes) unionTypes.add(t);
+  }
+
+  return { unionTypes, chatMediaTypesMap };
 }
 
 function newerId(a, b) {
@@ -406,7 +434,10 @@ export async function processRetryQueue(
     maxLargeVideoUploads: effVideoConfig.maxLargeUploadsPerRun,
   };
   const includeAltText = parseBoolEnv(env.INCLUDE_ALT_TEXT, false);
-  const allowedTypes = parseMediaTypes(env.MEDIA_TYPES);
+  const defaultMediaTypes = runContext?.defaultMediaTypes ?? (await getDefaultMediaTypes(db, env));
+  const activeRecipientRows = Array.isArray(runContext?.activeRecipients)
+    ? runContext.activeRecipients
+    : await listRecipientChats(db, env, { includeDisabled: false });
   const wrappedFetch = budget ? budget.wrapFetch(fetchImpl) : fetchImpl;
 
   let processed = 0;
@@ -428,8 +459,19 @@ export async function processRetryQueue(
     const accKey = item.accountKey || tweet.username;
     const accountRow = await resolveAccountRow(db, accKey);
     const sensitiveMode = await getEffectiveSensitiveMode(db, env, accountRow);
-    const recipients = await getRecipientsForAccount(db, env, accKey);
-    const pendingByChat = await getPendingMediaByChat(db, tweet, recipients, { mode: 'backfill' });
+    const recipients = activeRecipientRows
+      .filter((c) => c.allowedAccounts === null || (accKey && c.allowedAccounts.includes(normUser(accKey))))
+      .map((c) => c.chatId);
+    const { chatMediaTypesMap } = resolveEffectiveChatTypesForAccount(
+      activeRecipientRows,
+      recipients,
+      accountRow,
+      defaultMediaTypes
+    );
+    const pendingByChat = await getPendingMediaByChat(db, tweet, recipients, {
+      mode: 'backfill',
+      chatMediaTypesMap,
+    });
     if (!Object.keys(pendingByChat).length) {
       await deleteRetryItem(db, item.tweetId);
       continue;
@@ -582,12 +624,24 @@ export async function processPendingHydrations(
         continue;
       }
 
-      const recipients = await getRecipientsForAccount(db, env, accountRow.accountKey);
+      const defaultMediaTypes = runContext?.defaultMediaTypes ?? (await getDefaultMediaTypes(db, env));
+      const activeRecipientRows = Array.isArray(runContext?.activeRecipients)
+        ? runContext.activeRecipients
+        : await listRecipientChats(db, env, { includeDisabled: false });
+      const recipients = activeRecipientRows
+        .filter((c) => c.allowedAccounts === null || (accountRow.accountKey && c.allowedAccounts.includes(accountRow.accountKey)))
+        .map((c) => c.chatId);
       if (!recipients.length) {
         continue;
       }
 
-      const allowedTypes = parseMediaTypes(accountRow.mediaTypesOverride || env.MEDIA_TYPES);
+      const { unionTypes: allowedTypes, chatMediaTypesMap } = resolveEffectiveChatTypesForAccount(
+        activeRecipientRows,
+        recipients,
+        accountRow,
+        defaultMediaTypes
+      );
+      const includeReplies = resolveIncludeReplies(accountRow, env);
       const includeReposts =
         accountRow.includeReposts !== null && accountRow.includeReposts !== undefined
           ? accountRow.includeReposts
@@ -632,7 +686,7 @@ export async function processPendingHydrations(
       }
 
       hydrated++;
-      const tweet = filterTweetForAccount(hydrateRes.tweet, accountRow, allowedTypes, includeReposts, includeQuotes);
+      const tweet = filterTweetForAccount(hydrateRes.tweet, accountRow, allowedTypes, includeReposts, includeQuotes, includeReplies);
       if (!tweet) {
         await deletePendingTweet(db, item.tweetId);
         shouldReleaseClaim = false;
@@ -640,7 +694,10 @@ export async function processPendingHydrations(
         continue;
       }
 
-      const pendingByChat = await getPendingMediaByChat(db, tweet, recipients, { mode: 'poll' });
+      const pendingByChat = await getPendingMediaByChat(db, tweet, recipients, {
+        mode: 'poll',
+        chatMediaTypesMap,
+      });
       if (!Object.keys(pendingByChat).length) {
         await deletePendingTweet(db, item.tweetId);
         shouldReleaseClaim = false;
@@ -776,7 +833,8 @@ export async function processBackfillJob(
   const startMs = Date.now();
   const accountKey = job.account_key || normUser(job.username);
   const accountRow = await resolveAccountRow(db, accountKey);
-  const allowedTypes = parseMediaTypes(accountRow?.mediaTypesOverride || env.MEDIA_TYPES);
+  const defaultMediaTypes = runContext?.defaultMediaTypes ?? (await getDefaultMediaTypes(db, env));
+  const includeReplies = resolveIncludeReplies(accountRow, env);
   const includeReposts =
     accountRow?.includeReposts !== null && accountRow?.includeReposts !== undefined
       ? accountRow.includeReposts
@@ -798,12 +856,18 @@ export async function processBackfillJob(
     largeVideoUploads: 0,
     maxLargeVideoUploads: effVideoConfig.maxLargeUploadsPerRun,
   };
-  const recipients = Array.isArray(runContext?.activeRecipients)
+  const recipientDetails = Array.isArray(runContext?.activeRecipients)
     ? runContext.activeRecipients
-        .filter((c) => c.allowedAccounts === null || (accountKey && c.allowedAccounts.includes(accountKey)))
-        .map((c) => c.chatId)
-    : await getRecipientsForAccount(db, env, accountKey);
-  const recipientDetails = await listRecipientChats(db, env, { includeDisabled: false }).catch(() => []);
+    : await listRecipientChats(db, env, { includeDisabled: false }).catch(() => []);
+  const recipients = recipientDetails
+    .filter((c) => c.allowedAccounts === null || (accountKey && c.allowedAccounts.includes(accountKey)))
+    .map((c) => c.chatId);
+  const { unionTypes: allowedTypes, chatMediaTypesMap } = resolveEffectiveChatTypesForAccount(
+    recipientDetails,
+    recipients,
+    accountRow,
+    defaultMediaTypes
+  );
   const recipientLabelMap = new Map(
     recipientDetails.map((c) => [String(c.chatId), c.topicTitle ? `${c.title || c.chatId} › ${c.topicTitle}` : c.title || String(c.chatId)])
   );
@@ -912,7 +976,7 @@ export async function processBackfillJob(
     let filtered = 0;
     let nsfw = 0;
     for (const rawTweet of rawTweets || []) {
-      const t = filterTweetForAccount(rawTweet, accountRow, allowedTypes, includeReposts, includeQuotes);
+      const t = filterTweetForAccount(rawTweet, accountRow, allowedTypes, includeReposts, includeQuotes, includeReplies);
       if (!t) {
         filtered++;
         continue;
@@ -921,6 +985,7 @@ export async function processBackfillJob(
         mode: 'backfill',
         includeBaseline,
         force: forceResend,
+        chatMediaTypesMap,
       });
       if (!Object.keys(pendingByChat).length) {
         alreadySent++;
@@ -1274,7 +1339,8 @@ export async function pollAccount(
     };
   };
 
-  const allowedTypes = parseMediaTypes(accountRow?.mediaTypesOverride || env.MEDIA_TYPES);
+  const defaultMediaTypes = runContext?.defaultMediaTypes ?? (await getDefaultMediaTypes(db, env));
+  const includeReplies = resolveIncludeReplies(accountRow, env);
   const includeReposts =
     accountRow?.includeReposts !== null && accountRow?.includeReposts !== undefined
       ? accountRow.includeReposts
@@ -1296,11 +1362,18 @@ export async function pollAccount(
     largeVideoUploads: 0,
     maxLargeVideoUploads: effVideoConfig.maxLargeUploadsPerRun,
   };
-  const recipients = Array.isArray(runContext?.activeRecipients)
+  const activeRecipientRows = Array.isArray(runContext?.activeRecipients)
     ? runContext.activeRecipients
-        .filter((c) => c.allowedAccounts === null || (accountKey && c.allowedAccounts.includes(accountKey)))
-        .map((c) => c.chatId)
-    : await getRecipientsForAccount(db, env, accountKey);
+    : await listRecipientChats(db, env, { includeDisabled: false });
+  const recipients = activeRecipientRows
+    .filter((c) => c.allowedAccounts === null || (accountKey && c.allowedAccounts.includes(accountKey)))
+    .map((c) => c.chatId);
+  const { unionTypes: allowedTypes, chatMediaTypesMap } = resolveEffectiveChatTypesForAccount(
+    activeRecipientRows,
+    recipients,
+    accountRow,
+    defaultMediaTypes
+  );
   const noRecipients = recipients.length === 0;
   const maxPages = Math.max(1, Number(env.MAX_PAGES_PER_POLL) || 1);
   const maxTweets = Math.max(1, Number(env.MAX_TWEETS_PER_RUN) || 5);
@@ -1440,9 +1513,12 @@ export async function pollAccount(
     }
     const picked = [];
     for (const rawTweet of tweets) {
-      const t = filterTweetForAccount(rawTweet, accountRow, allowedTypes, includeReposts, includeQuotes);
+      const t = filterTweetForAccount(rawTweet, accountRow, allowedTypes, includeReposts, includeQuotes, includeReplies);
       if (!t) continue;
-      const pendingByChat = await getPendingMediaByChat(db, t, recipients, { mode: 'backfill' });
+      const pendingByChat = await getPendingMediaByChat(db, t, recipients, {
+        mode: 'backfill',
+        chatMediaTypesMap,
+      });
       if (!Object.keys(pendingByChat).length) continue;
       if (sensitiveMode === 'skip' && t.isSensitive) {
         if (!dryRun) {
@@ -1523,9 +1599,12 @@ export async function pollAccount(
 
   const candidates = [];
   for (const rawTweet of tweets) {
-    const t = filterTweetForAccount(rawTweet, accountRow, allowedTypes, includeReposts, includeQuotes);
+    const t = filterTweetForAccount(rawTweet, accountRow, allowedTypes, includeReposts, includeQuotes, includeReplies);
     if (!t) continue;
-    const pendingByChat = await getPendingMediaByChat(db, t, recipients, { mode: 'poll' });
+    const pendingByChat = await getPendingMediaByChat(db, t, recipients, {
+      mode: 'poll',
+      chatMediaTypesMap,
+    });
     if (!Object.keys(pendingByChat).length) continue;
     if (t.isRepost || isNewerId(t.tweetId, lastId)) {
       if (sensitiveMode === 'skip' && t.isSensitive) {
@@ -1722,7 +1801,7 @@ export async function runPoll(
   const budget = new SubrequestBudget(Number(env.MAX_SUBREQUESTS_PER_RUN) || 40);
   const lastSendRef = { at: 0 };
 
-  const [videoConfig, workerPublicUrl, globalIntervalSec, sendAsDocument, language, sensitiveMode, activeRecipients] =
+  const [videoConfig, workerPublicUrl, globalIntervalSec, sendAsDocument, language, sensitiveMode, activeRecipients, defaultMediaTypes] =
     await Promise.all([
       getEffectiveVideoConfig(db, env),
       getEffectiveWorkerPublicUrl(db, env),
@@ -1731,6 +1810,7 @@ export async function runPoll(
       getEffectiveLanguage(db, env),
       getEffectiveSensitiveMode(db, env, null),
       listRecipientChats(db, env, { includeDisabled: false }),
+      getDefaultMediaTypes(db, env),
     ]);
   const runContext = {
     largeVideoUploads: 0,
@@ -1742,6 +1822,7 @@ export async function runPoll(
     workerPublicUrl,
     globalIntervalSec,
     activeRecipients,
+    defaultMediaTypes,
     d1Stats,
   };
   const lockTtl = videoConfig.mode === 'off' ? 90 : Math.max(90, 60 + videoConfig.maxLargeUploadsPerRun * 70);

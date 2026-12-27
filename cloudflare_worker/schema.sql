@@ -1,4 +1,4 @@
--- tw-to-tg Cloudflare D1 Consolidated Schema (v1.1.7)
+-- tw-to-tg Cloudflare D1 Consolidated Schema (v1.2.0)
 -- For fresh installations only: apply this single file with either:
 --   npx wrangler d1 execute STATE_DB --remote --file=schema.sql
 -- or paste it into Cloudflare Dashboard -> D1 -> Console.
@@ -40,7 +40,8 @@ CREATE TABLE IF NOT EXISTS accounts (
   next_scheduled_poll_at TEXT,
   last_new_tweet_at TEXT,
   empty_polls_streak INTEGER NOT NULL DEFAULT 0,
-  adaptive_interval_sec INTEGER
+  adaptive_interval_sec INTEGER,
+  include_replies INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_accounts_next_sched
@@ -68,7 +69,8 @@ CREATE TABLE IF NOT EXISTS recipient_chats (
   allowed_accounts_json TEXT,
   added_at TEXT NOT NULL,
   thread_id INTEGER,
-  topic_title TEXT
+  topic_title TEXT,
+  allowed_media_types TEXT
 );
 
 CREATE TABLE IF NOT EXISTS sent_media (

@@ -1,5 +1,10 @@
 import { ErrorCodes, fetchWithTimeout } from '../retry.js';
-import { buildNormalizedTweet, normalizeMediaItem } from './contract.js';
+import {
+  attachVoiceOrTextItems,
+  buildNormalizedTweet,
+  detectNativeMediaPresence,
+  normalizeMediaItem,
+} from './contract.js';
 
 const USER_AGENT = 'Mozilla/5.0 (compatible; TwitterHarvestWorker/2.0)';
 const DEFAULT_VX_BASE_URL = 'https://api.vxtwitter.com';
@@ -13,8 +18,9 @@ export function parseVxTwitterStatus(
   const tweetId = String(raw.tweetID || raw.id || '').trim();
   if (!tweetId) return null;
 
+  const hasAnyNativeMedia = detectNativeMediaPresence(raw);
   const rawMedia = Array.isArray(raw.media_extended) ? raw.media_extended : [];
-  const media = [];
+  let media = [];
   for (let i = 0; i < rawMedia.length; i++) {
     const item = rawMedia[i];
     if (!item || typeof item !== 'object') continue;
@@ -22,7 +28,7 @@ export function parseVxTwitterStatus(
     const height = Number(item.size?.height ?? item.height) || 0;
     const duration = Number(item.duration_millis ? item.duration_millis / 1000 : item.duration) || 0;
     const rawType = String(item.type || '').toLowerCase();
-    const mappedType = rawType === 'image' ? 'photo' : rawType;
+    const mappedType = rawType === 'image' ? 'photo' : rawType === 'audio' ? 'voice' : rawType;
     const url = String(item.url || '').trim();
     const norm = normalizeMediaItem(
       {
@@ -34,7 +40,7 @@ export function parseVxTwitterStatus(
         height,
         duration,
         altText: item.altText || '',
-        formats: mappedType === 'video' || mappedType === 'gif' ? [{ container: 'mp4', url, bitrate: 0 }] : [],
+        formats: mappedType === 'video' || mappedType === 'gif' || mappedType === 'voice' ? [{ container: 'mp4', url, bitrate: 0 }] : [],
       },
       i,
       allowedTypes,
@@ -42,20 +48,26 @@ export function parseVxTwitterStatus(
     );
     if (norm) media.push(norm);
   }
-  if (!media.length) return null;
 
   const authorUsername = String(raw.user_screen_name || '').trim() || monitoredUsername;
   const createdTimestamp = Number(raw.date_epoch) || (raw.date ? Math.floor(Date.parse(raw.date) / 1000) || 0 : 0);
+  const text = String(raw.text || '');
+  const tweetUrl = String(raw.tweetURL || `https://x.com/${authorUsername}/status/${tweetId}`);
+  const isReply = Boolean(raw.replyingTo || raw.replying_to || raw.in_reply_to_status_id);
+
+  media = attachVoiceOrTextItems({ media, raw, tweetUrl, text, allowedTypes, hasAnyNativeMedia });
+  if (!media.length) return null;
 
   return buildNormalizedTweet({
     tweetId,
     username: monitoredUsername || authorUsername,
     authorUsername,
     authorId: null,
-    text: String(raw.text || ''),
-    url: String(raw.tweetURL || `https://x.com/${authorUsername}/status/${tweetId}`),
+    text,
+    url: tweetUrl,
     createdTimestamp,
     isRepost: Boolean(raw.retweeting_user),
+    isReply,
     isPinned: false,
     isSensitive: Boolean(raw.possibly_sensitive),
     provider: 'vxtwitter',

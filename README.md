@@ -1,11 +1,23 @@
-# tw-to-tg
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/logo-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/logo-light.png">
+  <img alt="tw-to-tg logo" src=".github/assets/logo-light.png" width="84">
+</picture>
+
+<h1>tw-to-tg</h1>
 
 [![Version](https://img.shields.io/badge/version-v1.1.7-blue)](https://github.com/hoangbao2908/tw-to-tg/releases)
 [![CI Tests](https://github.com/hoangbao2908/tw-to-tg/actions/workflows/test.yml/badge.svg)](https://github.com/hoangbao2908/tw-to-tg/actions/workflows/test.yml)
 [![Cloudflare Workers + D1](https://img.shields.io/badge/Cloudflare-Workers_%2B_D1-F38020?logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/workers/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-**Zero-auth, 24/7 X (Twitter) to Telegram media archiver.** Automatically monitors X accounts and delivers **original-quality photos, mixed photo+video albums, MP4 videos, and GIFs** to your Telegram channels or Forum Topics — **no paid X API, no login, and no cookies required**.
+<p><strong>Zero-auth, 24/7 X (Twitter) to Telegram media archiver.</strong> Automatically monitors X accounts and delivers <strong>original-quality photos, mixed photo+video albums, MP4 videos, and GIFs</strong> to your Telegram channels or Forum Topics — <strong>no paid X API, no login, and no cookies required</strong>.</p>
+
+<p><img src=".github/social-preview.png" alt="tw-to-tg Social Preview" width="820"></p>
+
+</div>
 
 ---
 
@@ -370,4 +382,6 @@ Special thanks to the open-source projects that inspired and power parts of this
 
 ## License
 
-Released under the [MIT License](LICENSE).
+The source code of `tw-to-tg` is released under the [MIT License](LICENSE).
+
+> **Brand & Artwork Notice:** The `tw-to-tg` name, logos (`.github/assets/`), and social preview artwork (`.github/social-preview.png`) are **excluded from the MIT License** and may not be reused for other projects without permission. Third-party names, trademarks, and marks (including X, Telegram, and GitHub) belong to their respective owners and are used strictly for non-commercial descriptive reference. See [.github/assets/LICENSE.md](.github/assets/LICENSE.md) for details.

@@ -24,5 +24,11 @@ jobs:
           sed -i 's/database_id = ""/database_id = "00000000-0000-0000-0000-000000000000"/' wrangler.ci.toml
           npx --yes wrangler@3.90.0 deploy --dry-run --config wrangler.ci.toml
           rm -f wrangler.ci.toml
-      - name: Audit runtime dependencies
-        run: npm audit --omit=dev --audit-level=high
+      - name: Verify zero runtime dependencies (and audit if lockfile exists)
+        run: |
+          node -e "const pkg = require('./package.json'); const deps = Object.keys(pkg.dependencies || {}); if (deps.length) { console.error('Unexpected runtime dependencies:', deps); process.exit(1); } console.log('OK: 0 runtime dependencies');"
+          if [ -f package-lock.json ]; then
+            npm audit --omit=dev --audit-level=high
+          else
+            echo "No package-lock.json (0 runtime dependencies) — skipping npm audit."
+          fi

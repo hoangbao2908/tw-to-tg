@@ -2,7 +2,7 @@
 
 Standalone **ES modules Cloudflare Worker + Cloudflare D1** package powering `tw-to-tg`: monitors X (Twitter) accounts without API keys, login, or cookies and archives original-quality photos, mixed albums, GIFs, MP4 videos (up to 45 MB streaming upload + signed `/dl` `v=2` links), and optional text/voice/X Space posts (OFF by default) to Telegram channels and Forum Topics with **per-chat media routing (`/chatmedia`), atomic D1 batching & poll locks, `src/utils/` & `src/storage/` modular repositories, Adaptive Polling, Pending Hydration Queue, and `npm run bench:report`**.
 
-> For the full feature overview, all 26 Telegram Bot commands & aliases, 30 `[vars]` configuration variables, and technical limits, see the root [README.md](../README.md). For security reporting and scope, see [SECURITY.md](../SECURITY.md).
+> For the full feature overview, all 28 Telegram Bot commands & aliases, 32 `[vars]` configuration variables, and technical limits, see the root [README.md](../README.md). For security reporting and scope, see [SECURITY.md](../SECURITY.md).
 
 ---
 

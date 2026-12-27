@@ -146,7 +146,8 @@ Send commands in a **direct private chat with your bot** (restricted to `ADMIN_U
 | `/pause @user` | — | Pause polling an account without losing its bookmark or history |
 | `/resume @user` | — | Resume polling a paused account |
 | `/account @user` | — | Inspect X User ID, username aliases, poll mode/interval, sensitive mode, error counts, next retry/schedule, last error, and subscribed channels |
-| `/route` | `/channels`, `/listchat`, `/listchats`, `/chats` | Open recipient chats & **Inline Keyboard routing menu** (`All` / `Custom` / `Muted`, 8/page) |
+| `/route` | `/channels`, `/listchat`, `/listchats`, `/chats` | Open recipient chats & **Inline Keyboard routing menu** (`All` / `Custom` / `Muted`, 8/page) + **`🎛 Media types`** shortcut |
+| `/chatmedia [default\|<chat_id[_topic_id]> csv\|inherit]` | — | Configure allowed content types (`photo,video,gif,voice,text`) globally or per chat/topic via stateless 5-bit bitmask UI (`Save`/`Inherit`/`Cancel`; `text`/`voice` OFF by default) |
 | `/listchat` | `/route` | List recipient chats/topics and open the routing menu |
 | `/addchat <chat_id> [thread_id] [topic_name]` | — | Verify bot access via `getChat` and add a chat, channel, or Forum Topic (also accepts `<chat_id>:<thread_id>`) |
 | `/removechat <chat_id[:thread_id]>` | `/delchat` | Remove a recipient chat, channel, or Forum Topic target |
@@ -154,7 +155,7 @@ Send commands in a **direct private chat with your bot** (restricted to `ADMIN_U
 | `/poll [set <iv>\|@user adaptive\|fixed <iv>\|global\|all adaptive\|global\|budget\|stats [7d\|30d\|@user]]` | — | Configure Global/Fixed/Adaptive polling intervals, bulk-switch non-fixed accounts, simulate CF Free Tier budget, and inspect actual daily stats vs estimated savings |
 | `/video [mode best\|eco\|off\|max 20-45]` | — | Configure 3-tier video streaming upload & inspect `/dl` download button status |
 | `/sensitive [@user] [off\|on\|skip\|inherit]` | `/spoiler` | Toggle NSFW spoiler blur / skip globally or per account (default: `off`) |
-| `/filter @user [media\|reposts\|quotes\|allow\|block\|reset]` | — | Configure per-account media & keyword filters |
+| `/filter @user [media\|reposts\|replies\|quotes\|allow\|block\|reset]` | — | Configure per-account media, reply, repost, quote & keyword filters |
 | `/providers [reset [name\|all]\|shadow @user]` | — | Inspect circuit breakers (+ remaining cooldown), reset CBs, view per-provider metrics (`OK%`, avg latency, `bad_schema`/`empty_200`), pending hydration count, and run dry-run Shadow Diff |
 | `/check [user]` | — | Poll immediately in fast interactive mode (`1` attempt/provider, 20s soft time guard, edits status message in place with elapsed time) |
 | `/backfill @user [1-50] [force]` | — | Backfill up to `N` media posts (Batch 1 runs immediately, remainder continues via cron with ETA + completion notice; `force` resends); also supports `status`, `resume`, `cancel` |
@@ -163,6 +164,7 @@ Send commands in a **direct private chat with your bot** (restricted to `ADMIN_U
 | `/logs [errors\|runs] [@user] [limit]` | — | Query recent poll runs or error logs with Error Codes |
 | `/doc [on\|off]` | — | Toggle sending original uncompressed photo files (`sendDocument`) |
 | `/language [en\|vi]` | `/lang` | Switch bot replies & caption language (`en` default, or `vi`) |
+| `/tz [zone\|+7]` | `/timezone` | Set display timezone for timestamps & ETAs (e.g. `Asia/Ho_Chi_Minh`, `+7`, `UTC`) |
 | `/backup` | — | Export a JSON backup (`version: 2`) of D1 state directly to your chat |
 | `/id` | — | Show your Telegram User ID & Chat ID (never hits D1; works before `ADMIN_USER_ID` is set) |
 | `/help` | `/start` | Show command reference |
@@ -177,10 +179,12 @@ Send commands in a **direct private chat with your bot** (restricted to `ADMIN_U
 | Variable | Default | Description |
 |---|---|---|
 | `TARGET_ACCOUNTS` | `"NASA,SpaceX"` | Initial X accounts (before dynamic `/add` / `/remove` management in D1) |
-| `MEDIA_TYPES` | `"photo,video,gif"` | Comma-separated media types to archive |
+| `MEDIA_TYPES` | `"photo,video,gif"` | Comma-separated default content types (`photo,video,gif,voice,text`; `voice` & `text` are **OFF** by default) |
 | `SEND_AS_DOCUMENT` | `"false"` | Also send uncompressed original photo files via `sendDocument` (`/doc on\|off`) |
 | `BOT_LANGUAGE` | `"en"` | Bot reply & caption language (`en` or `vi`, switchable via `/language`) |
+| `BOT_TIMEZONE` | `""` | Optional display timezone (empty = `Asia/Ho_Chi_Minh` when `vi`, else `UTC`; switchable via `/tz`) |
 | `INCLUDE_REPOSTS` | `"false"` | Try `/statuses` first to include reposts before falling back to `/media` |
+| `INCLUDE_REPLIES` | `"false"` | Include X replies (OFF by default to keep archive channels clean) |
 | `MAX_PAGES_PER_POLL` | `"1"` | Initial timeline pages per poll (auto-expands up to `3` if bookmark is older) |
 | `MAX_TWEETS_PER_RUN` | `"5"` | Max new tweets delivered per account per run |
 | `MAX_SUBREQUESTS_PER_RUN` | `"40"` | Safety guard below Cloudflare Free Tier's `50` subrequests/invocation limit |
@@ -217,11 +221,11 @@ All protected endpoints use **fail-closed authentication**: if `TRIGGER_KEY` is 
 | Method & Path | Auth | Purpose |
 |---|---|---|
 | `GET /health` | Public | Health check (`{"ok": true}`) |
-| `GET \| HEAD /dl?t=...&u=...&m=...&p=...&fn=...&exp=...&sig=...` | Signed HMAC-SHA256 | Zero-RAM streaming MP4 download proxy (`Content-Disposition: attachment`, `Range` support, strict `https://video.twimg.com` allowlist, auto-refreshes expired URLs via Pipeline B) |
+| `GET \| HEAD /dl?t=...&u=...&m=...&p=...&fn=...&exp=...&v=2&sig=...` | Signed HMAC-SHA256 | Zero-RAM streaming MP4 download proxy (`v=2` binds filename `fn`, legacy `v=1` fallback until `v1.3.0`, `Range` support, manual redirect allowlist `https://video.twimg.com`, edge positive/negative cache with `dryRun: true`) |
 | `GET /status` | Header | D1 state, accounts, recipients, polling budget, video config, provider circuit breakers & metrics, pending hydration/retry/DLQ/backfill counts |
 | `GET /logs?type=errors\|runs&account=&code=&limit=20` | Header | Query structured poll runs or error history |
 | `GET /probe?user=<handle>` | Header | Run live `lookupProfileDetailed` check from the Worker edge for diagnostics |
-| `GET /export` *(optional `?full=1`)* | Header | Download D1 state backup JSON (`version: 2`) |
+| `GET /export` *(optional `?full=1` or `?table=<name>&limit=1000&cursor=0`)* | Header | Download compact D1 state backup JSON (`version: 2`) or paginated table export |
 | `POST /run?backfill=0&dry_run=0` | Header | Trigger a poll manually (`GET /run` returns `405`) |
 | `POST /restore?dry_run=1` | Header | Validate (`dry_run=1`) or restore a `version: 2` JSON backup (`<= 10 MB`; acquires poll lock, `409` on conflict; `GET` returns `405`) |
 | `POST /setup-webhook` | Header | Register Telegram webhook (SHA-256 secret) & menu commands (`GET` returns `405`) |
@@ -267,28 +271,55 @@ tw-to-tg/
 │   │   ├── 0003_polling_scheduler.sql  # Global/Fixed polling scheduler columns & index
 │   │   ├── 0004_adaptive_polling.sql   # Adaptive polling columns & account_daily_stats table
 │   │   ├── 0005_pending_hydration_and_providers.sql # Pending hydration queue & provider_metrics table
-│   │   └── 0006_backfill_ux_and_notify.sql # Backfill force/notify/skipped/reason columns
+│   │   ├── 0006_backfill_ux_and_notify.sql # Backfill force/notify/skipped/reason columns
+│   │   └── 0007_text_voice_and_chat_media_types.sql # Per-chat allowed_media_types & include_replies
 │   ├── scripts/
+│   │   ├── benchmark-report.mjs      # Redacted benchmark Markdown report generator (`npm run bench:report`)
 │   │   └── smoke-providers.mjs       # Optional manual live smoke test for zero-auth providers
 │   ├── src/
 │   │   ├── providers/
-│   │   │   ├── contract.js           # NormalizedTweet schema, photo URL & video candidate helpers
+│   │   │   ├── contract.js           # NormalizedTweet schema, 5 content types, bitmask & hasAnyNativeMedia
 │   │   │   ├── fxtwitter.js          # FxTwitter v2 + FxEmbed mirrors (+ id:{x_user_id} recovery)
 │   │   │   ├── vxtwitter.js          # VxTwitter single-tweet hydration adapter
 │   │   │   ├── syndication.js        # Zero-auth X Syndication CDN + __NEXT_DATA__ timeline
 │   │   │   ├── rss.js                # Optional RSS/Atom fallback reader
 │   │   │   └── index.js              # Multi-provider router & per-provider circuit breakers
-│   │   ├── index.js                  # Cron trigger, retry/backfill orchestration & HTTP endpoints
-│   │   ├── bot.js                    # Interactive Telegram Bot commands (EN/VI)
+│   │   ├── storage/                  # Acyclic modular D1 repositories (11 modules, <= 728 lines each)
+│   │   │   ├── helpers.js            # Shared D1 helpers, createTrackedD1 & target re-exports
+│   │   │   ├── schema.js             # Schema DDL, v7 gate, KV migration & daily_d1_writes counter
+│   │   │   ├── settings.js           # Global Worker/Bot settings & default_media_types
+│   │   │   ├── accounts.js           # Account CRUD, bookmark updates & polling eligibility
+│   │   │   ├── account_queries.js    # Filters, sensitive mode resolution & account lookups
+│   │   │   ├── account_stats.js      # Poll modes, scheduling & daily activity stats
+│   │   │   ├── routing.js            # Recipient chats, Forum Topics & per-chat media types
+│   │   │   ├── media.js              # Per-chat dedup, markMediaBatch & pruning
+│   │   │   ├── queues.js             # Retry queue, DLQ, pending hydrations, backfill & atomic poll lock
+│   │   │   ├── metrics.js            # Poll runs, provider metrics, CB state & periodic maintenance
+│   │   │   └── backup.js             # Compact/paginated export, strict validation & safe restore
+│   │   ├── utils/                    # Pure leaf utilities (0 I/O, 0 DB, 0 HTTP)
+│   │   │   ├── html.js               # escapeHtml
+│   │   │   ├── target.js             # Recipient/topic key parsing (`chatId_threadId`) & normalization
+│   │   │   ├── url.js                # HTTPS/local URL validation & SSRF/private-IP guard
+│   │   │   └── callback.js           # Strict UTF-8 <= 64-byte callback_data builder
+│   │   ├── index.js                  # Cron trigger, RunContext, Union Fetch & HTTP endpoints
+│   │   ├── bot.js                    # Interactive Telegram Bot commands (EN/VI, stateless cm:* bitmask)
+│   │   ├── error_ux.js               # Human-readable error explanations & local ETAs
 │   │   ├── fx.js                     # Backward-compatible re-export shim
 │   │   ├── scheduler.js              # Polling intervals, staggering & CF Free Tier budget calculator
-│   │   ├── storage.js                # Cloudflare D1 storage, locks, DLQ, backfill jobs & backups
-│   │   ├── telegram.js               # Telegram Bot API delivery, streaming upload, file_id reuse & FormData
+│   │   ├── storage.js                # Backward-compatible re-export shim for ./storage/*.js
+│   │   ├── telegram.js               # Telegram delivery (photos, albums, streaming video, voice/Space, text)
+│   │   ├── time.js                   # Local timezone formatting & /tz helpers
 │   │   ├── retry.js                  # ErrorCodes, backoff+jitter, timeout & SubrequestBudget
 │   │   ├── logger.js                 # Structured JSON logger & Admin Alert Digest
-│   │   └── security.js               # Fail-closed auth, timingSafeEqual, /dl HMAC & secret redaction
-│   ├── tests/worker.test.mjs         # Unit & failure-injection tests (node:sqlite)
-│   ├── schema.sql                    # Consolidated D1 schema for fresh installs (14 tables, v1.1.7)
+│   │   └── security.js               # Fail-closed auth, timingSafeEqual, /dl HMAC v2 & secret redaction
+│   ├── tests/
+│   │   ├── helpers/memory_d1.mjs     # Shared SQLite in-memory D1 test double with read/write stats
+│   │   ├── schema.test.mjs           # Schema parity 0001 -> 0007 & cold-start gate
+│   │   ├── v118_hardening.test.mjs   # Atomicity, /dl v2 + cache, RunContext, D1 budget & /export
+│   │   ├── v120_content_and_chatmedia.test.mjs # text/voice/Space, hasAnyNativeMedia, Union Fetch & cm:*
+│   │   ├── v121_modular_and_ci.test.mjs # Atomic lock race, safeCallbackData, URL guard, DAG & zero-auth scan
+│   │   └── worker.test.mjs           # Core regression & failure-injection suite
+│   ├── schema.sql                    # Consolidated D1 schema for fresh installs (14 tables, v1.2.1)
 │   ├── wrangler.toml.example         # Copy to wrangler.toml & set your D1 database_id
 │   ├── package.json
 │   └── README.md
@@ -308,7 +339,8 @@ Requires **Node.js 22+** (`node:sqlite` built-in):
 
 ```powershell
 cd cloudflare_worker
-node --experimental-sqlite --test tests\worker.test.mjs
+npm test
+# or: node --experimental-sqlite --test tests\*.test.mjs
 ```
 
 ### Run locally against real local D1 (`wrangler dev`)

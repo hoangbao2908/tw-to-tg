@@ -1749,7 +1749,7 @@ async function executeBackfillBatchAndReply({
       inline_keyboard: [
         [
           { text: isVi ? '🔄 Thử lại ngay' : '🔄 Retry now', callback_data: safeCallbackData('bf:rt:', jobId) },
-          { text: isVi ? '⏹ Hủy tác vụ' : '⏹ Cancel job', callback_data: `bf:c:${jobId}`.slice(0, 64) },
+          { text: isVi ? '⏹ Hủy tác vụ' : '⏹ Cancel job', callback_data: safeCallbackData('bf:c:', jobId) },
         ],
       ],
     };

@@ -1,6 +1,6 @@
 # tw-to-tg
 
-[![Version](https://img.shields.io/badge/version-v1.1.5-blue)](https://github.com/hoangbao2908/tw-to-tg/releases)
+[![Version](https://img.shields.io/badge/version-v1.1.6-blue)](https://github.com/hoangbao2908/tw-to-tg/releases)
 [![CI Tests](https://github.com/hoangbao2908/tw-to-tg/actions/workflows/test.yml/badge.svg)](https://github.com/hoangbao2908/tw-to-tg/actions/workflows/test.yml)
 [![Cloudflare Workers + D1](https://img.shields.io/badge/Cloudflare-Workers_%2B_D1-F38020?logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/workers/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -276,7 +276,7 @@ tw-to-tg/
 │   │   ├── logger.js                 # Structured JSON logger & Admin Alert Digest
 │   │   └── security.js               # Fail-closed auth, timingSafeEqual, /dl HMAC & secret redaction
 │   ├── tests/worker.test.mjs         # Unit & failure-injection tests (node:sqlite)
-│   ├── schema.sql                    # Consolidated D1 schema for fresh installs (14 tables, v1.1.5)
+│   ├── schema.sql                    # Consolidated D1 schema for fresh installs (14 tables, v1.1.6)
 │   ├── wrangler.toml.example         # Copy to wrangler.toml & set your D1 database_id
 │   ├── package.json
 │   └── README.md

@@ -199,14 +199,19 @@ async function getJsonWithRetry(
         const rawText = await res.text();
         const parsed = parseJsonObjectText(rawText);
         const bodyMsg = typeof parsed?.message === 'string' ? parsed.message.trim() : '';
-        if (!parsed || (parsed.code !== 404 && !bodyMsg) || (bodyMsg && isEndpointMissing404Message(bodyMsg))) {
+        const isSuspendedReason = String(parsed?.reason || '').trim().toLowerCase() === 'suspended';
+        if (!parsed || (parsed.code !== 404 && !bodyMsg && !isSuspendedReason) || (bodyMsg && isEndpointMissing404Message(bodyMsg))) {
           const err = new Error(bodyMsg || `Upstream endpoint HTTP 404 on ${url}`);
           err.status = 404;
           err.errorCode = ErrorCodes.UPSTREAM_404_ENDPOINT;
           err.noRetry = true;
           throw err;
         }
-        const err = classifyHttpError(404, bodyMsg || `HTTP 404 on ${url}`, url);
+        const err = classifyHttpError(404, bodyMsg || (isSuspendedReason ? 'User is suspended' : `HTTP 404 on ${url}`), url);
+        if (isSuspendedReason) {
+          err.errorCode = ErrorCodes.FX_403_SUSPENDED;
+          err.confirmedAccountBlock = true;
+        }
         err.confirmedNotFound = err.errorCode === ErrorCodes.FX_404_NOT_FOUND;
         err.noRetry = true;
         throw err;
@@ -253,10 +258,19 @@ async function getJsonWithRetry(
         }
         if (data !== null) {
           if (data?.code && data.code !== 200) {
-            const err = classifyHttpError(data.code, data.message || `API code ${data.code}`, url);
+            const isSuspendedReason = String(data?.reason || '').trim().toLowerCase() === 'suspended';
+            const err = classifyHttpError(
+              data.code,
+              data.message || (isSuspendedReason ? 'User is suspended' : `API code ${data.code}`),
+              url
+            );
+            if (data.code === 404 && isSuspendedReason) {
+              err.errorCode = ErrorCodes.FX_403_SUSPENDED;
+              err.confirmedAccountBlock = true;
+            }
             if (data.code === 404 && !retryOn404) {
               const msg = typeof data.message === 'string' ? data.message.trim() : '';
-              if (msg && isEndpointMissing404Message(msg)) {
+              if (!isSuspendedReason && msg && isEndpointMissing404Message(msg)) {
                 err.errorCode = ErrorCodes.UPSTREAM_404_ENDPOINT;
               } else {
                 err.confirmedNotFound = err.errorCode === ErrorCodes.FX_404_NOT_FOUND;
@@ -744,7 +758,28 @@ export async function lookupProfileDetailed(
     return { status: 'ok', user, errorCode: null, message: '' };
   };
 
+  const probeV2About = async (upstream) => {
+    const aboutUrl = `${upstream}/2/profile/${encodeURIComponent(clean)}/about`;
+    const data = await getJsonWithRetry(aboutUrl, fetchImpl, 1, {
+      retryOn404: false,
+      baseDelayMs,
+      timeoutMs: Math.min(5000, timeoutMs),
+    });
+    if (isPlainObject(data?.about_account) && Object.keys(data.about_account).length > 0) {
+      return {
+        status: 'ok',
+        user: { screen_name: clean, id: null, protected: false },
+        verifiedVia: 'about',
+        errorCode: null,
+        message: '',
+      };
+    }
+    return null;
+  };
+
   let lastErr = null;
+  let lastTransientErr = null;
+  let lastNotFoundErr = null;
   for (let idx = 0; idx < upstreams.length; idx++) {
     const upstream = upstreams[idx];
     const mediaUrl = `${upstream}/2/profile/${encodeURIComponent(clean)}/media`;
@@ -789,7 +824,10 @@ export async function lookupProfileDetailed(
       };
     } catch (err) {
       lastErr = err;
-      if (idx + 1 < upstreams.length && isFailoverEligible(err)) continue;
+      if (isFailoverEligible(err)) {
+        lastTransientErr = err;
+        if (idx + 1 < upstreams.length) continue;
+      }
       if (err?.errorCode === ErrorCodes.FX_403_SUSPENDED) {
         return { status: 'suspended', user: null, errorCode: err.errorCode, message: err.message };
       }
@@ -809,6 +847,7 @@ export async function lookupProfileDetailed(
           }
           if (isFailoverEligible(v1Err)) {
             lastErr = v1Err;
+            lastTransientErr = v1Err;
             if (idx + 1 < upstreams.length) continue;
             return {
               status: 'error',
@@ -817,6 +856,41 @@ export async function lookupProfileDetailed(
               message: v1Err.message || 'Profile verification failed',
             };
           }
+        }
+        // FxEmbed's /media and v1 /{handle} share UserByScreenName GraphQL and return HTTP 404
+        // ("User not found") when upstream GraphQL fails/throttles. Cross-verify via /2/profile/{handle}/about,
+        // which uses an independent AboutAccountQuery (6h cache) and populates about_account for active users.
+        try {
+          const about = await probeV2About(upstream);
+          if (about) return about;
+        } catch (aboutErr) {
+          if (aboutErr?.errorCode === ErrorCodes.FX_403_SUSPENDED) {
+            return { status: 'suspended', user: null, errorCode: aboutErr.errorCode, message: aboutErr.message };
+          }
+          if (aboutErr?.errorCode === ErrorCodes.FX_403_PROTECTED) {
+            return { status: 'protected', user: null, errorCode: aboutErr.errorCode, message: aboutErr.message };
+          }
+          if (isFailoverEligible(aboutErr) && aboutErr.errorCode !== ErrorCodes.UPSTREAM_404_ENDPOINT) {
+            lastErr = aboutErr;
+            lastTransientErr = aboutErr;
+            if (idx + 1 < upstreams.length) continue;
+            return {
+              status: 'error',
+              user: null,
+              errorCode: aboutErr.errorCode || ErrorCodes.FX_NETWORK,
+              message: aboutErr.message || 'Profile verification failed',
+            };
+          }
+        }
+        lastNotFoundErr = err;
+        if (idx + 1 < upstreams.length) continue;
+        if (lastTransientErr) {
+          return {
+            status: 'error',
+            user: null,
+            errorCode: lastTransientErr.errorCode || ErrorCodes.FX_NETWORK,
+            message: lastTransientErr.message || 'Profile verification failed',
+          };
         }
         return { status: 'not_found', user: null, errorCode: ErrorCodes.FX_404_NOT_FOUND, message: err.message };
       }
@@ -841,11 +915,15 @@ export async function lookupProfileDetailed(
       };
     }
   }
+  if (!lastTransientErr && lastNotFoundErr) {
+    return { status: 'not_found', user: null, errorCode: ErrorCodes.FX_404_NOT_FOUND, message: lastNotFoundErr.message };
+  }
+  const finalErr = lastTransientErr || lastErr;
   return {
     status: 'error',
     user: null,
-    errorCode: lastErr?.errorCode || ErrorCodes.FX_NETWORK,
-    message: lastErr?.message || 'Lookup failed',
+    errorCode: finalErr?.errorCode || ErrorCodes.FX_NETWORK,
+    message: finalErr?.message || 'Lookup failed',
   };
 }
 

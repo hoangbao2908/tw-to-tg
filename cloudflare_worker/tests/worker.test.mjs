@@ -5155,3 +5155,149 @@ test('v1.1.5 bookmark & baseline regressions: /backfill seeds last_tweet_id, fir
     assert.equal(row.last_tweet_id, '505');
   }
 });
+
+test('v1.1.6 lookupProfileDetailed & /add: /about cross-verification recovers from FxTwitter false-404s, guards suspended accounts, and fails over across mirrors', async () => {
+  // 1) /media 404 + v1 404 ("User not found") + /2/profile/{user}/about 200 with about_account -> status 'ok' (verifiedVia 'about')
+  {
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TARGET_ACCOUNTS: 'NASA',
+      TELEGRAM_BOT_TOKEN: '123:TEST',
+      TELEGRAM_CHAT_ID: '-100111',
+      ADMIN_USER_ID: '42',
+    };
+    await initStorage(env);
+
+    const tgCalls = [];
+    const mockFetch = async (url, init = {}) => {
+      const s = String(url);
+      if (s.includes('/2/profile/5t5XUE/media')) {
+        return new Response(JSON.stringify({ code: 404, results: [], cursor: { top: null, bottom: null } }), { status: 404 });
+      }
+      if (s.endsWith('/5t5XUE')) {
+        return new Response(JSON.stringify({ code: 404, message: 'User not found' }), { status: 404 });
+      }
+      if (s.includes('/2/profile/5t5XUE/about')) {
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            message: 'OK',
+            about_account: { based_in: 'Hong Kong', created_country_accurate: true },
+          }),
+          { status: 200 }
+        );
+      }
+      if (s.includes('api.telegram.org/bot')) {
+        tgCalls.push({ method: s.split('/').pop(), body: JSON.parse(init.body) });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 301 } }), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const lookup = await lookupProfileDetailed('5t5XUE', {
+      fetchImpl: mockFetch,
+      maxAttempts: 1,
+      baseDelayMs: 0,
+      timeoutMs: 1000,
+    });
+    assert.equal(lookup.status, 'ok');
+    assert.equal(lookup.verifiedVia, 'about');
+    assert.equal(lookup.user.screen_name, '5t5XUE');
+
+    await handleTelegramUpdate(
+      { message: { text: '/add 5t5XUE', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+      env,
+      { fetchImpl: mockFetch }
+    );
+    assert.ok((await getEffectiveAccounts(db, env)).includes('5t5XUE'));
+    const reply = tgCalls.filter((c) => c.method === 'sendMessage').at(-1);
+    assert.ok(reply.body.text.includes('Added') && reply.body.text.includes('@5t5XUE'));
+  }
+
+  // 2) /media 404 + v1 404 + /about 200 WITHOUT about_account (suspended-account shape) must NOT falsely verify as 'ok'
+  {
+    const res = await lookupProfileDetailed('SuspendedNoMeta', {
+      maxAttempts: 1,
+      baseDelayMs: 0,
+      timeoutMs: 1000,
+      fetchImpl: async (url) => {
+        const s = String(url);
+        if (s.includes('/about')) {
+          return new Response(JSON.stringify({ code: 200, message: 'OK' }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ code: 404, message: 'User not found' }), { status: 404 });
+      },
+    });
+    assert.equal(res.status, 'not_found');
+    assert.equal(res.errorCode, 'FX_404_NOT_FOUND');
+  }
+
+  // 3) /media 404 + v1 404 + /about 500/timeout -> status 'error' (NOT false FX_404_NOT_FOUND)
+  {
+    const res = await lookupProfileDetailed('FlakyAboutUser', {
+      maxAttempts: 1,
+      baseDelayMs: 0,
+      timeoutMs: 1000,
+      fetchImpl: async (url) => {
+        const s = String(url);
+        if (s.includes('/about')) {
+          return new Response('Internal Server Error', { status: 500 });
+        }
+        return new Response(JSON.stringify({ code: 404, message: 'User not found' }), { status: 404 });
+      },
+    });
+    assert.equal(res.status, 'error');
+    assert.equal(res.errorCode, 'FX_5XX');
+  }
+
+  // 4) Primary upstream returns 404 on /media, v1, and /about -> fails over to mirror upstream and succeeds
+  {
+    const res = await lookupProfileDetailed('MirrorUser', {
+      baseUrls: ['https://primary.fx.test', 'https://mirror.fx.test'],
+      maxAttempts: 1,
+      baseDelayMs: 0,
+      timeoutMs: 1000,
+      fetchImpl: async (url) => {
+        const s = String(url);
+        if (s.includes('primary.fx.test')) {
+          return new Response(JSON.stringify({ code: 404, message: 'User not found' }), { status: 404 });
+        }
+        if (s.includes('mirror.fx.test/2/profile/MirrorUser/media')) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              results: [{ id: '1', author: { id: '777', screen_name: 'MirrorUser' } }],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    assert.equal(res.status, 'ok');
+    assert.equal(res.user.id, '777');
+  }
+
+  // 5) 404 JSON with reason="suspended" classifies as FX_403_SUSPENDED even without "suspend" in message
+  {
+    const res = await lookupProfileDetailed('BannedReasonUser', {
+      maxAttempts: 1,
+      baseDelayMs: 0,
+      timeoutMs: 1000,
+      fetchImpl: async (url) => {
+        const s = String(url);
+        if (s.includes('/2/profile/BannedReasonUser/media')) {
+          return new Response(JSON.stringify({ code: 404, results: [] }), { status: 404 });
+        }
+        if (s.endsWith('/BannedReasonUser')) {
+          return new Response(JSON.stringify({ code: 404, message: 'Account unavailable', reason: 'suspended' }), { status: 404 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    assert.equal(res.status, 'suspended');
+    assert.equal(res.errorCode, 'FX_403_SUSPENDED');
+  }
+});
+

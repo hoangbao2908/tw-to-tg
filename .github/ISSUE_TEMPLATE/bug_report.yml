@@ -11,8 +11,8 @@ body:
     id: version
     attributes:
       label: tw-to-tg Version / Commit
-      description: e.g. v1.1.6 or commit SHA
-      placeholder: v1.1.6
+      description: e.g. v1.1.7 or commit SHA
+      placeholder: v1.1.7
     validations:
       required: true
 

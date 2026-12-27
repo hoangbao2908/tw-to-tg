@@ -121,6 +121,24 @@ import {
   utcDayCutoff,
   utcDayString,
 } from '../src/storage.js';
+import { describeError } from '../src/error_ux.js';
+import {
+  clearBackfillRetryMeta,
+  getBackfillJobById,
+  getBackfillRetryMeta,
+  getEffectiveTimezone,
+  getLatestResumableBackfillJob,
+  listFailedMonitoredAccounts,
+  recordBackfillRetryBackoff,
+  setTimezone,
+  updateBackfillJobStatus,
+} from '../src/storage.js';
+import {
+  formatLocalTime,
+  formatWaitAndLocalTime,
+  parseTimezoneSpec,
+  resolveEffectiveTimezoneSpec,
+} from '../src/time.js';
 import {
   buildCaption,
   callTelegram,
@@ -2556,8 +2574,8 @@ test('syndication empty timeline guard, early protected fast-fail, and interacti
         }),
       (err) => err.errorCode === 'FX_403_PROTECTED' && err.confirmedAccountBlock === true
     );
-    assert.equal(calls.length, 2, `Expected exactly 2 calls (media + profile) on HTTP ${mediaStatus}, got: ${calls.join(', ')}`);
-    assert.ok(!calls.some((u) => u.includes('id%3A') || u.includes('id:')));
+    assert.equal(calls.length, 2, `Expected exactly 2 calls (id media + profile) on HTTP ${mediaStatus}, got: ${calls.join(', ')}`);
+    assert.ok(calls[0].includes('id%3A1870887578221867009'), `Expected id-first fetch, got: ${calls[0]}`);
   }
 
   // 3) Interactive /check @xcxazzz edits status message in place with elapsed time & shows 🔒 protected
@@ -4155,7 +4173,7 @@ test('v1.1.2 provider CB UX: remaining cooldown display, /providers reset (cmd &
     { fetchImpl: mockTgFetch }
   );
   const provMsg = sentMessages[sentMessages.length - 1].body;
-  assert.match(provMsg.text, /left \(until /);
+  assert.match(provMsg.text, /reopens in ~.+ \(at /);
   assert.equal(provMsg.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data, 'pv:rs:all');
 
   // 4) /check when all circuits are open reports CB wait message instead of "Check done"
@@ -4166,8 +4184,9 @@ test('v1.1.2 provider CB UX: remaining cooldown display, /providers reset (cmd &
   );
   const checkEdit = sentMessages.find((m) => m.method === 'editMessageText');
   assert.ok(checkEdit, 'Expected /check to edit status message');
-  assert.match(checkEdit.body.text, /open circuit state/i);
-  assert.match(checkEdit.body.text, /\/providers reset/);
+  assert.match(checkEdit.body.text, /CB open|open circuit/i);
+  assert.match(checkEdit.body.text, /Reset CB/i);
+  assert.equal(checkEdit.body.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data, 'pv:rs:ck:_all');
 
   // 5) /providers reset fxtwitter resets only fxtwitter; invalid name rejected; /providers reset all resets remaining
   const invalidRes = await handleTelegramUpdate(
@@ -5300,4 +5319,469 @@ test('v1.1.6 lookupProfileDetailed & /add: /about cross-verification recovers fr
     assert.equal(res.errorCode, 'FX_403_SUSPENDED');
   }
 });
+
+test('v1.1.7 resilience, retry UX & local timezone: id-first fetch, /about FX_404_TRANSIENT, backfill/check inline retries, cron backoff & /tz', async () => {
+  // 1) Primary id:{xUserId} fetch succeeds without hitting handle; fast-fallback to handle on 404/400 (single attempt on id)
+  {
+    const calls = [];
+    const okRes = await fetchUserMediaWithCursor('5t5XUE', {
+      xUserId: '2107793612205604864',
+      maxAttempts: 2,
+      baseDelayMs: 0,
+      timeoutMs: 1000,
+      fetchImpl: async (url) => {
+        const s = String(url);
+        calls.push(s);
+        if (s.includes('/2/profile/id%3A2107793612205604864/media')) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              results: [{ id: '900', text: 'hi', author: { id: '2107793612205604864', screen_name: '5t5XUE' }, media: { all: [{ type: 'photo', id: 'p900', url: 'https://pbs.twimg.com/media/900.jpg' }] } }],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response('unexpected handle call', { status: 500 });
+      },
+    });
+    assert.equal(okRes.tweets.length, 1);
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].includes('id%3A2107793612205604864'));
+
+    const fallbackCalls = [];
+    const fbRes = await fetchUserMediaWithCursor('MirrorUser', {
+      xUserId: '999111',
+      maxAttempts: 2,
+      baseDelayMs: 0,
+      timeoutMs: 1000,
+      fetchImpl: async (url) => {
+        const s = String(url);
+        fallbackCalls.push(s);
+        if (s.includes('id%3A999111')) {
+          return new Response(JSON.stringify({ code: 404, message: 'not supported' }), { status: 404 });
+        }
+        if (s.includes('/2/profile/MirrorUser/media')) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              results: [{ id: '901', text: 'ok', author: { id: '999111', screen_name: 'MirrorUser' }, media: { all: [{ type: 'photo', id: 'p901', url: 'https://pbs.twimg.com/media/901.jpg' }] } }],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    assert.equal(fbRes.tweets.length, 1);
+    assert.equal(fallbackCalls.filter((u) => u.includes('id%3A999111')).length, 1);
+  }
+
+  // 2) Timeline /media 404 + /about 200 (with about_account) -> FX_404_TRANSIENT, failover-eligible, does NOT increment consecutive_404 or open global CB
+  {
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TARGET_ACCOUNTS: 'Flaky5t5',
+      TELEGRAM_BOT_TOKEN: '123:TEST',
+      TELEGRAM_CHAT_ID: '-100111',
+      ADMIN_USER_ID: '42',
+      BOT_LANGUAGE: 'vi',
+      ENABLE_SYNDICATION_FALLBACK: 'false',
+    };
+    await initStorage(env);
+    await addTargetAccount(db, env, 'Flaky5t5', {});
+    await db.prepare("UPDATE settings SET value = 'true' WHERE key = 'accounts_seeded'").run();
+
+    const tgCalls = [];
+    const mockFetch = async (url, init = {}) => {
+      const s = String(url);
+      if (s.includes('/2/profile/Flaky5t5/about')) {
+        return new Response(JSON.stringify({ code: 200, message: 'OK', about_account: { based_in: 'Hong Kong' } }), { status: 200 });
+      }
+      if (s.includes('/2/profile/Flaky5t5/media')) {
+        return new Response(JSON.stringify({ code: 404, results: [] }), { status: 404 });
+      }
+      if (s.includes('/2/profile/Flaky5t5')) {
+        return new Response(JSON.stringify({ code: 404, message: 'User not found' }), { status: 404 });
+      }
+      if (s.includes('api.telegram.org/bot')) {
+        tgCalls.push({ method: s.split('/').pop(), body: JSON.parse(init.body) });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 401 } }), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    let caught = null;
+    try {
+      await fetchTimelineWithFallback('Flaky5t5', db, env, {
+        fetchImpl: mockFetch,
+        baseDelayMs: 0,
+      });
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught);
+    assert.equal(caught.errorCode, ErrorCodes.FX_404_TRANSIENT);
+    assert.equal(caught.verifiedViaAbout, true);
+    const cb = await getProviderCircuitState(db, 'fxtwitter');
+    assert.equal(cb.failures, 0);
+
+    await runPoll(env, { fetchImpl: mockFetch, sendDelayMs: 0, ignoreSchedule: true });
+    const accRow = await db.prepare("SELECT consecutive_404, consecutive_errors, last_error_code FROM accounts WHERE account_key = 'flaky5t5'").first();
+    assert.equal(Number(accRow.consecutive_404), 0);
+    assert.equal(Number(accRow.consecutive_errors), 1);
+    assert.equal(accRow.last_error_code, ErrorCodes.FX_404_TRANSIENT);
+  }
+
+  // 3) getJsonWithRetry HTTP 200 {code:404, reason:'suspended'} with retryOn404=true keeps FX_403_SUSPENDED & stops immediately
+  {
+    let calls = 0;
+    let err = null;
+    try {
+      await fetchUserMediaWithCursor('SuspJsonUser', {
+        maxAttempts: 3,
+        baseDelayMs: 0,
+        timeoutMs: 1000,
+        fetchImpl: async () => {
+          calls++;
+          return new Response(JSON.stringify({ code: 404, message: 'Unavailable', reason: 'suspended' }), { status: 200 });
+        },
+      });
+    } catch (e) {
+      err = e;
+    }
+    assert.ok(err);
+    assert.equal(err.errorCode, ErrorCodes.FX_403_SUSPENDED);
+    assert.equal(err.confirmedAccountBlock, true);
+    assert.equal(calls, 1);
+  }
+
+  // 4) /check @user singleAccountInteractive retries once inline on transient 404/500
+  {
+    let attempts = 0;
+    const res = await fetchTimelineWithFallback('RetryCheckUser', null, { ENABLE_SYNDICATION_FALLBACK: 'false' }, {
+      interactive: true,
+      singleAccountInteractive: true,
+      baseDelayMs: 0,
+      fetchImpl: async (url) => {
+        const s = String(url);
+        if (s.includes('/2/profile/RetryCheckUser/media')) {
+          attempts++;
+          if (attempts === 1) return new Response('boom', { status: 500 });
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              results: [{ id: '20', text: 'ok', author: { id: '20', screen_name: 'RetryCheckUser' }, media: { all: [{ type: 'photo', id: 'p20', url: 'https://pbs.twimg.com/media/20.jpg' }] } }],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ code: 404, message: 'not found' }), { status: 404 });
+      },
+    });
+    assert.equal(res.tweets.length, 1);
+    assert.equal(attempts, 2);
+  }
+
+  // 5) /backfill transient error keeps status='running', local ETA & Retry button; bf:rt: clears last_error & runs immediately; /backfill resume only revives latest job
+  {
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TARGET_ACCOUNTS: '5t5XUE',
+      TELEGRAM_BOT_TOKEN: '123:TEST',
+      TELEGRAM_CHAT_ID: '-100111',
+      ADMIN_USER_ID: '42',
+      BOT_LANGUAGE: 'vi',
+    };
+    await initStorage(env);
+    await addTargetAccount(db, env, '5t5XUE', {});
+
+    const tgCalls = [];
+    const mockTg = async (url, init = {}) => {
+      const s = String(url);
+      if (s.includes('api.telegram.org/bot')) {
+        const method = s.split('/').pop();
+        tgCalls.push({ method, body: JSON.parse(init.body) });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 501 } }), { status: 200 });
+      }
+      return new Response('ok', { status: 200 });
+    };
+
+    // Historical cancelled job
+    await createOrUpdateBackfillJob(db, {
+      jobId: 'bf_old_cancelled',
+      username: '5t5XUE',
+      requestedCount: 5,
+      deliveredCount: 0,
+      status: 'cancelled',
+      lastError: 'old error',
+    });
+
+    await handleTelegramUpdate(
+      { message: { text: '/backfill 5t5XUE 3', from: { id: 42 }, chat: { id: 42, type: 'private' } } },
+      env,
+      {
+        fetchImpl: mockTg,
+        processBackfillJobFn: async () => {
+          const e = new Error('HTTP 404 on https://api.fxtwitter.com/2/profile/5t5XUE/media');
+          e.errorCode = ErrorCodes.FX_404_TRANSIENT;
+          e.verifiedViaAbout = true;
+          throw e;
+        },
+      }
+    );
+
+    const activeJobs = await db.prepare("SELECT * FROM backfill_jobs WHERE account_key = '5t5xue' AND status = 'running'").all();
+    assert.equal(activeJobs.results.length, 1);
+    const jobId = activeJobs.results[0].job_id;
+    assert.ok(activeJobs.results[0].last_error);
+
+    const lastMsg = tgCalls.filter((c) => c.method === 'editMessageText').at(-1);
+    assert.ok(lastMsg.body.text.includes('Tạm lỗi'));
+    assert.ok(lastMsg.body.text.includes('GMT+7'));
+    const flatButtons = lastMsg.body.reply_markup.inline_keyboard.flat();
+    for (const btn of flatButtons) {
+      assert.ok(Buffer.byteLength(btn.callback_data, 'utf8') <= 64);
+    }
+    assert.ok(flatButtons.some((b) => b.callback_data === `bf:rt:${jobId}`));
+
+    // updateBackfillJobStatus clearError clears last_error to NULL
+    await updateBackfillJobStatus(db, jobId, 'paused', { clearError: true });
+    const cleared = await getBackfillJobById(db, jobId);
+    assert.equal(cleared.last_error, null);
+
+    // Clicking bf:rt:<jobId> clears error & runs Batch 1 immediately
+    let retried = false;
+    await handleTelegramUpdate(
+      {
+        callback_query: {
+          id: 'cb_rt_1',
+          from: { id: 42 },
+          data: `bf:rt:${jobId}`,
+          message: { message_id: 501, chat: { id: 42, type: 'private' } },
+        },
+      },
+      env,
+      {
+        fetchImpl: mockTg,
+        processBackfillJobFn: async (job) => {
+          retried = true;
+          await updateBackfillJobStatus(db, job.job_id, 'done', { clearError: true });
+          return { jobId: job.job_id, username: '5t5XUE', fetched: 3, deliveredTweets: 3, deliveredCount: 3, requestedCount: 3, status: 'done', completedReason: 'requested_met' };
+        },
+      }
+    );
+    assert.equal(retried, true);
+    const oldCancelled = await getBackfillJobById(db, 'bf_old_cancelled');
+    assert.equal(oldCancelled.status, 'cancelled');
+
+    // getLatestResumableBackfillJob prefers paused > running > cancelled and never revives old cancelled job
+    await createOrUpdateBackfillJob(db, { jobId: 'bf_paused_new', username: '5t5XUE', requestedCount: 2, deliveredCount: 0, status: 'paused', lastError: 'temp' });
+    const latest = await getLatestResumableBackfillJob(db, '5t5XUE');
+    assert.equal(latest.job_id, 'bf_paused_new');
+  }
+
+  // 6) Cron backfill backoff, hasPendingCronWork idle guard, non-starvation of job 2 & permanent auto-pause
+  {
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TARGET_ACCOUNTS: 'AccA,AccB',
+      TELEGRAM_BOT_TOKEN: '123:TEST',
+      TELEGRAM_CHAT_ID: '-100111',
+      ADMIN_USER_ID: '42',
+    };
+    await initStorage(env);
+    await db.prepare("UPDATE settings SET value = 'true' WHERE key = 'accounts_seeded'").run();
+    const futureSched = new Date(Date.now() + 3600_000).toISOString();
+    await addTargetAccount(db, env, 'AccA', {});
+    await addTargetAccount(db, env, 'AccB', {});
+    await db.prepare('UPDATE accounts SET next_scheduled_poll_at = ?').bind(futureSched).run();
+
+    await createOrUpdateBackfillJob(db, { jobId: 'bf_job1', username: 'AccA', requestedCount: 2, deliveredCount: 0, status: 'running', notifyChatId: '42' });
+    const bo = await recordBackfillRetryBackoff(db, 'bf_job1');
+    assert.equal(bo.count, 1);
+    assert.equal(bo.exhausted, false);
+
+    // Job 1 backed off -> cron stays idle (Zero-Write Idle Fast Path)
+    const idleCheck = await hasPendingCronWork(db);
+    assert.equal(idleCheck.idle, true);
+
+    // Add job 2 (due now) -> cron wakes up and runs job 2 (no starvation!)
+    await createOrUpdateBackfillJob(db, { jobId: 'bf_job2', username: 'AccB', requestedCount: 1, deliveredCount: 0, status: 'running', notifyChatId: '42' });
+    const awakeCheck = await hasPendingCronWork(db);
+    assert.equal(awakeCheck.idle, false);
+    assert.equal(awakeCheck.activeBackfill, true);
+
+    const tgCalls = [];
+    await runPoll(env, {
+      sendDelayMs: 0,
+      fetchImpl: async (url, init = {}) => {
+        const s = String(url);
+        if (s.includes('/2/profile/AccB/media')) {
+          return new Response(
+            JSON.stringify({ code: 200, results: [{ id: '1', text: 'b', author: { id: '2', screen_name: 'AccB' }, media: { all: [{ type: 'photo', id: 'pb1', url: 'https://pbs.twimg.com/media/b1.jpg' }] } }] }),
+            { status: 200 }
+          );
+        }
+        if (s.includes('api.telegram.org/bot')) {
+          tgCalls.push({ method: s.split('/').pop(), body: JSON.parse(init.body) });
+          return new Response(JSON.stringify({ ok: true, result: { message_id: 601 } }), { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    assert.equal((await getBackfillJobById(db, 'bf_job2')).status, 'done');
+    assert.equal((await getBackfillJobById(db, 'bf_job1')).status, 'running');
+
+    // Clear backoff on job 1, simulate permanent protected error -> auto-paused + notified with Retry/Cancel buttons
+    await clearBackfillRetryMeta(db, 'bf_job1');
+    await runPoll(env, {
+      sendDelayMs: 0,
+      fetchImpl: async (url, init = {}) => {
+        const s = String(url);
+        if (s.includes('/2/profile/AccA/media')) {
+          return new Response(JSON.stringify({ code: 403, message: 'Account is protected' }), { status: 403 });
+        }
+        if (s.includes('api.telegram.org/bot')) {
+          tgCalls.push({ method: s.split('/').pop(), body: JSON.parse(init.body) });
+          return new Response(JSON.stringify({ ok: true, result: { message_id: 602 } }), { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    assert.equal((await getBackfillJobById(db, 'bf_job1')).status, 'paused');
+    assert.equal(await getBackfillRetryMeta(db, 'bf_job1'), null);
+    const pauseNotice = tgCalls.filter((c) => c.method === 'sendMessage').at(-1);
+    assert.ok(pauseNotice.body.reply_markup.inline_keyboard.flat().some((b) => b.callback_data === 'bf:rt:bf_job1'));
+  }
+
+  // 7) /check retry buttons: ck:rt:_failed excludes protected/suspended/paused; pv:rs:ck: & pv:rs:bf: route BEFORE pv:rs:<provider>
+  {
+    const db = createMemoryD1();
+    const env = {
+      STATE_DB: db,
+      TARGET_ACCOUNTS: 'OkAcc,ErrAcc,PrivAcc',
+      TELEGRAM_BOT_TOKEN: '123:TEST',
+      TELEGRAM_CHAT_ID: '-100111',
+      ADMIN_USER_ID: '42',
+      BOT_LANGUAGE: 'vi',
+    };
+    await initStorage(env);
+    await addTargetAccount(db, env, 'OkAcc', {});
+    await addTargetAccount(db, env, 'ErrAcc', {});
+    await addTargetAccount(db, env, 'PrivAcc', {});
+    await db.prepare("UPDATE accounts SET status = 'error', last_error_code = 'FX_5XX', consecutive_errors = 3 WHERE account_key = 'erracc'").run();
+    await db.prepare("UPDATE accounts SET status = 'protected', last_error_code = 'FX_403_PROTECTED', consecutive_errors = 5 WHERE account_key = 'privacc'").run();
+
+    const failedList = await listFailedMonitoredAccounts(db);
+    assert.deepEqual(failedList.map((a) => a.accountKey), ['erracc']);
+
+    const tgCalls = [];
+    const mockTg = async (url, init = {}) => {
+      if (String(url).includes('api.telegram.org/bot')) {
+        tgCalls.push({ method: String(url).split('/').pop(), body: JSON.parse(init.body) });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 701 } }), { status: 200 });
+      }
+      return new Response('ok', { status: 200 });
+    };
+
+    // Open circuit breaker, then click pv:rs:ck:erracc -> MUST reset CB & run check (NOT reject as invalid provider 'ck'!)
+    for (let i = 0; i < 6; i++) {
+      await recordProviderCircuitFailure(db, 'fxtwitter', { threshold: 5, cooldownSeconds: 180 });
+    }
+    assert.equal((await getProviderCircuitState(db, 'fxtwitter')).state, 'open');
+
+    let checkedUser = null;
+    const cbRes = await handleTelegramUpdate(
+      {
+        callback_query: {
+          id: 'cb_pv_ck',
+          from: { id: 42 },
+          data: 'pv:rs:ck:erracc',
+          message: { message_id: 701, chat: { id: 42, type: 'private' } },
+        },
+      },
+      env,
+      {
+        fetchImpl: mockTg,
+        pollAccountFn: async (acc) => {
+          checkedUser = typeof acc === 'string' ? acc : acc.username;
+          return { username: checkedUser, fetched: 1, deliveredTweets: 0, failedTweets: 0 };
+        },
+      }
+    );
+    assert.equal(cbRes.action, 'pv:rs:ck');
+    assert.equal(cbRes.reset, true);
+    assert.equal(checkedUser, 'ErrAcc');
+    assert.equal((await getProviderCircuitState(db, 'fxtwitter')).state, 'closed');
+
+    // pv:rs:bf:<jobId> also routes BEFORE generic pv:rs:
+    await createOrUpdateBackfillJob(db, { jobId: 'bf_cb_job', username: 'ErrAcc', requestedCount: 1, deliveredCount: 0, status: 'paused' });
+    let ranJobId = null;
+    const cbBf = await handleTelegramUpdate(
+      {
+        callback_query: {
+          id: 'cb_pv_bf',
+          from: { id: 42 },
+          data: 'pv:rs:bf:bf_cb_job',
+          message: { message_id: 702, chat: { id: 42, type: 'private' } },
+        },
+      },
+      env,
+      {
+        fetchImpl: mockTg,
+        processBackfillJobFn: async (job) => {
+          ranJobId = job.job_id;
+          return { jobId: job.job_id, username: 'ErrAcc', fetched: 1, deliveredTweets: 1, deliveredCount: 1, requestedCount: 1, status: 'done', completedReason: 'requested_met' };
+        },
+      }
+    );
+    assert.equal(cbBf.action, 'pv:rs:bf');
+    assert.equal(ranJobId, 'bf_cb_job');
+  }
+
+  // 8) src/time.js, /tz command, colon-safe tz:set:GMT+05:30 & error_ux describeError
+  {
+    assert.equal(parseTimezoneSpec('Asia/Ho_Chi_Minh').valid, true);
+    assert.equal(parseTimezoneSpec('+7').label, 'GMT+7');
+    assert.equal(parseTimezoneSpec('UTC+9').label, 'GMT+9');
+    assert.equal(parseTimezoneSpec('-05:00').label, 'GMT-5');
+    assert.equal(parseTimezoneSpec('GMT+05:30').label, 'GMT+5:30');
+    assert.equal(parseTimezoneSpec('Invalid/Zone').valid, false);
+    assert.equal(resolveEffectiveTimezoneSpec('', '', 'vi'), 'Asia/Ho_Chi_Minh');
+    assert.equal(resolveEffectiveTimezoneSpec('', '', 'en'), 'UTC');
+    assert.equal(formatLocalTime('2026-12-27T04:00:00Z', 'GMT+7'), '11:00 (GMT+7)');
+    assert.ok(formatWaitAndLocalTime('2026-12-27T04:05:00Z', 'GMT+7', 'vi', Date.parse('2026-12-27T04:02:00Z')).includes('11:05 GMT+7'));
+
+    const desc = describeError(ErrorCodes.FX_404_TRANSIENT, { lang: 'vi', tzSpec: 'Asia/Ho_Chi_Minh', verifiedViaAbout: true });
+    assert.equal(desc.retryable, true);
+    assert.ok(desc.cause.includes('/about'));
+    assert.ok(desc.advice.includes('GMT+7'));
+
+    const db = createMemoryD1();
+    const env = { STATE_DB: db, TELEGRAM_BOT_TOKEN: '123:TEST', TELEGRAM_CHAT_ID: '-100111', ADMIN_USER_ID: '42', BOT_LANGUAGE: 'vi' };
+    await initStorage(env);
+    const mockTg = async () => new Response(JSON.stringify({ ok: true, result: { message_id: 801 } }), { status: 200 });
+
+    const tzCb = await handleTelegramUpdate(
+      {
+        callback_query: {
+          id: 'cb_tz_colon',
+          from: { id: 42 },
+          data: 'tz:set:GMT+05:30',
+          message: { message_id: 801, chat: { id: 42, type: 'private' } },
+        },
+      },
+      env,
+      { fetchImpl: mockTg }
+    );
+    assert.equal(tzCb.ok, true);
+    assert.equal(await getEffectiveTimezone(db, env, 'vi'), 'GMT+5:30');
+    const badSet = await setTimezone(db, 'Mars/Olympus');
+    assert.equal(badSet.ok, false);
+  }
+});
+
 

@@ -305,6 +305,7 @@ export async function fetchTimelineWithFallback(
     dryRun = false,
     seenCheckFn = null,
     interactive = false,
+    singleAccountInteractive = false,
     maxRssHydrate = 5,
     runId = null,
     baseDelayMs = undefined,
@@ -324,8 +325,9 @@ export async function fetchTimelineWithFallback(
   const rssTemplates = getRssTemplates(env);
   const hasMultiple = pipeline.length > 1;
   const isCursorBackfill = Boolean(startCursor);
-  const fxTimeoutMs = interactive ? 10000 : 15000;
+  const fxTimeoutMs = singleAccountInteractive ? 8000 : interactive ? 10000 : 15000;
   const syndTimeoutMs = interactive ? 7000 : 12000;
+  const effBaseDelayMs = baseDelayMs !== undefined ? baseDelayMs : singleAccountInteractive ? 500 : undefined;
 
   let primaryErr = null;
   let lastErr = null;
@@ -356,7 +358,13 @@ export async function fetchTimelineWithFallback(
     const hasNextProvider = pipeline
       .slice(i + 1)
       .some((nextName) => !(nextName === 'syndication_tl' && accountStatus === 'protected') && !(isCursorBackfill && (nextName === 'syndication_tl' || nextName === 'rss')));
-    const perProviderAttempts = interactive ? 1 : hasMultiple && hasNextProvider ? 2 : 3;
+    const perProviderAttempts = singleAccountInteractive
+      ? 2
+      : interactive
+        ? 1
+        : hasMultiple && hasNextProvider
+          ? 2
+          : 3;
     const t0 = Date.now();
 
     try {
@@ -378,7 +386,7 @@ export async function fetchTimelineWithFallback(
           timeoutMs: fxTimeoutMs,
           recentlySucceeded,
           consecutiveErrors,
-          ...(baseDelayMs !== undefined ? { baseDelayMs } : {}),
+          ...(effBaseDelayMs !== undefined ? { baseDelayMs: effBaseDelayMs } : {}),
         });
       } else if (name === 'fxembed_mirror') {
         res = await fetchUserMediaWithCursor(username, {
@@ -397,7 +405,7 @@ export async function fetchTimelineWithFallback(
           timeoutMs: fxTimeoutMs,
           recentlySucceeded,
           consecutiveErrors,
-          ...(baseDelayMs !== undefined ? { baseDelayMs } : {}),
+          ...(effBaseDelayMs !== undefined ? { baseDelayMs: effBaseDelayMs } : {}),
         });
       } else if (name === 'syndication_tl') {
         res = await fetchSyndicationTimeline(username, {
@@ -451,6 +459,7 @@ export async function fetchTimelineWithFallback(
         db &&
         !dryRun &&
         !isEmptyGuard &&
+        err?.errorCode !== ErrorCodes.FX_404_TRANSIENT &&
         (isFailoverEligible(err) ||
           err?.errorCode === ErrorCodes.SYND_403 ||
           err?.errorCode === ErrorCodes.RSS_PARSE_ERROR)

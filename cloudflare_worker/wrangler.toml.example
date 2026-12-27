@@ -29,6 +29,9 @@ TARGET_ACCOUNTS = "NASA,SpaceX"
 MEDIA_TYPES = "photo,video,gif"
 SEND_AS_DOCUMENT = "false"
 BOT_LANGUAGE = "en"
+# Optional display timezone for Telegram messages/ETA (e.g. "Asia/Ho_Chi_Minh", "+7", "UTC").
+# Empty = auto ("Asia/Ho_Chi_Minh" when language is vi, else "UTC"). Can also be set via /tz.
+BOT_TIMEZONE = ""
 INCLUDE_REPOSTS = "false"
 MAX_PAGES_PER_POLL = "1"
 MAX_TWEETS_PER_RUN = "5"

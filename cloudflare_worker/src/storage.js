@@ -4,6 +4,7 @@ import {
   clampPollIntervalSec,
   computeStaggeredSchedule,
 } from './scheduler.js';
+import { parseTimezoneSpec, resolveEffectiveTimezoneSpec } from './time.js';
 
 const KV_STATE_KEY = 'state:v1';
 const MAX_SENT_ENTRIES = 50000;
@@ -772,13 +773,13 @@ export async function getPollableAccounts(db, env, { ignoreSchedule = false } = 
   }));
 }
 
-export async function hasPendingCronWork(db) {
+export async function hasPendingCronWork(db, nowMs = Date.now()) {
   const seeded = await getSetting(db, 'accounts_seeded');
   if (seeded !== 'true') {
     return { idle: false, reason: 'not_seeded' };
   }
-  const nowStr = nowIso();
-  const [dueAccount, dueRetry, duePending, activeBackfill] = await Promise.all([
+  const nowStr = new Date(nowMs).toISOString();
+  const [dueAccount, dueRetry, duePending, activeBackfills] = await Promise.all([
     db
       .prepare(
         `SELECT 1 AS hit FROM accounts
@@ -812,19 +813,27 @@ export async function hasPendingCronWork(db) {
       .first(),
     db
       .prepare(
-        `SELECT 1 AS hit FROM backfill_jobs
+        `SELECT job_id FROM backfill_jobs
          WHERE status IN ('queued', 'running')
-         LIMIT 1`
+         LIMIT 10`
       )
-      .first(),
+      .all(),
   ]);
+  let activeBackfill = false;
+  const bfRows = activeBackfills?.results || [];
+  for (const row of bfRows) {
+    if (await isBackfillJobDue(db, row.job_id, nowMs)) {
+      activeBackfill = true;
+      break;
+    }
+  }
   if (dueAccount || dueRetry || duePending || activeBackfill) {
     return {
       idle: false,
       dueAccount: Boolean(dueAccount),
       dueRetry: Boolean(dueRetry),
       duePending: Boolean(duePending),
-      activeBackfill: Boolean(activeBackfill),
+      activeBackfill,
     };
   }
   return { idle: true };
@@ -1249,6 +1258,44 @@ export async function setLanguage(db, lang) {
   if (!normalized) return null;
   await setSetting(db, 'language', normalized);
   return normalized;
+}
+
+export async function getEffectiveTimezone(db, env, lang = 'en') {
+  const saved = db ? await getSetting(db, 'timezone') : null;
+  return resolveEffectiveTimezoneSpec(saved, env?.BOT_TIMEZONE, lang);
+}
+
+export async function setTimezone(db, rawSpec) {
+  const parsed = parseTimezoneSpec(rawSpec);
+  if (!parsed.valid) return { ok: false };
+  await setSetting(db, 'timezone', parsed.spec);
+  return { ok: true, ...parsed };
+}
+
+export async function listFailedMonitoredAccounts(db) {
+  const res = await db
+    .prepare(
+      `SELECT * FROM accounts
+       WHERE is_monitored = 1
+         AND status IN ('active', 'error')
+         AND (last_error_code IS NOT NULL OR consecutive_errors > 0)
+       ORDER BY last_checked_at ASC`
+    )
+    .all();
+  return (res?.results || []).map((r) => ({
+    ...r,
+    accountKey: r.account_key,
+    username: r.username,
+    xUserId: r.x_user_id || null,
+    status: r.status || 'active',
+    isMonitored: Boolean(r.is_monitored),
+    lastTweetId: r.last_tweet_id || null,
+    lastSuccessAt: r.last_success_at || null,
+    consecutiveErrors: Number(r.consecutive_errors) || 0,
+    consecutive404: Number(r.consecutive_404) || 0,
+    lastErrorCode: r.last_error_code || null,
+    lastError: r.last_error || null,
+  }));
 }
 
 // --- Polling Schedule, Video Upload Config & Worker Public URL (v0.9.0) ---
@@ -2880,22 +2927,127 @@ export async function listBackfillJobs(db, limit = 20) {
   return res?.results || [];
 }
 
+const BACKFILL_RETRY_MINUTES = [5, 10, 15, 15, 15];
+const BACKFILL_RETRY_MAX_FAILURES = 6;
+
+export async function getBackfillJobById(db, jobId) {
+  const clean = String(jobId || '').trim();
+  if (!clean) return null;
+  return db.prepare('SELECT * FROM backfill_jobs WHERE job_id = ?').bind(clean).first();
+}
+
+export async function getLatestResumableBackfillJob(db, usernameOrJobId) {
+  const raw = String(usernameOrJobId || '').trim();
+  if (!raw) return null;
+  const byId = await db
+    .prepare(
+      `SELECT * FROM backfill_jobs
+       WHERE job_id = ? AND status IN ('paused', 'running', 'queued', 'cancelled')
+       LIMIT 1`
+    )
+    .bind(raw)
+    .first();
+  if (byId) return byId;
+
+  const key = normUser(raw);
+  return db
+    .prepare(
+      `SELECT * FROM backfill_jobs
+       WHERE account_key = ? AND status IN ('paused', 'running', 'queued', 'cancelled')
+       ORDER BY CASE status
+         WHEN 'paused' THEN 0
+         WHEN 'running' THEN 1
+         WHEN 'queued' THEN 1
+         ELSE 2
+       END ASC, updated_at DESC
+       LIMIT 1`
+    )
+    .bind(key)
+    .first();
+}
+
+export async function getBackfillRetryMeta(db, jobId) {
+  const clean = String(jobId || '').trim();
+  if (!clean) return null;
+  const raw = await getSetting(db, `bf_retry:${clean}`);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      count: Math.max(0, Number(parsed.count) || 0),
+      nextRetryAt: parsed.nextRetryAt ? String(parsed.nextRetryAt) : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function recordBackfillRetryBackoff(db, jobId, { nowMs = Date.now() } = {}) {
+  const clean = String(jobId || '').trim();
+  const prev = await getBackfillRetryMeta(db, clean);
+  const count = (prev?.count || 0) + 1;
+  const exhausted = count >= BACKFILL_RETRY_MAX_FAILURES;
+  const delayMin = BACKFILL_RETRY_MINUTES[Math.min(BACKFILL_RETRY_MINUTES.length - 1, Math.max(0, count - 1))];
+  const nextRetryAt = exhausted ? null : new Date(nowMs + delayMin * 60 * 1000).toISOString();
+  await setSetting(db, `bf_retry:${clean}`, JSON.stringify({ count, nextRetryAt }));
+  return { count, delayMin, nextRetryAt, exhausted };
+}
+
+export async function clearBackfillRetryMeta(db, jobId) {
+  const clean = String(jobId || '').trim();
+  if (!clean) return;
+  await db.prepare('DELETE FROM settings WHERE key = ?').bind(`bf_retry:${clean}`).run();
+}
+
+export async function isBackfillJobDue(db, jobId, nowMs = Date.now()) {
+  const meta = await getBackfillRetryMeta(db, jobId);
+  if (!meta?.nextRetryAt) return true;
+  const targetMs = Date.parse(meta.nextRetryAt);
+  if (!Number.isFinite(targetMs)) return true;
+  return nowMs >= targetMs;
+}
+
 export async function updateBackfillJobStatus(db, usernameOrJobId, status, extra = {}) {
   const raw = String(usernameOrJobId || '').trim();
   const key = normUser(raw);
   const ts = nowIso();
+  const shouldClearError = Boolean(extra.clearError) || (Object.prototype.hasOwnProperty.call(extra, 'lastError') && extra.lastError === null);
+  const hasExplicitError = !shouldClearError && Object.prototype.hasOwnProperty.call(extra, 'lastError') && extra.lastError !== undefined;
   const allowedStatuses =
     status === 'running'
       ? "('queued', 'running', 'paused', 'cancelled')"
       : "('queued', 'running', 'paused')";
-  const result = await db
-    .prepare(
-      `UPDATE backfill_jobs
-       SET status = ?, last_error = COALESCE(?, last_error), updated_at = ?
-       WHERE job_id = ? OR (account_key = ? AND status IN ${allowedStatuses})`
-    )
-    .bind(status, extra.lastError ?? null, ts, raw, key)
-    .run();
+
+  let result;
+  if (shouldClearError) {
+    result = await db
+      .prepare(
+        `UPDATE backfill_jobs
+         SET status = ?, last_error = NULL, updated_at = ?
+         WHERE job_id = ? OR (account_key = ? AND status IN ${allowedStatuses})`
+      )
+      .bind(status, ts, raw, key)
+      .run();
+  } else if (hasExplicitError) {
+    result = await db
+      .prepare(
+        `UPDATE backfill_jobs
+         SET status = ?, last_error = ?, updated_at = ?
+         WHERE job_id = ? OR (account_key = ? AND status IN ${allowedStatuses})`
+      )
+      .bind(status, String(extra.lastError).slice(0, 300), ts, raw, key)
+      .run();
+  } else {
+    result = await db
+      .prepare(
+        `UPDATE backfill_jobs
+         SET status = ?, updated_at = ?
+         WHERE job_id = ? OR (account_key = ? AND status IN ${allowedStatuses})`
+      )
+      .bind(status, ts, raw, key)
+      .run();
+  }
   return Number(result?.meta?.changes || 0);
 }
 
@@ -2953,6 +3105,24 @@ export async function runPeriodicMaintenance(db, { intervalMinutes = 120, force 
     .prepare('DELETE FROM account_daily_stats WHERE day_utc < ?')
     .bind(dailyCutoffDay)
     .run();
+  // Clean orphaned bf_retry:* settings whose job is done/cancelled/missing
+  const bfRetryRows = await db
+    .prepare("SELECT key FROM settings WHERE key LIKE 'bf_retry:%'")
+    .all();
+  let bfRetryPruned = 0;
+  for (const r of bfRetryRows?.results || []) {
+    const jid = String(r.key).slice('bf_retry:'.length);
+    const job = jid
+      ? await db
+          .prepare("SELECT status FROM backfill_jobs WHERE job_id = ? AND status IN ('queued', 'running', 'paused')")
+          .bind(jid)
+          .first()
+      : null;
+    if (!job) {
+      await db.prepare('DELETE FROM settings WHERE key = ?').bind(r.key).run();
+      bfRetryPruned++;
+    }
+  }
   await setSetting(db, 'last_prune_at', nowIso());
   return {
     skipped: false,
@@ -2961,6 +3131,7 @@ export async function runPeriodicMaintenance(db, { intervalMinutes = 120, force 
     logsPruned: Number(logsRes?.meta?.changes || 0),
     alertsPruned: Number(alertsRes?.meta?.changes || 0),
     dailyStatsPruned: Number(dailyRes?.meta?.changes || 0),
+    bfRetryPruned,
   };
 }
 

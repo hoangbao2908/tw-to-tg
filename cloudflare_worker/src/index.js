@@ -1,4 +1,5 @@
 import { handleTelegramUpdate, isAuthorizedMessage, setupTelegramWebhook } from './bot.js';
+import { describeError, isTransientErrorCode } from './error_ux.js';
 import {
   getFxBaseUrls,
   getFxMirrorUrls,
@@ -33,6 +34,7 @@ import {
 import {
   acquirePollLock,
   claimPendingTweet,
+  clearBackfillRetryMeta,
   createOrUpdateBackfillJob,
   deletePendingTweet,
   deleteRetryItem,
@@ -50,6 +52,7 @@ import {
   getEffectiveRecipients,
   getEffectiveSendAsDocument,
   getEffectiveSensitiveMode,
+  getEffectiveTimezone,
   getEffectiveVideoConfig,
   getEffectiveWorkerPublicUrl,
   getGlobalPollIntervalSec,
@@ -64,6 +67,7 @@ import {
   hasAccount,
   hasPendingCronWork,
   initStorage,
+  isBackfillJobDue,
   isTweetSeen,
   listAccountsMap,
   listMonitoredAccountsForPolling,
@@ -76,6 +80,7 @@ import {
   recordAccountFailure,
   recordAccountSuccess,
   recordBackfillJobError,
+  recordBackfillRetryBackoff,
   recordPendingTweetFailure,
   recordPollRun,
   releasePendingTweetClaim,
@@ -84,9 +89,11 @@ import {
   restoreBackup,
   runPeriodicMaintenance,
   touchAccountChecked,
+  updateBackfillJobStatus,
   upsertRetryItem,
 } from './storage.js';
 import { callTelegram, deliverTweet, escapeHtml } from './telegram.js';
+import { formatLocalTime } from './time.js';
 
 export function computeDynamicBackfillBatch(budgetRemaining, recipientCount = 1) {
   const chats = Math.max(1, Number(recipientCount) || 1);
@@ -95,6 +102,38 @@ export function computeDynamicBackfillBatch(budgetRemaining, recipientCount = 1)
   const budgetCap = Math.floor(Math.max(0, safeRem - 4) / perTweetSubrequests);
   const telegramChatCap = Math.max(3, Math.floor(12 / chats));
   return Math.min(10, Math.max(3, Math.min(budgetCap, telegramChatCap)));
+}
+
+function formatBackfillPausedNotice(job, desc, lang = 'en', { exhausted = false } = {}) {
+  const isVi = lang === 'vi';
+  const user = escapeHtml(job.username || '');
+  const delivered = Number(job.delivered_count) || 0;
+  const requested = Number(job.requested_count) || 0;
+  const lines = [
+    isVi
+      ? `<b>⏸ Kéo bù tạm dừng — @${user}</b> (${delivered}/${requested})`
+      : `<b>⏸ Backfill paused — @${user}</b> (${delivered}/${requested})`,
+    isVi
+      ? `• Nguyên nhân: ${escapeHtml(desc.cause)} [<code>${escapeHtml(desc.code)}</code>]`
+      : `• Cause: ${escapeHtml(desc.cause)} [<code>${escapeHtml(desc.code)}</code>]`,
+  ];
+  if (exhausted) {
+    lines.push(
+      isVi
+        ? '• Đã tự thử lại nhiều lần nhưng vẫn lỗi nên bot tạm dừng để tránh tốn lượt.'
+        : '• Paused automatically after repeated transient failures.'
+    );
+  }
+  lines.push(`• ${escapeHtml(desc.advice)}`);
+  const replyMarkup = {
+    inline_keyboard: [
+      [
+        { text: isVi ? '🔄 Thử lại ngay' : '🔄 Retry now', callback_data: `bf:rt:${job.job_id}`.slice(0, 64) },
+        { text: isVi ? '⏹ Hủy tác vụ' : '⏹ Cancel job', callback_data: `bf:c:${job.job_id}`.slice(0, 64) },
+      ],
+    ],
+  };
+  return { text: lines.join('\n'), replyMarkup };
 }
 
 function formatBackfillDateShort(unixSec) {
@@ -1162,6 +1201,7 @@ export async function pollAccount(
     workerPublicUrl = '',
     globalIntervalSec = null,
     interactive = false,
+    singleAccountInteractive = false,
     source = 'cron',
     runId = null,
   } = {}
@@ -1290,6 +1330,7 @@ export async function pollAccount(
       dryRun,
       seenCheckFn: (tid) => isTweetSeen(db, tid),
       interactive,
+      singleAccountInteractive,
       runId,
     }
   );
@@ -1815,16 +1856,28 @@ export async function runPoll(
           const failState = await recordAccountFailure(db, accKey, {
             errorCode,
             errorMessage: safeMsg,
-            is404: errorCode === ErrorCodes.FX_404_NOT_FOUND || err?.status === 404,
+            is404: errorCode === ErrorCodes.FX_404_NOT_FOUND,
             isPermanentBlock: Boolean(blockedStatus),
             blockedStatus,
           });
 
           if (failState.transitionedToBlocked) {
+            const lang = await getEffectiveLanguage(db, env);
+            const tzSpec = await getEffectiveTimezone(db, env, lang);
+            const desc = describeError(err, {
+              lang,
+              tzSpec,
+              nextPollAt: failState.nextPollAt,
+              cronTickMinutes: getCronTickMinutes(env),
+              rawMessage: safeMsg,
+            });
+            const nextRetryLocal = failState.nextPollAt
+              ? formatLocalTime(failState.nextPollAt, tzSpec, { includeDate: true })
+              : 'paused';
             await sendAdminAlert(db, env, {
               alertKey: `account_blocked:${accKey}:${failState.status}`,
               title: `Account @${accName} requires attention (${failState.status})`,
-              detail: `Error: ${errorCode}\nConsecutive errors: ${failState.consecutiveErrors} (404s: ${failState.consecutive404})\nNext retry: ${failState.nextPollAt || 'paused'}\nReason: ${safeMsg}`,
+              detail: `${desc.title} [${errorCode}]\n${desc.cause}\nConsecutive errors: ${failState.consecutiveErrors} (404s: ${failState.consecutive404})\nNext retry: ${nextRetryLocal}`,
               fetchImpl,
             });
           }
@@ -1837,12 +1890,14 @@ export async function runPoll(
       }
     }
 
-    // 3) Advance any active resumable backfill jobs if budget remains
+    // 3) Advance up to 1 due resumable backfill job if budget remains (fetch 5 to avoid starvation by backed-off jobs)
     const backfillResults = [];
     if (!dryRun && backfill === 0 && budget.canSpend(6)) {
-      const jobs = await getActiveBackfillJobs(db, 1);
+      const jobs = await getActiveBackfillJobs(db, 5);
       for (const job of jobs) {
         if (!budget.canSpend(4)) break;
+        const isDue = await isBackfillJobDue(db, job.job_id);
+        if (!isDue) continue;
         const jobRecipients = await getRecipientsForAccount(db, env, job.account_key || job.username);
         const dynamicMaxPerBatch = computeDynamicBackfillBatch(budget.remaining(), jobRecipients.length);
         try {
@@ -1858,6 +1913,10 @@ export async function runPoll(
             workerPublicUrl,
             runId,
           });
+          await clearBackfillRetryMeta(db, job.job_id);
+          if (job.last_error && bfRes.status !== 'done') {
+            await updateBackfillJobStatus(db, job.job_id, bfRes.status, { clearError: true }).catch(() => {});
+          }
           backfillResults.push(bfRes);
           summary.delivered += bfRes.deliveredTweets || 0;
           if (bfRes.status === 'done' && source === 'cron' && env?.TELEGRAM_BOT_TOKEN) {
@@ -1883,23 +1942,93 @@ export async function runPoll(
           }
         } catch (err) {
           if (err?.isBudgetExceeded) break;
+          const errorCode = err?.errorCode || 'BACKFILL_ERROR';
           const safeErrMsg = redactSecrets(err.message || String(err), env).slice(0, 300);
-          await recordBackfillJobError(db, job.job_id, safeErrMsg).catch(() => {});
           await logger.recordError({
             component: 'backfill',
             accountKey: job.username,
-            errorCode: err?.errorCode || 'BACKFILL_ERROR',
+            errorCode,
             reason: safeErrMsg,
           });
-          if (job.last_error) {
-            await sendAdminAlert(db, env, {
-              alertKey: `backfill_stalled:${job.job_id}`,
-              title: `Backfill job stalled (@${job.username})`,
-              detail: `Job ${job.job_id} (${job.delivered_count}/${job.requested_count}) failed consecutively.\nLast error: ${safeErrMsg}`,
-              fetchImpl,
+          const lang = await getEffectiveLanguage(db, env);
+          const tzSpec = await getEffectiveTimezone(db, env, lang);
+          const transient = isTransientErrorCode(errorCode);
+          const targetNotifyChat = job.notify_chat_id || firstAdminChatId(env);
+
+          if (!transient) {
+            await updateBackfillJobStatus(db, job.job_id, 'paused', { lastError: safeErrMsg }).catch(() => {});
+            await clearBackfillRetryMeta(db, job.job_id);
+            if (source === 'cron' && env?.TELEGRAM_BOT_TOKEN && targetNotifyChat) {
+              const desc = describeError(err, {
+                lang,
+                tzSpec,
+                cronTickMinutes: getCronTickMinutes(env),
+                rawMessage: safeErrMsg,
+              });
+              const notice = formatBackfillPausedNotice(job, desc, lang, { exhausted: false });
+              await callTelegram(
+                env.TELEGRAM_BOT_TOKEN,
+                'sendMessage',
+                {
+                  chat_id: targetNotifyChat,
+                  text: notice.text,
+                  parse_mode: 'HTML',
+                  disable_web_page_preview: true,
+                  reply_markup: notice.replyMarkup,
+                },
+                fetchImpl,
+                false,
+                { maxAttempts: 2, timeoutMs: 10000 }
+              ).catch(() => {});
+            }
+          } else {
+            const backoff = await recordBackfillRetryBackoff(db, job.job_id);
+            const desc = describeError(err, {
+              lang,
+              tzSpec,
+              openUntil: err?.openUntil || null,
+              nextPollAt: backoff.nextRetryAt,
+              cronTickMinutes: getCronTickMinutes(env),
+              rawMessage: safeErrMsg,
             });
+            if (backoff.exhausted) {
+              await updateBackfillJobStatus(db, job.job_id, 'paused', { lastError: safeErrMsg }).catch(() => {});
+              await clearBackfillRetryMeta(db, job.job_id);
+              if (source === 'cron' && env?.TELEGRAM_BOT_TOKEN && targetNotifyChat) {
+                const notice = formatBackfillPausedNotice(job, desc, lang, { exhausted: true });
+                await callTelegram(
+                  env.TELEGRAM_BOT_TOKEN,
+                  'sendMessage',
+                  {
+                    chat_id: targetNotifyChat,
+                    text: notice.text,
+                    parse_mode: 'HTML',
+                    disable_web_page_preview: true,
+                    reply_markup: notice.replyMarkup,
+                  },
+                  fetchImpl,
+                  false,
+                  { maxAttempts: 2, timeoutMs: 10000 }
+                ).catch(() => {});
+              }
+            } else {
+              await recordBackfillJobError(db, job.job_id, safeErrMsg).catch(() => {});
+              if (backoff.count === 2) {
+                const nextLocal = backoff.nextRetryAt
+                  ? formatLocalTime(backoff.nextRetryAt, tzSpec, { includeDate: false })
+                  : '-';
+                await sendAdminAlert(db, env, {
+                  alertKey: `backfill_stalled:${job.job_id}`,
+                  title: `Backfill job stalled (@${job.username})`,
+                  detail: `Job ${job.job_id} (${job.delivered_count}/${job.requested_count}) — ${desc.title} [${errorCode}]\n${desc.cause}\nNext auto-retry: ${nextLocal}`,
+                  fetchImpl,
+                });
+              }
+            }
           }
         }
+        // Only process 1 due backfill job per cron tick
+        break;
       }
     }
 

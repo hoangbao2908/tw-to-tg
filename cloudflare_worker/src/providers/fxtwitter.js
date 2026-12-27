@@ -267,6 +267,8 @@ async function getJsonWithRetry(
             if (data.code === 404 && isSuspendedReason) {
               err.errorCode = ErrorCodes.FX_403_SUSPENDED;
               err.confirmedAccountBlock = true;
+              err.noRetry = true;
+              throw err;
             }
             if (data.code === 404 && !retryOn404) {
               const msg = typeof data.message === 'string' ? data.message.trim() : '';
@@ -278,7 +280,7 @@ async function getJsonWithRetry(
               err.noRetry = true;
               throw err;
             }
-            if (data.code === 404 && retryOn404) {
+            if (data.code === 404 && retryOn404 && !err.confirmedAccountBlock) {
               err.errorCode =
                 attempt + 1 < maxAttempts ? ErrorCodes.FX_404_TRANSIENT : ErrorCodes.FX_404_NOT_FOUND;
             }
@@ -320,6 +322,7 @@ export function isFailoverEligible(err) {
   return (
     err.errorCode === ErrorCodes.FX_5XX ||
     err.errorCode === ErrorCodes.FX_403_TRANSIENT ||
+    err.errorCode === ErrorCodes.FX_404_TRANSIENT ||
     err.errorCode === ErrorCodes.FX_TIMEOUT ||
     err.errorCode === ErrorCodes.FX_NETWORK ||
     err.errorCode === ErrorCodes.FX_429_RATE_LIMIT ||
@@ -371,6 +374,29 @@ function makeConfirmedBlockError(status, message) {
   err.noRetry = true;
   err.confirmedAccountBlock = true;
   return err;
+}
+
+async function probeV2About(
+  upstream,
+  cleanHandle,
+  { fetchImpl = fetch, baseDelayMs = 0, timeoutMs = 5000 } = {}
+) {
+  const aboutUrl = `${upstream}/2/profile/${encodeURIComponent(cleanHandle)}/about`;
+  const data = await getJsonWithRetry(aboutUrl, fetchImpl, 1, {
+    retryOn404: false,
+    baseDelayMs,
+    timeoutMs: Math.min(5000, timeoutMs),
+  });
+  if (isPlainObject(data?.about_account) && Object.keys(data.about_account).length > 0) {
+    return {
+      status: 'ok',
+      user: { screen_name: cleanHandle, id: null, protected: false },
+      verifiedVia: 'about',
+      errorCode: null,
+      message: '',
+    };
+  }
+  return null;
 }
 
 async function fetchEndpointWithCursor(
@@ -518,7 +544,8 @@ export async function fetchUserMediaWithCursor(username, options = {}) {
       ? baseUrls.map((u) => String(u).replace(/\/+$/, ''))
       : [String(baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, '')];
 
-  const attemptTarget = async (upstream, handleOrId, onRetryableError = null) => {
+  const attemptTarget = async (upstream, handleOrId, onRetryableError = null, { overrideMaxAttempts = null } = {}) => {
+    const effAttempts = overrideMaxAttempts !== null ? overrideMaxAttempts : maxAttempts;
     if (includeReposts) {
       try {
         return await fetchEndpointWithCursor(upstream, handleOrId, username, 'statuses', {
@@ -530,7 +557,7 @@ export async function fetchUserMediaWithCursor(username, options = {}) {
           includeQuoteMedia,
           provider,
           fetchImpl,
-          maxAttempts,
+          maxAttempts: effAttempts,
           baseDelayMs,
           timeoutMs,
           onRetryableError,
@@ -549,7 +576,7 @@ export async function fetchUserMediaWithCursor(username, options = {}) {
       includeQuoteMedia,
       provider,
       fetchImpl,
-      maxAttempts,
+      maxAttempts: effAttempts,
       baseDelayMs,
       timeoutMs,
       onRetryableError,
@@ -557,6 +584,11 @@ export async function fetchUserMediaWithCursor(username, options = {}) {
   };
 
   let lastErr = null;
+  const numericUserId =
+    xUserId && /^\d+$/.test(String(xUserId).trim()) && !/^id:/i.test(String(username))
+      ? String(xUserId).trim()
+      : null;
+
   for (let idx = 0; idx < upstreams.length; idx++) {
     const upstream = upstreams[idx];
     let profileProbeResult = undefined;
@@ -582,17 +614,57 @@ export async function fetchUserMediaWithCursor(username, options = {}) {
       }
     };
 
+    const crossVerifyAboutOn404 = async (targetErr) => {
+      try {
+        const about = await probeV2About(upstream, username, {
+          fetchImpl,
+          baseDelayMs: 0,
+          timeoutMs: Math.min(5000, timeoutMs),
+        });
+        if (about?.status === 'ok') {
+          targetErr.errorCode = ErrorCodes.FX_404_TRANSIENT;
+          targetErr.verifiedViaAbout = true;
+        }
+      } catch (aboutErr) {
+        if (aboutErr?.errorCode === ErrorCodes.FX_403_SUSPENDED) {
+          throw makeConfirmedBlockError('suspended', aboutErr.message || 'Account is suspended (verified via /about)');
+        }
+        if (aboutErr?.errorCode === ErrorCodes.FX_403_PROTECTED) {
+          throw makeConfirmedBlockError('protected', aboutErr.message || 'Account is protected/private (verified via /about)');
+        }
+        if (isFailoverEligible(aboutErr) && aboutErr.errorCode !== ErrorCodes.UPSTREAM_404_ENDPOINT) {
+          targetErr.errorCode = ErrorCodes.FX_404_TRANSIENT;
+        }
+      }
+    };
+
+    // Prefer id:{xUserId} first to bypass flaky UserByScreenName GraphQL lookup.
+    // Fast-fallback on 400/404/500 (single attempt) without falling back on confirmed blocks or budget errors.
+    let triedIdFirst = false;
+    if (numericUserId) {
+      triedIdFirst = true;
+      try {
+        return await attemptTarget(upstream, `id:${numericUserId}`, null, { overrideMaxAttempts: 1 });
+      } catch (idErr) {
+        if (idErr?.confirmedAccountBlock || idErr?.isBudgetExceeded) throw idErr;
+        if (idErr?.status === 404 || (idErr?.status === 500 && idx + 1 >= upstreams.length)) {
+          maybeThrowConfirmedBlock(await probeOnce());
+        }
+      }
+    }
+
     try {
       return await attemptTarget(upstream, username, onRetryableError);
     } catch (err) {
-      if (err?.confirmedAccountBlock) throw err;
+      if (err?.confirmedAccountBlock || err?.isBudgetExceeded) throw err;
       lastErr = err;
       // Verify protected/suspended before handle-rename recovery (#3) so blocked accounts fail fast
       if (err?.status === 404 || err?.errorCode === ErrorCodes.FX_404_NOT_FOUND) {
         maybeThrowConfirmedBlock(await probeOnce());
       }
-      // Handle-rename recovery (#3): if username 404s and we know x_user_id, retry via /2/profile/id:{xUserId}/media
+      // Handle-rename recovery (#3): only retry id:{xUserId} if we didn't already try it first
       if (
+        !triedIdFirst &&
         (err?.status === 404 || err?.errorCode === ErrorCodes.FX_404_NOT_FOUND) &&
         xUserId &&
         !/^id:/i.test(String(username))
@@ -602,8 +674,13 @@ export async function fetchUserMediaWithCursor(username, options = {}) {
           recovered.recoveredByUserId = true;
           return recovered;
         } catch (idErr) {
+          if (idErr?.confirmedAccountBlock || idErr?.isBudgetExceeded) throw idErr;
           lastErr = idErr;
         }
+      }
+      // Cross-verify via /2/profile/{username}/about on exhausted 404 to detect false-404s
+      if (lastErr?.status === 404 || lastErr?.errorCode === ErrorCodes.FX_404_NOT_FOUND) {
+        await crossVerifyAboutOn404(lastErr);
       }
       if (lastErr?.errorCode === ErrorCodes.FX_403_TRANSIENT) {
         const skipProbe = Boolean(recentlySucceeded && Number(consecutiveErrors) < 2);
@@ -758,25 +835,6 @@ export async function lookupProfileDetailed(
     return { status: 'ok', user, errorCode: null, message: '' };
   };
 
-  const probeV2About = async (upstream) => {
-    const aboutUrl = `${upstream}/2/profile/${encodeURIComponent(clean)}/about`;
-    const data = await getJsonWithRetry(aboutUrl, fetchImpl, 1, {
-      retryOn404: false,
-      baseDelayMs,
-      timeoutMs: Math.min(5000, timeoutMs),
-    });
-    if (isPlainObject(data?.about_account) && Object.keys(data.about_account).length > 0) {
-      return {
-        status: 'ok',
-        user: { screen_name: clean, id: null, protected: false },
-        verifiedVia: 'about',
-        errorCode: null,
-        message: '',
-      };
-    }
-    return null;
-  };
-
   let lastErr = null;
   let lastTransientErr = null;
   let lastNotFoundErr = null;
@@ -861,7 +919,11 @@ export async function lookupProfileDetailed(
         // ("User not found") when upstream GraphQL fails/throttles. Cross-verify via /2/profile/{handle}/about,
         // which uses an independent AboutAccountQuery (6h cache) and populates about_account for active users.
         try {
-          const about = await probeV2About(upstream);
+          const about = await probeV2About(upstream, clean, {
+            fetchImpl,
+            baseDelayMs,
+            timeoutMs: Math.min(5000, timeoutMs),
+          });
           if (about) return about;
         } catch (aboutErr) {
           if (aboutErr?.errorCode === ErrorCodes.FX_403_SUSPENDED) {

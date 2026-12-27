@@ -1,4 +1,4 @@
--- tw-to-tg Cloudflare D1 Consolidated Schema (v1.1.6)
+-- tw-to-tg Cloudflare D1 Consolidated Schema (v1.1.7)
 -- For fresh installations only: apply this single file with either:
 --   npx wrangler d1 execute STATE_DB --remote --file=schema.sql
 -- or paste it into Cloudflare Dashboard -> D1 -> Console.

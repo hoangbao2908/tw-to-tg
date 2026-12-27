@@ -1,4 +1,5 @@
 import { ErrorCodes, fetchWithTimeout } from '../retry.js';
+import { normalizeAllowedBaseUrl } from '../utils/url.js';
 import { isNewerId, tweetIdBigInt } from './contract.js';
 
 const USER_AGENT = 'Mozilla/5.0 (compatible; TwitterHarvestWorker/2.0)';
@@ -9,7 +10,9 @@ export function getRssTemplates(env) {
   return String(env?.RSS_FALLBACK_URL_TEMPLATES || '')
     .split(',')
     .map((s) => s.trim())
-    .filter((s) => s && s.includes('{username}'));
+    .filter((s) => s && s.includes('{username}'))
+    .map((s) => normalizeAllowedBaseUrl(s, { allowLocalHttp: true, keepPlaceholder: true }))
+    .filter(Boolean);
 }
 
 export function isValidRssXml(xmlText) {

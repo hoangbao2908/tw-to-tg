@@ -1,7 +1,11 @@
 import { normalizePhotoUrl, probeMedia, videoCandidates } from './fx.js';
 import { ErrorCodes, computeBackoffMs, fetchWithTimeout, sleep } from './retry.js';
 import { redactSecrets, signDownloadUrl } from './security.js';
-import { parseRecipientTarget } from './storage.js';
+import { escapeHtml } from './utils/html.js';
+import { parseRecipientTarget } from './utils/target.js';
+import { normalizeAllowedBaseUrl } from './utils/url.js';
+
+export { escapeHtml };
 
 const USER_AGENT = 'Mozilla/5.0 (compatible; TwitterHarvestWorker/2.0)';
 const DEFAULT_TG_API_BASE = 'https://api.telegram.org';
@@ -15,19 +19,9 @@ const STREAM_UPLOAD_TIMEOUT_MS = 60000;
 const textEncoder = new TextEncoder();
 
 export function getTelegramApiBaseUrl(env) {
-  const raw = String(env?.TELEGRAM_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  const raw = String(env?.TELEGRAM_API_BASE_URL || '').trim();
   if (!raw) return DEFAULT_TG_API_BASE;
-  try {
-    const parsed = new URL(raw);
-    const isLocalHttp =
-      parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
-    if (parsed.protocol === 'https:' || isLocalHttp) {
-      return parsed.origin + parsed.pathname.replace(/\/+$/, '');
-    }
-  } catch {
-    // fall through to default
-  }
-  return DEFAULT_TG_API_BASE;
+  return normalizeAllowedBaseUrl(raw, { allowLocalHttp: true }) || DEFAULT_TG_API_BASE;
 }
 
 const MIME_BY_EXT = {
@@ -37,14 +31,6 @@ const MIME_BY_EXT = {
   gif: 'image/gif',
   mp4: 'video/mp4',
 };
-
-export function escapeHtml(text) {
-  return String(text || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
 
 function formatDate(ts) {
   if (!ts) return '';

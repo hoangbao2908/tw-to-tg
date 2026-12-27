@@ -8,7 +8,7 @@
 
 <h1>tw-to-tg</h1>
 
-[![Version](https://img.shields.io/badge/version-v1.1.7-blue)](https://github.com/hoangbao2908/tw-to-tg/releases)
+[![Version](https://img.shields.io/badge/version-v1.2.1-blue)](https://github.com/hoangbao2908/tw-to-tg/releases)
 [![CI Tests](https://github.com/hoangbao2908/tw-to-tg/actions/workflows/test.yml/badge.svg)](https://github.com/hoangbao2908/tw-to-tg/actions/workflows/test.yml)
 [![Cloudflare Workers + D1](https://img.shields.io/badge/Cloudflare-Workers_%2B_D1-F38020?logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/workers/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -25,7 +25,7 @@
 
 - **Zero-Auth & Free 24/7:** Runs standalone on Cloudflare Workers + D1 Free Tier with no paid X API keys, burner accounts, or session cookies at risk of suspension.
 - **Original-Quality Media & Large Videos:** Archives original photos, mixed photo+video albums, GIFs, **MP4 videos up to 45 MB** (via zero-buffer streaming upload), signed **`⬇️ Download MP4` / `⬇️ Download HD`** links for oversized videos, and optional uncompressed photo files (`/doc on`).
-- **100% Telegram ChatOps:** Manage monitored accounts, route accounts to multiple channels or Forum Topics via Inline Keyboard (`/route`), filter by media type/keywords/NSFW, and archive single posts on demand (`/grab` or paste any X link).
+- **100% Telegram ChatOps:** Manage monitored accounts, route accounts to multiple channels or Forum Topics via Inline Keyboard (`/route`), configure per-chat/topic content types with stateless bitmask toggles (`/chatmedia`), filter by media type/replies/keywords/NSFW, and archive single posts on demand (`/grab` or paste any X link — includes text & X Spaces).
 - **Smart Adaptive Polling:** Automatically slows down quiet accounts and speeds back up when new posts drop — managed from Telegram (`/poll`) with a live Cloudflare Free Tier budget check and daily activity stats.
 - **Resilient & Zero Data Loss:** Multi-provider zero-auth fallbacks, per-chat deduplication, automatic retry queue, and Dead-Letter Queue (DLQ) so temporary failures never block newer posts.
 - **Fail-Closed Security:** Header-only API auth (`?key=` blocked), `ADMIN_USER_ID` lock, signed expiring download links restricted to `video.twimg.com`, and automatic secret redaction in logs.

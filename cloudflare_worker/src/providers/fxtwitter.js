@@ -1,4 +1,5 @@
 import { ErrorCodes, computeBackoffMs, fetchWithTimeout, parseRetryAfterSeconds, sleep } from '../retry.js';
+import { normalizeAllowedBaseUrl } from '../utils/url.js';
 import {
   attachVoiceOrTextItems,
   buildNormalizedTweet,
@@ -47,17 +48,17 @@ function parseJsonObjectText(rawText) {
 export function getFxBaseUrls(env) {
   const multi = String(env?.FXTWITTER_BASE_URLS || '')
     .split(',')
-    .map((s) => s.trim().replace(/\/+$/, ''))
+    .map((s) => normalizeAllowedBaseUrl(s, { allowLocalHttp: true }))
     .filter(Boolean);
   if (multi.length) return multi;
-  const single = String(env?.FXTWITTER_BASE_URL || DEFAULT_BASE_URL).trim().replace(/\/+$/, '');
+  const single = normalizeAllowedBaseUrl(env?.FXTWITTER_BASE_URL || DEFAULT_BASE_URL, { allowLocalHttp: true });
   return [single || DEFAULT_BASE_URL];
 }
 
 export function getFxMirrorUrls(env) {
   return String(env?.FXEMBED_MIRROR_URLS || '')
     .split(',')
-    .map((s) => s.trim().replace(/\/+$/, ''))
+    .map((s) => normalizeAllowedBaseUrl(s, { allowLocalHttp: true }))
     .filter(Boolean);
 }
 

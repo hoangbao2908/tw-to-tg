@@ -16,5 +16,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Run Cloudflare Worker unit & failure-injection tests
-        run: node --experimental-sqlite --test tests/worker.test.mjs
+      - name: Run Cloudflare Worker test suite
+        run: node --experimental-sqlite --test tests/*.test.mjs
+      - name: Verify Wrangler bundle (dry-run)
+        run: |
+          cp wrangler.toml.example wrangler.ci.toml
+          sed -i 's/database_id = ""/database_id = "00000000-0000-0000-0000-000000000000"/' wrangler.ci.toml
+          npx --yes wrangler@3.90.0 deploy --dry-run --config wrangler.ci.toml
+          rm -f wrangler.ci.toml
+      - name: Audit runtime dependencies
+        run: npm audit --omit=dev --audit-level=high

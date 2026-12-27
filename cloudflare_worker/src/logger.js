@@ -1,5 +1,6 @@
 import { redactSecrets } from './security.js';
-import { callTelegram, escapeHtml } from './telegram.js';
+import { callTelegram } from './telegram.js';
+import { escapeHtml } from './utils/html.js';
 
 export function createLogger({ env = {}, runId = null, db = null } = {}) {
   const log = (level, component, message, fields = {}) => {

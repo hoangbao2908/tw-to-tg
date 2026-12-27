@@ -98,7 +98,9 @@ import {
   updateBackfillJobStatus,
   updateRecipientChatMeta,
 } from './storage.js';
-import { callTelegram, deliverTweet, escapeHtml } from './telegram.js';
+import { callTelegram, deliverTweet } from './telegram.js';
+import { safeCallbackData } from './utils/callback.js';
+import { escapeHtml } from './utils/html.js';
 import {
   TIMEZONE_PRESETS,
   computeNextCronTickMs,
@@ -1312,18 +1314,18 @@ async function renderBackfillStatusView(db, env, lang) {
       buttons.push([
         {
           text: isVi ? `🔄 Thử lại @${j.username}` : `🔄 Retry @${j.username}`,
-          callback_data: `bf:rt:${j.job_id}`.slice(0, 64),
+          callback_data: safeCallbackData('bf:rt:', j.job_id),
         },
         {
           text: isVi ? `⏹ Hủy @${j.username}` : `⏹ Cancel @${j.username}`,
-          callback_data: `bf:c:${j.job_id}`.slice(0, 64),
+          callback_data: safeCallbackData('bf:c:', j.job_id),
         },
       ]);
     } else if (j.status === 'paused' || j.status === 'cancelled') {
       buttons.push([
         {
           text: isVi ? `▶️ Tiếp tục @${j.username}` : `▶️ Resume @${j.username}`,
-          callback_data: `bf:r:${j.job_id}`.slice(0, 64),
+          callback_data: safeCallbackData('bf:r:', j.job_id),
         },
       ]);
     }
@@ -1339,7 +1341,7 @@ function buildCheckRetryMarkup(targetKey, failedAccounts, lang) {
     rows.push([
       {
         text: isVi ? `🔄 Thử lại @${targetKey}` : `🔄 Retry @${targetKey}`,
-        callback_data: `ck:rt:${targetKey}`.slice(0, 64),
+        callback_data: safeCallbackData('ck:rt:', targetKey),
       },
     ]);
   } else if (Array.isArray(failedAccounts) && failedAccounts.length === 1) {
@@ -1347,7 +1349,7 @@ function buildCheckRetryMarkup(targetKey, failedAccounts, lang) {
     rows.push([
       {
         text: isVi ? `🔄 Thử lại @${f.username}` : `🔄 Retry @${f.username}`,
-        callback_data: `ck:rt:${f.accountKey}`.slice(0, 64),
+        callback_data: safeCallbackData('ck:rt:', f.accountKey),
       },
       {
         text: isVi ? '🔄 Quét lại tất cả' : '🔄 Retry all',
@@ -1417,7 +1419,7 @@ async function executeCheckAndReply({
         const desc = describeError(ErrorCodes.LOCK_BUSY, { lang, tzSpec, cronTickMinutes });
         await finishCheckReply(
           isVi ? `⏳ ${desc.title}\n• ${desc.advice}` : `⏳ ${desc.title}\n• ${desc.advice}`,
-          { inline_keyboard: [[{ text: isVi ? '🔄 Thử lại' : '🔄 Retry', callback_data: `ck:rt:${retryTarget}`.slice(0, 64) }]] }
+          { inline_keyboard: [[{ text: isVi ? '🔄 Thử lại' : '🔄 Retry', callback_data: safeCallbackData('ck:rt:', retryTarget) }]] }
         );
         return;
       }
@@ -1499,7 +1501,7 @@ async function executeCheckAndReply({
         const desc = describeError(ErrorCodes.LOCK_BUSY, { lang, tzSpec, cronTickMinutes });
         await finishCheckReply(
           `${s.checkAlreadyRunning}\n• ${escapeHtml(desc.advice)}`,
-          { inline_keyboard: [[{ text: isVi ? '🔄 Thử lại' : '🔄 Retry', callback_data: `ck:rt:${normUser(singleUser)}`.slice(0, 64) }]] }
+          { inline_keyboard: [[{ text: isVi ? '🔄 Thử lại' : '🔄 Retry', callback_data: safeCallbackData('ck:rt:', normUser(singleUser)) }]] }
         );
         return;
       }
@@ -1577,7 +1579,7 @@ async function executeCheckAndReply({
       const desc = describeError(ErrorCodes.LOCK_BUSY, { lang, tzSpec, cronTickMinutes });
       await finishCheckReply(
         `${s.checkAlreadyRunning}\n• ${escapeHtml(desc.advice)}`,
-        { inline_keyboard: [[{ text: isVi ? '🔄 Thử lại' : '🔄 Retry', callback_data: `ck:rt:${retryTarget}`.slice(0, 64) }]] }
+        { inline_keyboard: [[{ text: isVi ? '🔄 Thử lại' : '🔄 Retry', callback_data: safeCallbackData('ck:rt:', retryTarget) }]] }
       );
       return;
     }
@@ -1591,7 +1593,7 @@ async function executeCheckAndReply({
           [
             {
               text: isVi ? '🔄 Reset CB & Quét lại' : '🔄 Reset CB & Retry',
-              callback_data: `pv:rs:ck:${retryTarget}`.slice(0, 64),
+              callback_data: safeCallbackData('pv:rs:ck:', retryTarget),
             },
           ],
         ],
@@ -1650,7 +1652,7 @@ async function executeCheckAndReply({
           [
             {
               text: isVi ? '🔄 Reset CB & Quét lại' : '🔄 Reset CB & Retry',
-              callback_data: `pv:rs:ck:${targetCb}`.slice(0, 64),
+              callback_data: safeCallbackData('pv:rs:ck:', targetCb),
             },
           ],
         ],
@@ -1676,7 +1678,7 @@ async function executeCheckAndReply({
           [
             {
               text: isVi ? `🔄 Thử lại${singleUser ? ` @${singleUser}` : ''}` : `🔄 Retry${singleUser ? ` @${singleUser}` : ''}`,
-              callback_data: `ck:rt:${targetCb}`.slice(0, 64),
+              callback_data: safeCallbackData('ck:rt:', targetCb),
             },
           ],
         ],
@@ -1731,7 +1733,7 @@ async function executeBackfillBatchAndReply({
       [
         {
           text: isVi ? '⏹ Hủy tác vụ' : '⏹ Cancel job',
-          callback_data: `bf:c:${jobId}`.slice(0, 64),
+          callback_data: safeCallbackData('bf:c:', jobId),
         },
       ],
     ],
@@ -1746,7 +1748,7 @@ async function executeBackfillBatchAndReply({
     const queuedMarkup = {
       inline_keyboard: [
         [
-          { text: isVi ? '🔄 Thử lại ngay' : '🔄 Retry now', callback_data: `bf:rt:${jobId}`.slice(0, 64) },
+          { text: isVi ? '🔄 Thử lại ngay' : '🔄 Retry now', callback_data: safeCallbackData('bf:rt:', jobId) },
           { text: isVi ? '⏹ Hủy tác vụ' : '⏹ Cancel job', callback_data: `bf:c:${jobId}`.slice(0, 64) },
         ],
       ],
@@ -1912,11 +1914,11 @@ async function executeBackfillBatchAndReply({
           [
             {
               text: isVi ? '🔄 Reset CB & Thử lại' : '🔄 Reset CB & Retry',
-              callback_data: `pv:rs:bf:${jobId}`.slice(0, 64),
+              callback_data: safeCallbackData('pv:rs:bf:', jobId),
             },
             {
               text: isVi ? '⏹ Hủy tác vụ' : '⏹ Cancel job',
-              callback_data: `bf:c:${jobId}`.slice(0, 64),
+              callback_data: safeCallbackData('bf:c:', jobId),
             },
           ],
         ],
@@ -1935,11 +1937,11 @@ async function executeBackfillBatchAndReply({
         [
           {
             text: isVi ? '🔄 Thử lại ngay' : '🔄 Retry now',
-            callback_data: `bf:rt:${jobId}`.slice(0, 64),
+            callback_data: safeCallbackData('bf:rt:', jobId),
           },
           {
             text: isVi ? '⏹ Hủy tác vụ' : '⏹ Cancel job',
-            callback_data: `bf:c:${jobId}`.slice(0, 64),
+            callback_data: safeCallbackData('bf:c:', jobId),
           },
         ],
       ],

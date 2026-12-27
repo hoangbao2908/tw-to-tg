@@ -102,8 +102,10 @@ import {
   updateBackfillJobStatus,
   upsertRetryItem,
 } from './storage.js';
-import { callTelegram, deliverTweet, escapeHtml } from './telegram.js';
+import { callTelegram, deliverTweet } from './telegram.js';
 import { formatLocalTime } from './time.js';
+import { safeCallbackData } from './utils/callback.js';
+import { escapeHtml } from './utils/html.js';
 
 export function computeDynamicBackfillBatch(budgetRemaining, recipientCount = 1) {
   const chats = Math.max(1, Number(recipientCount) || 1);
@@ -138,8 +140,8 @@ function formatBackfillPausedNotice(job, desc, lang = 'en', { exhausted = false 
   const replyMarkup = {
     inline_keyboard: [
       [
-        { text: isVi ? '🔄 Thử lại ngay' : '🔄 Retry now', callback_data: `bf:rt:${job.job_id}`.slice(0, 64) },
-        { text: isVi ? '⏹ Hủy tác vụ' : '⏹ Cancel job', callback_data: `bf:c:${job.job_id}`.slice(0, 64) },
+        { text: isVi ? '🔄 Thử lại ngay' : '🔄 Retry now', callback_data: safeCallbackData('bf:rt:', job.job_id) },
+        { text: isVi ? '⏹ Hủy tác vụ' : '⏹ Cancel job', callback_data: safeCallbackData('bf:c:', job.job_id) },
       ],
     ],
   };

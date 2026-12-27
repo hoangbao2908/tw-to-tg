@@ -1,6 +1,6 @@
 {
   "name": "tw-to-tg-worker",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Zero-auth, 24/7 X (Twitter) to Telegram media archiver running on Cloudflare Workers + D1",
   "license": "MIT",
   "engines": {
@@ -17,7 +17,8 @@
     "dev": "wrangler dev --test-scheduled",
     "deploy": "wrangler deploy",
     "test": "node --experimental-sqlite --test tests/*.test.mjs",
-    "smoke:providers": "node scripts/smoke-providers.mjs"
+    "smoke:providers": "node scripts/smoke-providers.mjs",
+    "bench:report": "node scripts/benchmark-report.mjs"
   },
   "devDependencies": {
     "wrangler": "^3.90.0"

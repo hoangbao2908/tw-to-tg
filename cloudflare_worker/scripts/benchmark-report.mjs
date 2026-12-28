@@ -63,11 +63,31 @@ export function formatMarkdownReport(snapshot = {}) {
     ...(colo ? [`Colo: \`${colo}\``] : []),
   ];
 
+  const hasValue = (v) => v !== undefined && v !== null;
+  let dailyRowsWrittenLabel = 'n/a';
+  if (hasValue(d1.dailyRowsWritten) && Number.isFinite(Number(d1.dailyRowsWritten))) {
+    const base = fmtNum(d1.dailyRowsWritten);
+    const dayRaw = typeof d1.dailyRowsWrittenDay === 'string' ? d1.dailyRowsWrittenDay.trim() : '';
+    if (dayRaw) {
+      const day = redactSensitiveText(dayRaw);
+      const currentDayRaw = typeof d1.currentDayUtc === 'string' ? d1.currentDayUtc.trim() : '';
+      const staleSuffix = currentDayRaw && currentDayRaw !== dayRaw ? ', prior UTC day' : '';
+      dailyRowsWrittenLabel = `${base} (${day} UTC${staleSuffix})`;
+    } else {
+      dailyRowsWrittenLabel = base;
+    }
+  }
+
   const lines = [
     '## Real-World Benchmark Snapshot',
     '',
     `> ${metaParts.join(' | ')}`,
     '> All handles, chat IDs, and URLs are automatically redacted.',
+    ...(snapshot.source === 'remote'
+      ? [
+          '> Remote D1 read-only snapshot. Offline-only metrics (cold-start DDL, idle reads, `/export` size, `/dl` cache hits) are omitted; `poll_runs` retains the latest 200 rows.',
+        ]
+      : []),
     '',
     '| Metric | Value |',
     '|---|---:|',
@@ -81,11 +101,13 @@ export function formatMarkdownReport(snapshot = {}) {
     `| Max subrequests / run | ${runs.maxSubreq !== undefined ? fmtNum(runs.maxSubreq) : 'n/a'} |`,
     `| Tracked media rows (\`sent_media\`) | ${d1.trackedMedia !== undefined ? fmtNum(d1.trackedMedia) : 'n/a'} |`,
     `| D1 database size (KB) | ${d1.dbSizeKb !== undefined ? fmtNum(d1.dbSizeKb, 1) : 'n/a'} |`,
-    `| Idle cold-start DDL/PRAGMA | ${fmtNum(d1.idleColdStartDdl)} |`,
-    `| Idle tick D1 reads | ${fmtNum(d1.idleTickReads)} |`,
-    `| Daily D1 rows written | ${fmtNum(d1.dailyRowsWritten)} |`,
-    `| \`GET /export\` payload (KB) | ${fmtNum(snapshot.exportSizeKb, 1)} |`,
-    `| \`/dl\` upstream refresh hits (expired link) | ${fmtNum(dl.expiredRefreshHits)} |`,
+    ...(hasValue(d1.idleColdStartDdl) ? [`| Idle cold-start DDL/PRAGMA | ${fmtNum(d1.idleColdStartDdl)} |`] : []),
+    ...(hasValue(d1.idleTickReads) ? [`| Idle tick D1 reads | ${fmtNum(d1.idleTickReads)} |`] : []),
+    `| Daily D1 rows written | ${dailyRowsWrittenLabel} |`,
+    ...(hasValue(snapshot.exportSizeKb) ? [`| \`GET /export\` payload (KB) | ${fmtNum(snapshot.exportSizeKb, 1)} |`] : []),
+    ...(hasValue(dl.expiredRefreshHits)
+      ? [`| \`/dl\` upstream refresh hits (expired link) | ${fmtNum(dl.expiredRefreshHits)} |`]
+      : []),
   ];
 
   if (providers.length) {
@@ -178,17 +200,21 @@ function main() {
     const mediaQ = queryRemoteD1(binding, 'SELECT COUNT(*) AS cnt FROM sent_media');
     const d1WriteQ = queryRemoteD1(binding, "SELECT value FROM settings WHERE key = 'daily_d1_writes' LIMIT 1");
     let dailyRowsWritten = null;
+    let dailyRowsWrittenDay = null;
     try {
       const parsed = JSON.parse(d1WriteQ.results?.[0]?.value || '{}');
       if (Number.isFinite(Number(parsed.rowsWritten))) dailyRowsWritten = Number(parsed.rowsWritten);
+      if (typeof parsed.day === 'string' && parsed.day.trim()) dailyRowsWrittenDay = parsed.day.trim();
     } catch {
       dailyRowsWritten = null;
+      dailyRowsWrittenDay = null;
     }
 
     const sizeBytes = Number(runsQ.meta?.size_after);
     const r = runsQ.results?.[0] || {};
     console.log(
       formatMarkdownReport({
+        source: 'remote',
         version: versionArg || 'remote',
         monitoredAccounts: Number(accQ.results?.[0]?.cnt || 0),
         activeChats: Number(chatQ.results?.[0]?.cnt || 0),
@@ -208,6 +234,8 @@ function main() {
           trackedMedia: Number(mediaQ.results?.[0]?.cnt || 0),
           dbSizeKb: Number.isFinite(sizeBytes) && sizeBytes > 0 ? sizeBytes / 1024 : null,
           dailyRowsWritten,
+          dailyRowsWrittenDay,
+          currentDayUtc: new Date().toISOString().slice(0, 10),
         },
         providers: provQ.results,
       })

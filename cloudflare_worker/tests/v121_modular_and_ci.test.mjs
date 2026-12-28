@@ -183,10 +183,41 @@ test('v1.2.1 benchmark-report.mjs redacts sensitive identifiers and produces Mar
   const md = formatMarkdownReport(sample);
   assert.match(md, /\| Metric \| Value \|/);
   assert.match(md, /142\.4/);
+  assert.match(md, /Idle cold-start DDL\/PRAGMA/);
+  assert.match(md, /Idle tick D1 reads/);
+  assert.match(md, /GET \/export/);
+  assert.match(md, /\/dl/);
   assert.ok(!md.includes('@secret_handle'));
   assert.ok(!md.includes('-100999888777'));
   assert.ok(!md.includes('https://private.example/x'));
   assert.equal(redactSensitiveText('hi @myuser -100123456789'), 'hi @[redacted] [redacted-chat]');
+
+  const remoteMd = formatMarkdownReport({
+    source: 'remote',
+    version: 'v1.2.1',
+    monitoredAccounts: 6,
+    cron: '*/5 * * * *',
+    window: '24h',
+    pollRuns: { count: 200, avgDurationMs: 120.5, maxDurationMs: 500, totalDelivered: 5 },
+    d1: { dailyRowsWritten: 350, dailyRowsWrittenDay: '2026-12-28', currentDayUtc: '2026-12-28' },
+  });
+  assert.match(remoteMd, /Remote D1 read-only snapshot\./);
+  assert.match(remoteMd, /\| Daily D1 rows written \| 350 \(2026-12-28 UTC\) \|/);
+  assert.ok(!remoteMd.includes('Idle cold-start DDL/PRAGMA'));
+  assert.ok(!remoteMd.includes('Idle tick D1 reads'));
+  assert.ok(!remoteMd.includes('| `GET /export` payload (KB) |'));
+  assert.ok(!remoteMd.includes('| `/dl` upstream refresh hits (expired link) |'));
+
+  const staleRemoteMd = formatMarkdownReport({
+    source: 'remote',
+    version: 'v1.2.1',
+    monitoredAccounts: 6,
+    cron: '*/5 * * * *',
+    window: '24h',
+    pollRuns: { count: 200, avgDurationMs: 120.5, maxDurationMs: 500, totalDelivered: 5 },
+    d1: { dailyRowsWritten: 350, dailyRowsWrittenDay: '2026-12-27', currentDayUtc: '2026-12-28' },
+  });
+  assert.match(staleRemoteMd, /\| Daily D1 rows written \| 350 \(2026-12-27 UTC, prior UTC day\) \|/);
 
   const tmpFile = path.join(os.tmpdir(), `tw-to-tg-bench-${Date.now()}.json`);
   fs.writeFileSync(tmpFile, JSON.stringify(sample));
